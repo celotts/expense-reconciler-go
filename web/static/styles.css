@@ -184,9 +184,10 @@ td .btn{min-height:44px}
 .original{border:1px solid var(--border);border-radius:14px;background:#fff;overflow:hidden}
 .original__head{display:flex;justify-content:space-between;align-items:center;gap:.8rem;
   padding:.7rem 1rem;background:var(--surface-2);flex-wrap:wrap}
-.original__body{min-height:280px;display:flex;align-items:center;justify-content:center;padding:.8rem}
-.original img{max-width:100%;max-height:70vh;object-fit:contain}
-.original iframe{width:100%;height:70vh;border:0}
+.original__body{min-height:280px;display:flex;align-items:flex-start;justify-content:center;padding:.8rem}
+.original__body:has(.pdf-frame){padding:0}
+.original img{width:100%;height:auto;display:block}
+.original iframe{width:100%;height:min(82vh,1100px);min-height:560px;border:0;background:#fff}
 .original pre{white-space:pre-wrap;word-break:break-word;max-height:70vh;overflow:auto;
   width:100%;margin:0;font-size:.85rem;background:var(--bg);padding:1rem;border-radius:10px}
 
@@ -270,7 +271,7 @@ dialog::backdrop{background:rgba(28,27,23,.55)}
 th{white-space:nowrap}.sort-btn{background:none;border:0;color:inherit;font:inherit;font-weight:800;cursor:pointer;padding:0;white-space:nowrap;line-height:1.2}
 
 .zoom-controls{display:inline-flex;gap:.35rem;align-items:center}
-.zoom-wrap{overflow:auto;max-height:75vh;width:100%;text-align:center}
+.zoom-wrap{overflow:auto;max-height:82vh;width:100%;text-align:center}
 .zoom-wrap img{cursor:zoom-in}
 
 td .btn{white-space:nowrap}

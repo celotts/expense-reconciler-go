@@ -397,6 +397,34 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 		if reason == "" {
 			reason = "No se pudo leer automáticamente; captura los datos del comprobante para validarlo."
 		}
+		// Conserva lo que sí se leyó (emisor, folio, fecha) sin pisar lo
+		// capturado a mano ni inventar el total que falta.
+		merged := *existing
+		if merged.IssuerRFC == "" {
+			merged.IssuerRFC = extracted.IssuerRFC
+		}
+		if merged.IssuerName == "" {
+			merged.IssuerName = extracted.IssuerName
+		}
+		if merged.ReceiverRFC == "" {
+			merged.ReceiverRFC = extracted.ReceiverRFC
+		}
+		if merged.Folio == "" {
+			merged.Folio = extracted.Folio
+		}
+		if merged.UUID == "" {
+			merged.UUID = extracted.UUID
+		}
+		if merged.IssuedAt == nil && extracted.IssuedAt != "" {
+			v := extracted.IssuedAt
+			merged.IssuedAt = &v
+		}
+		if merged.Kind == "" || merged.Kind == "ticket" {
+			if extracted.Kind != "" {
+				merged.Kind = extracted.Kind
+			}
+		}
+		existing = &merged
 		return fail(reason)
 	}
 

@@ -129,10 +129,25 @@ async function doRefresh() {
     }).then(async (r) => {
       if (!r.ok) return false;
       store.saveSession(await r.json());
+      lastServerActivity = Date.now();
       return true;
     }).catch(() => false).finally(() => { refreshing = null; });
   }
   return refreshing;
+}
+/* Expiración del access token (solo para refrescar ANTES de que venza:
+   así ver un documento no sale primero con 401 en consola y luego reintenta). */
+function accessExpiresAt() {
+  try {
+    const payload = store.access.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return (JSON.parse(atob(payload)).exp || 0) * 1000;
+  } catch { return 0; }
+}
+async function ensureFreshAccess() {
+  if (!store.access || !store.refresh) return false;
+  const exp = accessExpiresAt();
+  if (exp && exp - Date.now() < 90000) return doRefresh();
+  return true;
 }
 /* Última vez que el servidor vio actividad: leer/desplazar también cuenta,
    así la inactividad de 15 min no mata una sesión en uso (ver noteActivity). */
@@ -141,7 +156,8 @@ function sessionExpired() {
   store.clear(); state.batches = []; state.sources = []; showAuth();
   return new Error("Tu sesión expiró. Inicia sesión de nuevo.");
 }
-async function api(path, opts = {}, attempts = 0) {
+async function api(path, opts = {}, attempts = 0, refreshed = false) {
+  if (!attempts && !path.startsWith("/api/auth/")) await ensureFreshAccess();
   const accessUsed = store.access;
   const headers = Object.assign({}, opts.headers || {});
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
@@ -156,8 +172,8 @@ async function api(path, opts = {}, attempts = 0) {
     /* Carrera de rotación: otra petición paralela ya refrescó y el token con
        el que salió esta petición quedó viejo. Reintentar con el token actual
        sin refrescar otra vez (eso invalidaría el acceso recién emitido). */
-    if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1);
-    if (attempts < 2 && store.refresh && await doRefresh()) return api(path, opts, attempts + 1);
+    if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1, refreshed);
+    if (!refreshed && store.refresh && await doRefresh()) return api(path, opts, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) throw new Error(await errorMessage(res, path));
@@ -166,7 +182,8 @@ async function api(path, opts = {}, attempts = 0) {
   return ct.includes("json") ? res.json() : res.text();
 }
 
-function apiUpload(path, formData, onProgress, attempts = 0) {
+async function apiUpload(path, formData, onProgress, attempts = 0, refreshed = false) {
+  if (!attempts) await ensureFreshAccess();
   return new Promise((resolve, reject) => {
     const accessUsed = store.access;
     const xhr = new XMLHttpRequest();
@@ -182,10 +199,10 @@ function apiUpload(path, formData, onProgress, attempts = 0) {
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
       if (xhr.status === 401) {
         if (store.access && store.access !== accessUsed && attempts < 3) {
-          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, refreshed)); } catch (err) { return reject(err); }
         }
-        if (attempts < 2 && store.refresh && await doRefresh()) {
-          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+        if (!refreshed && store.refresh && await doRefresh()) {
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, true)); } catch (err) { return reject(err); }
         }
         return reject(sessionExpired());
       }
@@ -222,15 +239,16 @@ async function errorMessage(res, path) {
   return detail && !base.includes(detail) ? base + " Detalle: " + detail : base;
 }
 /* Descarga / visor con Authorization (no se puede con <a> normal). */
-async function fetchBlob(path, attempts = 0) {
+async function fetchBlob(path, attempts = 0, refreshed = false) {
+  if (!attempts) await ensureFreshAccess();
   const accessUsed = store.access;
   const headers = {};
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
   lastServerActivity = Date.now();
   const res = await fetch(path, { headers });
   if (res.status === 401) {
-    if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1);
-    if (attempts < 2 && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1);
+    if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1, refreshed);
+    if (!refreshed && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) throw new Error(await errorMessage(res, path));
@@ -310,11 +328,24 @@ function requireCents(form, field, label, allowZero) {
 /* ---------- Autenticación ---------- */
 
 /* ---------- Cierre por inactividad (15 min, aviso 1 min antes) ---------- */
-let idleMinutes = 15, idleTimer = null, idleWarnTimer = null, lastActivity = Date.now();
+let idleMinutes = 15, idleTimer = null, idleWarnTimer = null, heartbeatTimer = null, lastActivity = Date.now();
 async function loadSessionPolicy() {
   try { const pol = await api("/api/session-policy"); if (pol && pol.idle_minutes > 0) idleMinutes = pol.idle_minutes; } catch { /* default 15 */ }
 }
-function stopIdleWatch() { clearTimeout(idleTimer); clearTimeout(idleWarnTimer); idleTimer = idleWarnTimer = null; }
+function stopIdleWatch() {
+  clearTimeout(idleTimer); clearTimeout(idleWarnTimer); clearInterval(heartbeatTimer);
+  idleTimer = idleWarnTimer = heartbeatTimer = null;
+}
+/* Ver un comprobante con la pestaña visible es uso real: la inactividad
+   no debe expulsar a mitad de lectura. Oculta o sin documento, sí cierra. */
+function isViewingDocument() {
+  return state.view === "comprobantes" && !!state.docDetailId && document.visibilityState === "visible";
+}
+function pingServerActivity() {
+  if (!store.access || Date.now() - lastServerActivity <= 4 * 60 * 1000) return;
+  lastServerActivity = Date.now();
+  api("/api/session-policy").catch(() => { /* api ya manda a login si expiró de verdad */ });
+}
 async function closeForInactivity() {
   stopIdleWatch();
   try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* servidor ya la revocó */ }
@@ -326,9 +357,18 @@ function armIdleWatch() {
   if (!store.access) return;
   const total = idleMinutes * 60 * 1000;
   idleWarnTimer = setTimeout(() => {
+    if (isViewingDocument()) { lastActivity = Date.now(); pingServerActivity(); armIdleWatch(); return; }
     if (Date.now() - lastActivity >= total - 60000) toast("Tu sesión se cerrará en 1 minuto por inactividad. Toca o escribe para seguir.", true);
   }, Math.max(1000, total - 60000));
-  idleTimer = setTimeout(() => { if (Date.now() - lastActivity >= total) closeForInactivity(); else armIdleWatch(); }, total);
+  idleTimer = setTimeout(() => {
+    if (isViewingDocument()) { lastActivity = Date.now(); pingServerActivity(); armIdleWatch(); return; }
+    if (Date.now() - lastActivity >= total) closeForInactivity(); else armIdleWatch();
+  }, total);
+  if (!heartbeatTimer) heartbeatTimer = setInterval(() => {
+    if (!store.access || document.visibilityState !== "visible") return;
+    if (isViewingDocument()) lastActivity = Date.now();
+    if (Date.now() - lastActivity < idleMinutes * 60 * 1000) pingServerActivity();
+  }, 60000);
 }
 function noteActivity() {
   if (!store.access) return;
@@ -337,12 +377,17 @@ function noteActivity() {
   /* Leer o desplazarse es actividad, pero el servidor solo ve peticiones:
      sin este aviso, a los 15 min revocaba la sesión aunque estuvieras usando
      la pantalla y el primer clic (p. ej. Ver comprobante) salía con 401. */
-  if (now - lastServerActivity > 4 * 60 * 1000) {
-    lastServerActivity = now;
-    api("/api/session-policy").catch(() => { /* api ya manda a login si expiró */ });
-  }
+  pingServerActivity();
 }
-["click", "keydown", "touchstart", "scroll"].forEach((ev) => document.addEventListener(ev, noteActivity, { passive: true }));
+["click", "keydown", "touchstart", "pointerdown", "mousemove", "wheel", "focusin"].forEach((ev) => document.addEventListener(ev, noteActivity, { passive: true }));
+document.addEventListener("scroll", noteActivity, { passive: true, capture: true });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !store.access) return;
+  /* Volver a la pestaña tras inactividad real no resucita la sesión:
+     si pasó el límite, se cierra; si no, se refresca antes del próximo clic. */
+  if (Date.now() - lastActivity >= idleMinutes * 60 * 1000 && !isViewingDocument()) { closeForInactivity(); return; }
+  noteActivity(); ensureFreshAccess();
+});
 window.addEventListener("pageshow", (e) => { if (!store.access) showAuth(); else if (e.persisted) { lastActivity = Date.now(); armIdleWatch(); } });
 
 function showAuth() {
@@ -886,8 +931,10 @@ async function viewDocuments() {
           showUploadProgress($("#upload-progress"), Math.round((i + 1) * 100 / list.length), `Ticket ${i + 1} de ${list.length} terminado. Tiempo: ${elapsed()}`);
         }
         const missing = (d) => [!d.issuer_name && "emisor", !d.issued_at && "fecha", !(Number(d.total_cents) > 0) && "total", !d.issuer_rfc && "RFC", !d.folio && !d.uuid && "folio"].filter(Boolean);
+        const esRfcDistinto = (d) => d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || d.deductible_reason || "");
         const classify = (d) => d.status === "duplicado" ? ["Duplicado", "badge--bad"]
           : d.extraction_status === "error" ? ["Error de lectura", "badge--bad"]
+          : esRfcDistinto(d) && !missing(d).length ? ["Completo · No deducible", "badge--warn"]
           : d.status === "requiere_revision" || missing(d).length ? ["Incompleto / revisar", "badge--warn"]
           : ["Leído sin error", "badge--good"];
         const counts = { ok: 0, review: 0, dup: 0 };
@@ -956,9 +1003,11 @@ async function showDocument(id, keepScroll) {
   try {
     const d = await api("/api/documents/" + encodeURIComponent(id));
     const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
+    const rfcDistinto = d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || "");
+    const motivoTxt = rfcDistinto ? "Lectura completa · No deducible por RFC receptor: " : "Motivo de revisión: ";
     box.innerHTML = `<section class="card" aria-labelledby="doc-titulo">
       <h2 id="doc-titulo">${esc(d.issuer_name || "Comprobante")} ${badge(d.status)}</h2>
-      ${d.review_reason ? `<p class="form-error">Motivo de revisión: ${esc(d.review_reason)}</p>` : ""}
+      ${d.review_reason ? `<p class="form-error">${motivoTxt}${esc(d.review_reason)}</p>` : ""}
       ${canCapture() && d.has_original && (d.status === "requiere_revision" || d.status === "pendiente") ? `
         <p><button class="btn btn--primary" type="button" id="doc-reprocess">Volver a leer con IA</button>
         <span class="muted small">Lee el original ya guardado, sin volver a subirlo y sin alterarlo.</span></p>
@@ -984,7 +1033,7 @@ async function showDocument(id, keepScroll) {
             <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> ${canCloseExport() ? `<button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button>` : ""}</dd>
             <dt>Retenciones ISR / IVA</dt><dd>${money(d.retention_isr_cents)} / ${money(d.retention_iva_cents)}</dd>
             <dt>Cuenta / centro costo</dt><dd>${esc(d.accounting_account || "—")} / ${esc(d.cost_center || "—")}</dd>
-            <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
+            <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
             <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
             <dt>Aprobación</dt><dd>${badge(d.approval_status || "aprobado")}${d.approver_name ? ` por ${esc(d.approver_name)}` : ""}${d.approved_at ? ` · ${fmtDateTime(d.approved_at)}` : ""}${d.approval_reason ? `<br><span class="muted small">${esc(d.approval_reason)}</span>` : ""}</dd>
@@ -1119,13 +1168,23 @@ async function showDocument(id, keepScroll) {
 async function loadOriginal(id, doc) {
   const body = $("#original-body"), actions = $("#original-actions");
   try {
-    const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${/\.(heic|heif|avif|tiff?|bmp|gif|webp|pdf)$/i.test(doc.file_name || "") ? "preview" : "original"}`);
-    const blob = await res.blob();
-    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
     const name = (doc.file_name || "").toLowerCase();
+    const isPdf = name.endsWith(".pdf") || (doc.mime || "").toLowerCase().includes("pdf");
+    // PDF: se muestra el original intacto en el visor del navegador (todas
+    // las páginas, texto legible). La copia JPEG de la primera página se
+    // veía casi en blanco cuando el contenedor no tenía fuentes.
+    // Solo los formatos que el navegador no pinta usan copia de vista previa.
+    const endpoint = /\.(heic|heif|avif|tiff?|bmp|gif|webp)$/i.test(name) ? "preview" : "original";
+    const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${endpoint}`);
+    let blob = await res.blob();
+    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
+    if (isPdf && !type.includes("pdf")) blob = new Blob([blob], { type: "application/pdf" });
     if (state.originalUrl) URL.revokeObjectURL(state.originalUrl);
     state.originalUrl = URL.createObjectURL(blob);
-    actions.innerHTML = `<span class="zoom-controls"><button class="btn btn--ghost btn--sm" type="button" id="zoom-out" aria-label="Alejar imagen">−</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-reset">100%</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-in" aria-label="Acercar imagen">+</button></span> <a class="btn btn--ghost btn--sm" href="${state.originalUrl}" target="_blank" rel="noopener">Abrir en otra pestaña</a>`;
+    const zoomHtml = type.startsWith("image/")
+      ? `<span class="zoom-controls"><button class="btn btn--ghost btn--sm" type="button" id="zoom-out" aria-label="Alejar imagen">−</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-reset">100%</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-in" aria-label="Acercar imagen">+</button></span> `
+      : "";
+    actions.innerHTML = `${zoomHtml}<a class="btn btn--ghost btn--sm" href="${state.originalUrl}" target="_blank" rel="noopener">Abrir en otra pestaña</a>`;
     if (type.startsWith("image/")) {
       body.innerHTML = `<div class="zoom-wrap"><img id="original-img" src="${state.originalUrl}" alt="Imagen del documento original de ${esc(doc.issuer_name || "comprobante")}"></div>`;
       let zoom = 1;
@@ -1136,7 +1195,7 @@ async function loadOriginal(id, doc) {
       reset.addEventListener("click", () => { zoom = 1; applyZoom(); });
       img.addEventListener("dblclick", () => { zoom = zoom === 1 ? 2 : 1; applyZoom(); });
     } else if (type.includes("pdf") || name.endsWith(".pdf")) {
-      body.innerHTML = `<iframe src="${state.originalUrl}" title="PDF del documento original"></iframe>`;
+      body.innerHTML = `<iframe class="pdf-frame" src="${state.originalUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF del documento original"></iframe>`;
     } else if (type.includes("xml") || type.startsWith("text/") || name.endsWith(".xml")) {
       const text = await blob.text();
       body.innerHTML = `<pre tabindex="0" aria-label="Contenido XML del documento original">${esc(text)}</pre>`;
