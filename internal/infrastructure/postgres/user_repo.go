@@ -24,20 +24,23 @@ func mapErr(err error) error {
 	if errors.As(err, &pgErr) && (pgErr.Code == "23503" || pgErr.Code == "22P02") {
 		return shared.ErrNotFound
 	}
+	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+		return shared.Validation("un dato no cumple las reglas del sistema; revisa la captura")
+	}
 	return err
 }
 
 type UserRepo struct{ Pool *pgxpool.Pool }
 
-const userCols = `id,tenant_id,name,email,password_hash,role,active,COALESCE(failed_login_attempts,0),locked_until,COALESCE(mfa_enabled,false),COALESCE(mfa_secret_enc,''),COALESCE(mfa_recovery_hashes,''),created_at`
+const userCols = `id,tenant_id,name,email,password_hash,role,active,COALESCE(failed_login_attempts,0),locked_until,COALESCE(mfa_enabled,false),COALESCE(mfa_secret_enc,''),COALESCE(mfa_recovery_hashes,''),COALESCE(mfa_last_counter,0),created_at`
 
 func scanUser(row pgx.Row) (*auth.User, error) {
 	var u auth.User
-	err := row.Scan(&u.ID, &u.TenantID, &u.Name, &u.Email, &u.PasswordHash, &u.Role, &u.Active, &u.FailedLogins, &u.LockedUntil, &u.MFAEnabled, &u.MFASecretEnc, &u.MFARecoveryHashes, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.TenantID, &u.Name, &u.Email, &u.PasswordHash, &u.Role, &u.Active, &u.FailedLogins, &u.LockedUntil, &u.MFAEnabled, &u.MFASecretEnc, &u.MFARecoveryHashes, &u.MFALastCounter, &u.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, shared.ErrNotFound
 	}
-	return &u, err
+	return &u, mapErr(err)
 }
 func (r UserRepo) CreateUser(ctx context.Context, u *auth.User) error {
 	_, err := r.Pool.Exec(ctx, `INSERT INTO users(id,tenant_id,name,email,password_hash,role,active) VALUES($1,$2,$3,$4,$5,$6,$7)`,
@@ -86,5 +89,10 @@ func (r UserRepo) ResetFailedLogins(ctx context.Context, userID string) error {
 
 func (r UserRepo) UpdateMFA(ctx context.Context, userID, secretEnc string, enabled bool, recoveryHashes string) error {
 	_, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_secret_enc=$2,mfa_enabled=$3,mfa_recovery_hashes=$4 WHERE id=$1`, userID, secretEnc, enabled, recoveryHashes)
+	return err
+}
+
+func (r UserRepo) SetMFALastCounter(ctx context.Context, userID string, counter int64) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_last_counter=$2 WHERE id=$1 AND mfa_last_counter<$2`, userID, counter)
 	return err
 }

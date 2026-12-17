@@ -132,7 +132,7 @@ func RequiresApprovalByPolicy(totalCents, limitCents int64) bool {
 }
 
 func ValidCFDIStatus(s string) bool {
-	return s == "vigente" || s == "cancelado" || s == "desconocido" || s == "no_aplica" || s == ""
+	return s == "vigente" || s == "cancelado" || s == "desconocido" || s == "no_aplica" || s == "sin_verificar" || s == "no_encontrado" || s == ""
 }
 func ValidApprovalStatus(s string) bool {
 	return s == "pendiente" || s == "aprobado" || s == "rechazado" || s == ""

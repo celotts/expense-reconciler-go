@@ -5,9 +5,15 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
+)
+
+var (
+	uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	rfcRe  = regexp.MustCompile(`^[A-ZÑ&]{3,4}[0-9]{6}[A-Z0-9]{3}$`)
 )
 
 type Client struct {
@@ -20,14 +26,24 @@ type Result struct {
 }
 
 func (c Client) Verify(ctx context.Context, uuid, issuerRFC, receiverRFC string, totalCents int64) (Result, error) {
+	// Nada del documento entra crudo al SOAP: formato estricto o no se consulta.
+	uuid = strings.TrimSpace(uuid)
+	issuerRFC = strings.ToUpper(strings.TrimSpace(issuerRFC))
+	receiverRFC = strings.ToUpper(strings.TrimSpace(receiverRFC))
+	if !uuidRe.MatchString(uuid) || !rfcRe.MatchString(issuerRFC) || !rfcRe.MatchString(receiverRFC) || totalCents < 0 {
+		return Result{Status: "sin_verificar", Message: "El CFDI no trae UUID/RFC con formato válido para consultar al SAT."}, nil
+	}
 	total := fmt.Sprintf("%d.%02d", totalCents/100, totalCents%100)
 	expr := fmt.Sprintf("?re=%s&rr=%s&tt=%s&id=%s", issuerRFC, receiverRFC, total, uuid)
 	body := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:tem="http://tempuri.org/"><soapenv:Body><tem:Consulta><tem:expresionImpresa><![CDATA[%s]]></tem:expresionImpresa></tem:Consulta></soapenv:Body></soapenv:Envelope>`, expr)
-	url := c.URL
-	if url == "" {
-		url = "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"
+	endpoint := c.URL
+	if endpoint == "" {
+		endpoint = "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"
 	}
-	req, err := http.NewRequestWithContext(ctx, "POST", url, strings.NewReader(body))
+	if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
+		return Result{Status: "sin_verificar", Message: "La dirección del servicio SAT no es segura (debe ser https)."}, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return Result{}, err
 	}

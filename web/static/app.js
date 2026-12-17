@@ -83,7 +83,7 @@ const STATUS = {
   sin_conciliar: ["Sin conciliar", "warn"], ignorado: ["Ignorado", "neutral"],
   banco: ["Banco", "info"], caja_chica: ["Caja chica", "warn"], tarjeta: ["Tarjeta", "info"],
   aprobado: ["Aprobado", "ok"], rechazado: ["Rechazado", "bad"],
-  vigente: ["CFDI vigente", "ok"], cancelado: ["CFDI cancelado", "bad"], desconocido: ["CFDI por verificar", "warn"], no_aplica: ["Sin CFDI", "neutral"],
+  vigente: ["CFDI vigente", "ok"], cancelado: ["CFDI cancelado", "bad"], desconocido: ["CFDI por verificar", "warn"], no_aplica: ["Sin CFDI", "neutral"], sin_verificar: ["SAT sin verificar", "warn"], no_encontrado: ["SAT no encontrado", "bad"],
 };
 function badge(status) {
   const [label, tone] = STATUS[status] || [String(status || "—").replace(/_/g, " "), "neutral"];
@@ -94,6 +94,7 @@ const isAdmin = () => role() === "admin" || role() === "administrador";
 const canCloseExport = () => isAdmin() || role() === "contador";
 const canReconcile = () => isAdmin() || role() === "contador";
 const canCapture = () => ["admin", "administrador", "contador", "operador", "digitalizador"].includes(role());
+const canApprove = () => ["admin", "administrador", "contador", "aprobador"].includes(role());
 const roleLabel = () => ({ admin: "Administrador", administrador: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", solo_lectura: "Solo lectura" }[role()] || role() || "—");
 
 let toastTimer = null;
@@ -128,10 +129,25 @@ async function doRefresh() {
     }).then(async (r) => {
       if (!r.ok) return false;
       store.saveSession(await r.json());
+      lastServerActivity = Date.now();
       return true;
     }).catch(() => false).finally(() => { refreshing = null; });
   }
   return refreshing;
+}
+/* Expiración del access token (solo para refrescar ANTES de que venza:
+   así ver un documento no sale primero con 401 en consola y luego reintenta). */
+function accessExpiresAt() {
+  try {
+    const payload = store.access.split(".")[1].replace(/-/g, "+").replace(/_/g, "/");
+    return (JSON.parse(atob(payload)).exp || 0) * 1000;
+  } catch { return 0; }
+}
+async function ensureFreshAccess() {
+  if (!store.access || !store.refresh) return false;
+  const exp = accessExpiresAt();
+  if (exp && exp - Date.now() < 90000) return doRefresh();
+  return true;
 }
 /* Última vez que el servidor vio actividad: leer/desplazar también cuenta,
    así la inactividad de 15 min no mata una sesión en uso (ver noteActivity). */
@@ -140,7 +156,8 @@ function sessionExpired() {
   store.clear(); state.batches = []; state.sources = []; showAuth();
   return new Error("Tu sesión expiró. Inicia sesión de nuevo.");
 }
-async function api(path, opts = {}, attempts = 0) {
+async function api(path, opts = {}, attempts = 0, refreshed = false) {
+  if (!attempts && !path.startsWith("/api/auth/")) await ensureFreshAccess();
   const accessUsed = store.access;
   const headers = Object.assign({}, opts.headers || {});
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
@@ -155,8 +172,8 @@ async function api(path, opts = {}, attempts = 0) {
     /* Carrera de rotación: otra petición paralela ya refrescó y el token con
        el que salió esta petición quedó viejo. Reintentar con el token actual
        sin refrescar otra vez (eso invalidaría el acceso recién emitido). */
-    if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1);
-    if (attempts < 2 && store.refresh && await doRefresh()) return api(path, opts, attempts + 1);
+    if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1, refreshed);
+    if (!refreshed && store.refresh && await doRefresh()) return api(path, opts, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) throw new Error(await errorMessage(res, path));
@@ -165,7 +182,8 @@ async function api(path, opts = {}, attempts = 0) {
   return ct.includes("json") ? res.json() : res.text();
 }
 
-function apiUpload(path, formData, onProgress, attempts = 0) {
+async function apiUpload(path, formData, onProgress, attempts = 0, refreshed = false) {
+  if (!attempts) await ensureFreshAccess();
   return new Promise((resolve, reject) => {
     const accessUsed = store.access;
     const xhr = new XMLHttpRequest();
@@ -181,10 +199,10 @@ function apiUpload(path, formData, onProgress, attempts = 0) {
       if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
       if (xhr.status === 401) {
         if (store.access && store.access !== accessUsed && attempts < 3) {
-          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, refreshed)); } catch (err) { return reject(err); }
         }
-        if (attempts < 2 && store.refresh && await doRefresh()) {
-          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+        if (!refreshed && store.refresh && await doRefresh()) {
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, true)); } catch (err) { return reject(err); }
         }
         return reject(sessionExpired());
       }
@@ -221,15 +239,16 @@ async function errorMessage(res, path) {
   return detail && !base.includes(detail) ? base + " Detalle: " + detail : base;
 }
 /* Descarga / visor con Authorization (no se puede con <a> normal). */
-async function fetchBlob(path, attempts = 0) {
+async function fetchBlob(path, attempts = 0, refreshed = false) {
+  if (!attempts) await ensureFreshAccess();
   const accessUsed = store.access;
   const headers = {};
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
   lastServerActivity = Date.now();
   const res = await fetch(path, { headers });
   if (res.status === 401) {
-    if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1);
-    if (attempts < 2 && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1);
+    if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1, refreshed);
+    if (!refreshed && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) throw new Error(await errorMessage(res, path));
@@ -309,11 +328,24 @@ function requireCents(form, field, label, allowZero) {
 /* ---------- Autenticación ---------- */
 
 /* ---------- Cierre por inactividad (15 min, aviso 1 min antes) ---------- */
-let idleMinutes = 15, idleTimer = null, idleWarnTimer = null, lastActivity = Date.now();
+let idleMinutes = 15, idleTimer = null, idleWarnTimer = null, heartbeatTimer = null, lastActivity = Date.now();
 async function loadSessionPolicy() {
   try { const pol = await api("/api/session-policy"); if (pol && pol.idle_minutes > 0) idleMinutes = pol.idle_minutes; } catch { /* default 15 */ }
 }
-function stopIdleWatch() { clearTimeout(idleTimer); clearTimeout(idleWarnTimer); idleTimer = idleWarnTimer = null; }
+function stopIdleWatch() {
+  clearTimeout(idleTimer); clearTimeout(idleWarnTimer); clearInterval(heartbeatTimer);
+  idleTimer = idleWarnTimer = heartbeatTimer = null;
+}
+/* Ver un comprobante con la pestaña visible es uso real: la inactividad
+   no debe expulsar a mitad de lectura. Oculta o sin documento, sí cierra. */
+function isViewingDocument() {
+  return state.view === "comprobantes" && !!state.docDetailId && document.visibilityState === "visible";
+}
+function pingServerActivity() {
+  if (!store.access || Date.now() - lastServerActivity <= 4 * 60 * 1000) return;
+  lastServerActivity = Date.now();
+  api("/api/session-policy").catch(() => { /* api ya manda a login si expiró de verdad */ });
+}
 async function closeForInactivity() {
   stopIdleWatch();
   try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* servidor ya la revocó */ }
@@ -325,9 +357,18 @@ function armIdleWatch() {
   if (!store.access) return;
   const total = idleMinutes * 60 * 1000;
   idleWarnTimer = setTimeout(() => {
+    if (isViewingDocument()) { lastActivity = Date.now(); pingServerActivity(); armIdleWatch(); return; }
     if (Date.now() - lastActivity >= total - 60000) toast("Tu sesión se cerrará en 1 minuto por inactividad. Toca o escribe para seguir.", true);
   }, Math.max(1000, total - 60000));
-  idleTimer = setTimeout(() => { if (Date.now() - lastActivity >= total) closeForInactivity(); else armIdleWatch(); }, total);
+  idleTimer = setTimeout(() => {
+    if (isViewingDocument()) { lastActivity = Date.now(); pingServerActivity(); armIdleWatch(); return; }
+    if (Date.now() - lastActivity >= total) closeForInactivity(); else armIdleWatch();
+  }, total);
+  if (!heartbeatTimer) heartbeatTimer = setInterval(() => {
+    if (!store.access || document.visibilityState !== "visible") return;
+    if (isViewingDocument()) lastActivity = Date.now();
+    if (Date.now() - lastActivity < idleMinutes * 60 * 1000) pingServerActivity();
+  }, 60000);
 }
 function noteActivity() {
   if (!store.access) return;
@@ -336,12 +377,17 @@ function noteActivity() {
   /* Leer o desplazarse es actividad, pero el servidor solo ve peticiones:
      sin este aviso, a los 15 min revocaba la sesión aunque estuvieras usando
      la pantalla y el primer clic (p. ej. Ver comprobante) salía con 401. */
-  if (now - lastServerActivity > 4 * 60 * 1000) {
-    lastServerActivity = now;
-    api("/api/session-policy").catch(() => { /* api ya manda a login si expiró */ });
-  }
+  pingServerActivity();
 }
-["click", "keydown", "touchstart", "scroll"].forEach((ev) => document.addEventListener(ev, noteActivity, { passive: true }));
+["click", "keydown", "touchstart", "pointerdown", "mousemove", "wheel", "focusin"].forEach((ev) => document.addEventListener(ev, noteActivity, { passive: true }));
+document.addEventListener("scroll", noteActivity, { passive: true, capture: true });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible" || !store.access) return;
+  /* Volver a la pestaña tras inactividad real no resucita la sesión:
+     si pasó el límite, se cierra; si no, se refresca antes del próximo clic. */
+  if (Date.now() - lastActivity >= idleMinutes * 60 * 1000 && !isViewingDocument()) { closeForInactivity(); return; }
+  noteActivity(); ensureFreshAccess();
+});
 window.addEventListener("pageshow", (e) => { if (!store.access) showAuth(); else if (e.persisted) { lastActivity = Date.now(); armIdleWatch(); } });
 
 function showAuth() {
@@ -370,6 +416,12 @@ function setupAuth() {
   };
   tabL.addEventListener("click", () => switchTab(true));
   tabR.addEventListener("click", () => switchTab(false));
+  // Las credenciales demo solo se anuncian si el servidor sembró la demo
+  // (SEED_DEMO=true). Si está apagada, la caja queda oculta y no se
+  // promete un acceso que no existe.
+  fetch("/api/public-config").then((r) => (r.ok ? r.json() : null)).then((cfg) => {
+    if (cfg && cfg.demo_enabled) $("#demo-box").hidden = false;
+  }).catch(() => { /* sin config, demo oculta */ });
   $("#btn-demo").addEventListener("click", () => {
     $("#login-email").value = "admin@demo.local";
     $("#login-password").value = "Admin123!";
@@ -425,7 +477,7 @@ const NAV = [
     { id: "fuentes", label: "Fuentes de fondos", icon: "◎" },
     { id: "usuarios", label: "Usuarios", icon: "☺", adminOnly: true },
     { id: "sesiones", label: "Sesiones", icon: "⬢" },
-    { id: "auditoria", label: "Auditoría", icon: "☰" },
+    { id: "auditoria", label: "Auditoría", icon: "☰", contadorOnly: true },
   ] },
 ];
 const TITLES = {
@@ -440,11 +492,11 @@ const TITLES = {
   auditoria: ["Auditoría", "Qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
 };
 function visibleNavItems() {
-  return NAV.flatMap((g) => g.items).filter((i) => !i.adminOnly || isAdmin());
+  return NAV.flatMap((g) => g.items).filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
 }
 function renderNav() {
   $("#nav-lateral").innerHTML = NAV.map((g) => {
-    const items = g.items.filter((i) => !i.adminOnly || isAdmin());
+    const items = g.items.filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
     if (!items.length) return "";
     return `<div class="nav-group"><p class="nav-group__title">${esc(g.group)}</p>` +
       items.map((i) => `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}" aria-current="${state.view === i.id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("") +
@@ -468,7 +520,7 @@ function renderNav() {
   });
 }
 function go(view) {
-  if (view === "usuarios" && !isAdmin()) view = "panel";
+  if ((view === "usuarios" && !isAdmin()) || (view === "auditoria" && !canCloseExport())) view = "panel";
   state.view = view;
   const [title, sub] = TITLES[view] || [view, ""];
   $("#vista-titulo").textContent = title;
@@ -552,7 +604,7 @@ async function viewBatches() {
     const now = new Date();
     const detail = state.batchDetailId ? batches.find((b) => String(b.id) === String(state.batchDetailId)) : null;
     vistaEl().innerHTML = `
-      ${canCapture() ? `<section class="card"><h2>Crear lote</h2>
+      ${canCloseExport() ? `<section class="card"><h2>Crear lote</h2>
         <form id="form-lote"><div class="grid-3">
           <div class="field"><label for="lote-mes">Mes del periodo</label>
             <select id="lote-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
@@ -879,8 +931,10 @@ async function viewDocuments() {
           showUploadProgress($("#upload-progress"), Math.round((i + 1) * 100 / list.length), `Ticket ${i + 1} de ${list.length} terminado. Tiempo: ${elapsed()}`);
         }
         const missing = (d) => [!d.issuer_name && "emisor", !d.issued_at && "fecha", !(Number(d.total_cents) > 0) && "total", !d.issuer_rfc && "RFC", !d.folio && !d.uuid && "folio"].filter(Boolean);
+        const esRfcDistinto = (d) => d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || d.deductible_reason || "");
         const classify = (d) => d.status === "duplicado" ? ["Duplicado", "badge--bad"]
           : d.extraction_status === "error" ? ["Error de lectura", "badge--bad"]
+          : esRfcDistinto(d) && !missing(d).length ? ["Completo · No deducible", "badge--warn"]
           : d.status === "requiere_revision" || missing(d).length ? ["Incompleto / revisar", "badge--warn"]
           : ["Leído sin error", "badge--good"];
         const counts = { ok: 0, review: 0, dup: 0 };
@@ -949,9 +1003,11 @@ async function showDocument(id, keepScroll) {
   try {
     const d = await api("/api/documents/" + encodeURIComponent(id));
     const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
+    const rfcDistinto = d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || "");
+    const motivoTxt = rfcDistinto ? "Lectura completa · No deducible por RFC receptor: " : "Motivo de revisión: ";
     box.innerHTML = `<section class="card" aria-labelledby="doc-titulo">
       <h2 id="doc-titulo">${esc(d.issuer_name || "Comprobante")} ${badge(d.status)}</h2>
-      ${d.review_reason ? `<p class="form-error">Motivo de revisión: ${esc(d.review_reason)}</p>` : ""}
+      ${d.review_reason ? `<p class="form-error">${motivoTxt}${esc(d.review_reason)}</p>` : ""}
       ${canCapture() && d.has_original && (d.status === "requiere_revision" || d.status === "pendiente") ? `
         <p><button class="btn btn--primary" type="button" id="doc-reprocess">Volver a leer con IA</button>
         <span class="muted small">Lee el original ya guardado, sin volver a subirlo y sin alterarlo.</span></p>
@@ -974,19 +1030,19 @@ async function showDocument(id, keepScroll) {
             <dt>Total</dt><dd><strong>${money(d.total_cents)} ${esc(d.currency || "MXN")}</strong></dd>
             <dt>Forma / método pago</dt><dd>${esc(d.payment_form || "—")} / ${esc(d.payment_method || "—")}${d.missing_complement ? ` <span class="badge badge--warn">Falta complemento de pago</span>` : ""}</dd>
             <dt>Uso CFDI</dt><dd>${esc(d.cfdi_use || "—")}</dd>
-            <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> <button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button></dd>
+            <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> ${canCloseExport() ? `<button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button>` : ""}</dd>
             <dt>Retenciones ISR / IVA</dt><dd>${money(d.retention_isr_cents)} / ${money(d.retention_iva_cents)}</dd>
             <dt>Cuenta / centro costo</dt><dd>${esc(d.accounting_account || "—")} / ${esc(d.cost_center || "—")}</dd>
-            <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
+            <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
             <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
             <dt>Aprobación</dt><dd>${badge(d.approval_status || "aprobado")}${d.approver_name ? ` por ${esc(d.approver_name)}` : ""}${d.approved_at ? ` · ${fmtDateTime(d.approved_at)}` : ""}${d.approval_reason ? `<br><span class="muted small">${esc(d.approval_reason)}</span>` : ""}</dd>
-            <dt>Cadena de custodia</dt><dd>Origen: ${esc(d.origin || "—")}${d.extemporaneous ? ` <span class="badge badge--warn">Extemporáneo · pertenece a ${esc(String(d.accounting_period_year))}-${esc(String(d.accounting_period_month).padStart(2,"0"))}</span>` : ""}${d.spot_check_required ? ` <span class="badge badge--info">En muestra 5%</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Muestra correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Muestra incorrecta</button>` : ""}</dd>
+            <dt>Cadena de custodia</dt><dd>Origen: ${esc(d.origin || "—")}${d.extemporaneous ? ` <span class="badge badge--warn">Extemporáneo · pertenece a ${esc(String(d.accounting_period_year))}-${esc(String(d.accounting_period_month).padStart(2,"0"))}</span>` : ""}${d.spot_check_required ? ` <span class="badge badge--info">En muestra 5%</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canApprove() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Muestra correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Muestra incorrecta</button>` : ""}</dd>
             <dt>Extracción</dt><dd>${esc(d.extraction_status || "—")}</dd>
             <dt>Archivo</dt><dd>${esc(d.file_name || "—")}</dd>
             <dt>Huella SHA-256</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
           </dl>
-          ${canReconcile() && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
+          ${canApprove() && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
             <h3>Aprobación del gasto</h3>
             <p class="muted small">Supera el límite de la empresa. No puedes aprobar un gasto que tú capturaste.</p>
             <div class="field"><label for="ap-reason">Motivo (obligatorio si rechazas)</label><input id="ap-reason" name="reason" placeholder="Motivo de aprobación o rechazo"></div>
@@ -1015,7 +1071,7 @@ async function showDocument(id, keepScroll) {
                 <option value="PPD" ${d.payment_method === "PPD" ? "selected" : ""}>PPD (requiere complemento)</option></select></div>
               <div class="field"><label for="de-uso">Uso CFDI</label><input id="de-uso" name="cfdi_use" value="${esc(d.cfdi_use || "")}" placeholder="G03"></div>
               <div class="field"><label for="de-estado-cfdi">Estado CFDI ${canReconcile() ? "" : "(solo contador/admin)"}</label><select id="de-estado-cfdi" name="cfdi_status" ${canReconcile() ? "" : "disabled"}>
-                ${["desconocido", "vigente", "cancelado", "no_aplica"].map((v) => `<option value="${v}" ${d.cfdi_status === v ? "selected" : ""}>${STATUS[v][0]}</option>`).join("")}</select></div>
+                ${["desconocido", "vigente", "cancelado", "no_aplica", "sin_verificar", "no_encontrado"].map((v) => `<option value="${v}" ${d.cfdi_status === v ? "selected" : ""}>${STATUS[v][0]}</option>`).join("")}</select></div>
               <label class="check"><input type="checkbox" name="has_payment_complement" ${d.has_payment_complement ? "checked" : ""}> Ya tiene complemento de pago</label>
               <div class="field"><label for="de-ret-isr">Retención ISR (MXN)</label><input id="de-ret-isr" name="retention_isr" inputmode="decimal" value="${centsToInput(d.retention_isr_cents)}"></div>
               <div class="field"><label for="de-ret-iva">Retención IVA (MXN)</label><input id="de-ret-iva" name="retention_iva" inputmode="decimal" value="${centsToInput(d.retention_iva_cents)}"></div>
@@ -1112,13 +1168,23 @@ async function showDocument(id, keepScroll) {
 async function loadOriginal(id, doc) {
   const body = $("#original-body"), actions = $("#original-actions");
   try {
-    const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${/\.(heic|heif|avif|tiff?|bmp|gif|webp|pdf)$/i.test(doc.file_name || "") ? "preview" : "original"}`);
-    const blob = await res.blob();
-    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
     const name = (doc.file_name || "").toLowerCase();
+    const isPdf = name.endsWith(".pdf") || (doc.mime || "").toLowerCase().includes("pdf");
+    // PDF: se muestra el original intacto en el visor del navegador (todas
+    // las páginas, texto legible). La copia JPEG de la primera página se
+    // veía casi en blanco cuando el contenedor no tenía fuentes.
+    // Solo los formatos que el navegador no pinta usan copia de vista previa.
+    const endpoint = /\.(heic|heif|avif|tiff?|bmp|gif|webp)$/i.test(name) ? "preview" : "original";
+    const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${endpoint}`);
+    let blob = await res.blob();
+    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
+    if (isPdf && !type.includes("pdf")) blob = new Blob([blob], { type: "application/pdf" });
     if (state.originalUrl) URL.revokeObjectURL(state.originalUrl);
     state.originalUrl = URL.createObjectURL(blob);
-    actions.innerHTML = `<span class="zoom-controls"><button class="btn btn--ghost btn--sm" type="button" id="zoom-out" aria-label="Alejar imagen">−</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-reset">100%</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-in" aria-label="Acercar imagen">+</button></span> <a class="btn btn--ghost btn--sm" href="${state.originalUrl}" target="_blank" rel="noopener">Abrir en otra pestaña</a>`;
+    const zoomHtml = type.startsWith("image/")
+      ? `<span class="zoom-controls"><button class="btn btn--ghost btn--sm" type="button" id="zoom-out" aria-label="Alejar imagen">−</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-reset">100%</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-in" aria-label="Acercar imagen">+</button></span> `
+      : "";
+    actions.innerHTML = `${zoomHtml}<a class="btn btn--ghost btn--sm" href="${state.originalUrl}" target="_blank" rel="noopener">Abrir en otra pestaña</a>`;
     if (type.startsWith("image/")) {
       body.innerHTML = `<div class="zoom-wrap"><img id="original-img" src="${state.originalUrl}" alt="Imagen del documento original de ${esc(doc.issuer_name || "comprobante")}"></div>`;
       let zoom = 1;
@@ -1129,7 +1195,7 @@ async function loadOriginal(id, doc) {
       reset.addEventListener("click", () => { zoom = 1; applyZoom(); });
       img.addEventListener("dblclick", () => { zoom = zoom === 1 ? 2 : 1; applyZoom(); });
     } else if (type.includes("pdf") || name.endsWith(".pdf")) {
-      body.innerHTML = `<iframe src="${state.originalUrl}" title="PDF del documento original"></iframe>`;
+      body.innerHTML = `<iframe class="pdf-frame" src="${state.originalUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF del documento original"></iframe>`;
     } else if (type.includes("xml") || type.startsWith("text/") || name.endsWith(".xml")) {
       const text = await blob.text();
       body.innerHTML = `<pre tabindex="0" aria-label="Contenido XML del documento original">${esc(text)}</pre>`;
@@ -1349,7 +1415,7 @@ async function viewReconciliation() {
               : (m.transaction_description || m.bank_transaction_label || "Movimiento");
             return `<tr><td data-label="Comprobante(s)">${esc(docText)}</td>
               <td data-label="Movimiento">${esc(txnText)}</td>
-              <td data-label="Monto" class="num">${m.amount_cents == null ? "—" : money(m.amount_cents)}</td>
+              <td data-label="Monto" class="num">${(m.document_total_cents ?? m.amount_cents) == null ? "—" : money(m.document_total_cents ?? m.amount_cents)}</td>
               <td data-label="Fecha" class="nowrap">${fmtDateTime(m.created_at)}</td>
               <td data-label="Acciones" class="cell-actions">
                 ${canReconcile() ? `<button class="btn btn--ghost btn--sm" type="button" data-undo="${esc(m.id)}">Deshacer</button>` : ""}
@@ -1451,7 +1517,7 @@ async function viewSources() {
     const sources = await loadSources(true);
     const editing = sources.find((s) => String(s.id) === String(state.editingSourceId));
     vistaEl().innerHTML = `
-      ${canCapture() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
+      ${isAdmin() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
         <form id="form-source"><div class="grid-3">
           <div class="field"><label for="src-name">Nombre</label>
             <input id="src-name" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. BBVA nómina, Caja chica oficina"></div>
@@ -1494,7 +1560,7 @@ async function viewSources() {
             <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
             <td data-label="Por reponer" class="num"><strong>${s.type === "caja_chica" ? money(s.por_reponer_cents) : "—"}</strong></td>
             <td data-label="Acciones" class="cell-actions">
-              ${canCapture() ? `<button class="btn btn--ghost btn--sm" type="button" data-source-edit="${esc(s.id)}">Editar</button>` : ""}
+              ${isAdmin() ? `<button class="btn btn--ghost btn--sm" type="button" data-source-edit="${esc(s.id)}">Editar</button>` : ""}
             </td></tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica; luego podrás crear lotes sobre esa fuente.")}
       </section>`;
@@ -1547,14 +1613,14 @@ async function viewUsers() {
       <section class="card"><h2>Activación por cliente</h2><p class="muted">Todo apagado en desarrollo. Se enciende por configuración cuando se necesite, sin tocar código.</p>
       ${(activation.items||[]).map((i)=>`<p><strong>${esc(i.name)}:</strong> <span class="badge ${i.enabled?"badge--ok":"badge--neutral"}">${i.enabled?"Encendido":"Apagado"}</span><br><span class="muted small">Interruptor: ${esc(i.switch)}. Falta: ${esc(i.missing)}</span></p>`).join("")}</section>
       <section class="card"><h2>Mi MFA</h2><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
-      <div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div><div id="mfa-box"></div></section>
+      ${me.user&&me.user.mfa_enabled?`<div class="grid-2"><div class="field"><label for="mfa-disable-password">Tu contraseña</label><input id="mfa-disable-password" type="password" autocomplete="current-password"></div><div class="field"><label for="mfa-disable-code">Código MFA vigente</label><input id="mfa-disable-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="actions"><button class="btn btn--ghost" type="button" id="mfa-disable">Desactivar MFA</button></div>`:`<div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div>`}<div id="mfa-box"></div></section>
       <section class="card"><h2>Invitar / crear usuario</h2>
         <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> aprueba y revisa muestra. <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta. <strong>Administrador:</strong> todo, incluidos usuarios.</p>
         <form id="form-user"><div class="grid-2">
           <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
           <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
-          <div class="field"><label for="usr-password">Contraseña temporal (mínimo 8)</label>
-            <input id="usr-password" name="password" type="password" autocomplete="new-password" required minlength="8"></div>
+          <div class="field"><label for="usr-password">Contraseña temporal (mínimo 10, con mayúscula, número y símbolo)</label>
+            <input id="usr-password" name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="72"></div>
           <div class="field"><label for="usr-role">Rol</label>
             <select id="usr-role" name="role">
               <option value="digitalizador">Digitalizador</option><option value="aprobador">Aprobador</option><option value="lectura">Solo lectura</option>
@@ -1575,6 +1641,7 @@ async function viewUsers() {
           </tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin usuarios", "Crea el primer usuario de tu equipo.")}
       </section>`;
+    const disBtn=$("#mfa-disable"); if(disBtn) disBtn.addEventListener("click",async()=>{try{await api("/api/auth/mfa/disable",{method:"POST",body:{password:$("#mfa-disable-password").value,code:$("#mfa-disable-code").value.trim()}});toast("MFA desactivado.");viewUsers();}catch(e){toast(e.message,true);}});
     const meBtn=$("#mfa-enroll"); if(meBtn) meBtn.addEventListener("click",async()=>{try{const r=await api("/api/auth/mfa/enroll",{method:"POST",body:{}});$("#mfa-box").innerHTML=`<p>Secreto para tu app autenticadora:</p><p><code>${esc(r.secret)}</code></p><p class="muted small">${esc(r.otpauth_url)}</p><div class="field"><label for="mfa-code">Código de 6 dígitos</label><input id="mfa-code" inputmode="numeric"></div><button class="btn btn--primary" type="button" id="mfa-confirm">Confirmar MFA</button>`;$("#mfa-confirm").addEventListener("click",async()=>{try{const c=await api("/api/auth/mfa/confirm",{method:"POST",body:{code:$("#mfa-code").value.trim()}});$("#mfa-box").innerHTML=`<p><strong>MFA activado.</strong> Guarda estos códigos de recuperación fuera del sistema:</p><p><code>${esc((c.recovery_codes||[]).join(" · "))}</code></p>`;toast("MFA activado.");}catch(e){toast(e.message,true);}});}catch(e){toast(e.message,true);}});
     $("#form-company").addEventListener("submit", async (ev) => {
       ev.preventDefault();

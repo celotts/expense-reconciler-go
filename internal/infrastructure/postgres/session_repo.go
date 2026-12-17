@@ -21,7 +21,7 @@ func scanSession(row pgx.Row) (*auth.Session, error) {
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, shared.ErrNotFound
 	}
-	return &s, err
+	return &s, mapErr(err)
 }
 func (r SessionRepo) CreateSession(ctx context.Context, s *auth.Session) error {
 	_, err := r.Pool.Exec(ctx, `INSERT INTO sessions(id,tenant_id,user_id,device,refresh_hash,access_jti,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
@@ -35,7 +35,7 @@ func (r SessionRepo) GetSessionByRefreshHash(ctx context.Context, hash string) (
 	return scanSession(r.Pool.QueryRow(ctx, `SELECT `+sessionCols+` FROM sessions WHERE refresh_hash=$1`, hash))
 }
 func (r SessionRepo) UpdateSessionTokens(ctx context.Context, id, refreshHash, jti string) error {
-	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET refresh_hash=$2, access_jti=$3, last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id, refreshHash, jti)
+	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET prev_refresh_hash=refresh_hash, refresh_hash=$2, access_jti=$3, last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id, refreshHash, jti)
 	return mapErr(err)
 }
 func (r SessionRepo) RevokeSession(ctx context.Context, tenantID, userID, id string) error {
@@ -74,4 +74,13 @@ func (r SessionRepo) ListSessions(ctx context.Context, tenantID, userID string) 
 func (r SessionRepo) TouchSession(ctx context.Context, id string) error {
 	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id)
 	return err
+}
+
+// GetSessionByPrevRefreshHash detecta reuso de un refresh ya rotado:
+// señal clásica de robo de token; el servicio revoca la sesión entera.
+func (r SessionRepo) GetSessionByPrevRefreshHash(ctx context.Context, hash string) (*auth.Session, error) {
+	if hash == "" {
+		return nil, shared.ErrNotFound
+	}
+	return scanSession(r.Pool.QueryRow(ctx, `SELECT `+sessionCols+` FROM sessions WHERE prev_refresh_hash=$1 AND revoked_at IS NULL`, hash))
 }

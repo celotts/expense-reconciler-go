@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -52,7 +54,8 @@ func (s Service) idle() time.Duration {
 
 // ValidPassword: política mínima para empresa (10+, mayúscula, minúscula, número y símbolo).
 func ValidPassword(pw string) bool {
-	if len(pw) < 10 {
+	// bcrypt trunca a 72 bytes: más larga daría equivalencias silenciosas.
+	if len(pw) < 10 || len(pw) > 72 {
 		return false
 	}
 	var up, low, dig, sym bool
@@ -71,7 +74,18 @@ func ValidPassword(pw string) bool {
 	return up && low && dig && sym
 }
 
-const passwordMsg = "la contraseña debe tener al menos 10 caracteres, con mayúscula, minúscula, número y símbolo (ejemplo: ClaveSegura2026!)"
+const passwordMsg = "la contraseña debe tener entre 10 y 72 caracteres, con mayúscula, minúscula, número y símbolo (ejemplo: ClaveSegura2026!)"
+
+var emailRe = regexp.MustCompile(`^[^@\s]+@[^@\s]+\.[^@\s]+$`)
+
+func validEmail(email string) bool {
+	email = strings.TrimSpace(email)
+	return len(email) <= 254 && emailRe.MatchString(email)
+}
+
+// dummyHash: comparar contra esto cuando el correo no existe, para que el
+// tiempo de respuesta no revele qué cuentas existen (enumeración).
+const dummyHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
 
 func (s Service) startSession(ctx context.Context, user *domauth.User, device string) (*SessionTokens, error) {
 	if device == "" {
@@ -99,13 +113,13 @@ func (s Service) startSession(ctx context.Context, user *domauth.User, device st
 
 func (s Service) Register(ctx context.Context, companyName, rfc, name, email, password string) (*domauth.User, *tenant.Tenant, *SessionTokens, error) {
 	rfc = reconciliation.NormalizeRFC(rfc)
-	if strings.TrimSpace(companyName) == "" || strings.TrimSpace(name) == "" {
+	if strings.TrimSpace(companyName) == "" || strings.TrimSpace(name) == "" || len(companyName) > 200 || len(name) > 200 {
 		return nil, nil, nil, shared.Validation("el nombre de la empresa y tu nombre son obligatorios")
 	}
 	if !reconciliation.ValidRFC(rfc) {
 		return nil, nil, nil, shared.Validation("el RFC de la empresa no tiene un formato válido (ejemplo: ABC010101AA1)")
 	}
-	if !strings.Contains(email, "@") {
+	if !validEmail(email) {
 		return nil, nil, nil, shared.Validation("el correo no es válido")
 	}
 	if !ValidPassword(password) {
@@ -142,11 +156,19 @@ func (s Service) Login(ctx context.Context, email, password, device string) (*do
 	return s.LoginMFA(ctx, email, password, device, "")
 }
 func (s Service) LoginMFA(ctx context.Context, email, password, device, mfaCode string) (*domauth.User, *tenant.Tenant, *SessionTokens, error) {
+	if len(device) > 200 {
+		device = device[:200]
+	}
 	u, err := s.Users.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
 	if err == nil && u.LockedUntil != nil && time.Now().Before(*u.LockedUntil) {
 		return nil, nil, nil, fmt.Errorf("%w: cuenta bloqueada temporalmente por intentos fallidos; espera unos minutos o pide al administrador que la desbloquee", shared.ErrUnauthorized)
 	}
-	if err != nil || !u.Active || !s.Hasher.Compare(u.PasswordHash, password) {
+	hash := dummyHash
+	if err == nil && u != nil {
+		hash = u.PasswordHash
+	}
+	passwordOK := s.Hasher.Compare(hash, password)
+	if err != nil || !u.Active || !passwordOK {
 		if err == nil && u.Active {
 			maxF := s.MaxFailedLogin
 			if maxF <= 0 {
@@ -163,11 +185,15 @@ func (s Service) LoginMFA(ctx context.Context, email, password, device, mfaCode 
 	}
 	if u.MFAEnabled {
 		secret, derr := security.DecryptSecret(s.MFASecretKey, u.MFASecretEnc)
-		ok := derr == nil && security.ValidTOTP(secret, mfaCode)
+		counter, totpOK := security.ValidTOTPCounter(secret, mfaCode)
+		ok := derr == nil && totpOK && counter > u.MFALastCounter
+		if ok {
+			_ = s.Users.SetMFALastCounter(ctx, u.ID, counter)
+		}
 		if !ok && mfaCode != "" {
 			hashes := strings.Split(u.MFARecoveryHashes, ",")
 			for i, h := range hashes {
-				if h == security.HashToken(strings.ToUpper(strings.TrimSpace(mfaCode))) {
+				if subtle.ConstantTimeCompare([]byte(h), []byte(security.HashToken(strings.ToUpper(strings.TrimSpace(mfaCode))))) == 1 {
 					ok = true
 					hashes = append(hashes[:i], hashes[i+1:]...)
 					_ = s.Users.UpdateMFA(ctx, u.ID, u.MFASecretEnc, true, strings.Join(hashes, ","))
@@ -207,7 +233,16 @@ func deviceOr(d string) string {
 // Refresh rotates the refresh token: the old one stops working immediately.
 func (s Service) Refresh(ctx context.Context, refreshToken string) (*SessionTokens, error) {
 	sess, err := s.Users.GetSessionByRefreshHash(ctx, security.HashToken(refreshToken))
-	if err != nil || sess.RevokedAt != nil || time.Now().After(sess.ExpiresAt) {
+	if err != nil {
+		// Reuso de un refresh ya rotado = posible robo: se revoca la sesión.
+		// Gracia de 30s: dos pestañas refrescando a la vez no es robo.
+		if prev, perr := s.Users.GetSessionByPrevRefreshHash(ctx, security.HashToken(refreshToken)); perr == nil && prev != nil && time.Since(prev.LastUsedAt) > 30*time.Second {
+			_ = s.Users.RevokeSession(ctx, prev.TenantID, prev.UserID, prev.ID)
+			s.audit(ctx, prev.TenantID, prev.UserID, "", "sesion_revocada_reuso_refresh", "Se detectó el reuso de un token de sesión ya rotado y la sesión se revocó por seguridad.")
+		}
+		return nil, fmt.Errorf("%w: la sesión expiró, inicia sesión de nuevo", shared.ErrUnauthorized)
+	}
+	if sess.RevokedAt != nil || time.Now().After(sess.ExpiresAt) {
 		return nil, fmt.Errorf("%w: la sesión expiró, inicia sesión de nuevo", shared.ErrUnauthorized)
 	}
 	if time.Since(sess.LastUsedAt) > s.idle() {
@@ -236,7 +271,10 @@ func (s Service) CreateUser(ctx context.Context, tenantID, name, email, password
 	if !domauth.ValidRole(role) {
 		return nil, shared.Validation("el rol debe ser admin, contador, aprobador, digitalizador o lectura")
 	}
-	if !strings.Contains(email, "@") {
+	if strings.TrimSpace(name) == "" || len(name) > 200 {
+		return nil, shared.Validation("el nombre es obligatorio")
+	}
+	if !validEmail(email) {
 		return nil, shared.Validation("el correo no es válido")
 	}
 	if !ValidPassword(password) {

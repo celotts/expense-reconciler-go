@@ -35,7 +35,7 @@ type Authenticator struct {
 func (a Authenticator) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-		if token == "" || token == r.Header.Get("Authorization") {
+		if token == "" || len(token) > 4096 || token == r.Header.Get("Authorization") {
 			unauthorized(w)
 			return
 		}

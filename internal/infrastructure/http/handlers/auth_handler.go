@@ -8,6 +8,7 @@ import (
 
 	appauth "expense-reconciler-go/internal/application/auth"
 	domauth "expense-reconciler-go/internal/domain/auth"
+	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/tenant"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
@@ -149,7 +150,7 @@ func (h AuthHandler) UpdateCompany(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Name = strings.TrimSpace(req.Name)
 	req.RFC = strings.ToUpper(strings.TrimSpace(req.RFC))
-	if req.Name == "" || len(req.RFC) < 12 || len(req.RFC) > 13 {
+	if req.Name == "" || len(req.Name) > 200 || !rec.ValidRFC(req.RFC) {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "Escribe el nombre de la empresa y un RFC válido de 12 o 13 caracteres."})
 		return
 	}

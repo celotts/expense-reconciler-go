@@ -35,14 +35,25 @@ func TOTPCode(secret string, at time.Time) (string, error) {
 	return fmt.Sprintf("%06d", code), nil
 }
 func ValidTOTP(secret, code string) bool {
+	_, ok := ValidTOTPCounter(secret, code)
+	return ok
+}
+
+// ValidTOTPCounter devuelve el contador (ventana de 30s) que coincidió,
+// para rechazar la repetición del mismo código dentro de su ventana.
+func ValidTOTPCounter(secret, code string) (int64, bool) {
 	code = strings.TrimSpace(code)
+	if len(code) != 6 {
+		return 0, false
+	}
 	for _, d := range []time.Duration{-30 * time.Second, 0, 30 * time.Second} {
-		c, err := TOTPCode(secret, time.Now().Add(d))
+		at := time.Now().Add(d)
+		c, err := TOTPCode(secret, at)
 		if err == nil && hmac.Equal([]byte(c), []byte(code)) {
-			return true
+			return at.Unix() / 30, true
 		}
 	}
-	return false
+	return 0, false
 }
 func EncryptSecret(keyMaterial, plain string) (string, error) {
 	key := sha256.Sum256([]byte(keyMaterial))

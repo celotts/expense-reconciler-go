@@ -139,9 +139,37 @@ func RenderCSV(rows [][]string) []byte {
 	var buf bytes.Buffer
 	buf.Write([]byte{0xEF, 0xBB, 0xBF}) // BOM so Excel opens accents correctly
 	w := csv.NewWriter(&buf)
-	_ = w.WriteAll(rows)
+	for _, row := range rows {
+		safe := make([]string, len(row))
+		for i, cell := range row {
+			safe[i] = csvSafeCell(cell)
+		}
+		_ = w.Write(safe)
+	}
 	w.Flush()
 	return buf.Bytes()
+}
+
+// csvSafeCell neutraliza inyección de fórmulas en Excel/Sheets: una celda
+// que empieza con = + - @ (y no es un número) se marca como texto.
+func csvSafeCell(cell string) string {
+	trimmed := strings.TrimLeft(cell, " \t\r")
+	if trimmed == "" {
+		return cell
+	}
+	switch trimmed[0] {
+	case '=', '+', '@', '|', '%':
+		return "'" + cell
+	case '-':
+		// "-123.45" es monto válido; "-2+3" o "-cmd" es fórmula.
+		rest := strings.TrimSpace(trimmed[1:])
+		for _, r := range rest {
+			if (r < '0' || r > '9') && r != '.' && r != ',' {
+				return "'" + cell
+			}
+		}
+	}
+	return cell
 }
 
 // RenderXLSX writes a real minimal .xlsx (zip of SpreadsheetML parts).

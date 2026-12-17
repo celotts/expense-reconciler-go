@@ -6,7 +6,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-expense}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gastos}
     ports:
-      - "5436:5432"
+      - "127.0.0.1:5436:5432"
     volumes:
       - expense_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -24,7 +24,7 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgres://expense:expense@postgres:5432/expense?sslmode=disable}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-cambiar-en-produccion-0123456789}
       FILE_STORAGE_DIR: /data/files
-      SEED_DEMO: ${SEED_DEMO:-true}
+      SEED_DEMO: ${SEED_DEMO:-false}
       OLLAMA_URL: ${OLLAMA_URL:-off}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
       ACCESS_TTL_MINUTES: ${ACCESS_TTL_MINUTES:-15}
@@ -39,10 +39,20 @@ services:
       TLS_KEY_FILE: ${TLS_KEY_FILE:-}
       FORCE_HTTPS: ${FORCE_HTTPS:-false}
       BACKUP_EXTERNAL_DIR: ${BACKUP_EXTERNAL_DIR:-}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8083:8083"
+      - "127.0.0.1:8083:8083"
     volumes:
       - expense_files:/data/files
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy

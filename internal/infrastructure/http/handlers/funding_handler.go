@@ -28,12 +28,18 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 	if !rec.ValidFundingType(req.Type) {
 		return nil, shared.Validation("el tipo debe ser banco, caja_chica o tarjeta")
 	}
-	if req.Last4 != "" && len(req.Last4) != 4 {
-		return nil, shared.Validation("los últimos 4 dígitos deben ser exactamente 4")
+	if req.Last4 != "" && (len(req.Last4) != 4 || strings.Trim(req.Last4, "0123456789") != "") {
+		return nil, shared.Validation("los últimos 4 dígitos deben ser exactamente 4 números")
+	}
+	if len(req.Name) > 200 || len(req.Bank) > 100 {
+		return nil, shared.Validation("el nombre o el banco es demasiado largo")
 	}
 	cur := strings.ToUpper(strings.TrimSpace(req.Currency))
 	if cur == "" {
 		cur = "MXN"
+	}
+	if len(cur) != 3 || strings.Trim(cur, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {
+		return nil, shared.Validation("la moneda debe ser un código de 3 letras, por ejemplo MXN")
 	}
 	active := true
 	if req.Active != nil {

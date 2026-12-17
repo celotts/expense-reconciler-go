@@ -73,7 +73,7 @@ func (c client) upload(path, token, batchID, field, fileName string, data []byte
 func str(m map[string]any, k string) string  { s, _ := m[k].(string); return s }
 func num(m map[string]any, k string) float64 { n, _ := m[k].(float64); return n }
 
-const cfdiXML = `<?xml version="1.0"?><cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" Serie="A" Folio="123" Fecha="2026-01-15T10:00:00" SubTotal="1000.00" Moneda="MXN" Total="1160.00"><cfdi:Emisor Rfc="ABC010101AA1" Nombre="Proveedor SA"/><cfdi:Receptor Rfc="AAA010101AA1"/><cfdi:Conceptos><cfdi:Concepto Descripcion="Consultoría"/></cfdi:Conceptos><cfdi:Impuestos TotalImpuestosTrasladados="160.00"/><cfdi:Complemento><tfd:TimbreFiscalDigital UUID="aaaaaaaa-1111-2222-3333-444444444444"/></cfdi:Complemento></cfdi:Comprobante>`
+const cfdiXML = `<?xml version="1.0"?><cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" Version="4.0" Serie="A" Folio="123" FormaPago="03" MetodoPago="PUE" Fecha="2026-01-15T10:00:00" SubTotal="1000.00" Moneda="MXN" Total="1160.00"><cfdi:Emisor Rfc="ABC010101AA1" Nombre="Proveedor SA" RegimenFiscal="601"/><cfdi:Receptor Rfc="AAA010101AA1" UsoCFDI="G03"/><cfdi:Conceptos><cfdi:Concepto Descripcion="Consultoría"/></cfdi:Conceptos><cfdi:Impuestos TotalImpuestosTrasladados="160.00"/><cfdi:Complemento><tfd:TimbreFiscalDigital UUID="aaaaaaaa-1111-2222-3333-444444444444"/></cfdi:Complemento></cfdi:Comprobante>`
 
 func TestIntegration(t *testing.T) {
 	dbURL := os.Getenv("TEST_DATABASE_URL")
@@ -445,6 +445,20 @@ func TestIntegration(t *testing.T) {
 	}
 	if code, _, _ := c.do("GET", "/api/me", newAccess, nil); code != 401 {
 		t.Fatalf("access revocado debe ser 401, fue %d", code)
+	}
+	// Endurecimiento: SAT apagado deja sin_verificar sin romper la base,
+	// un HTML renombrado a .jpg no entra y la demo se desactiva al apagarla.
+	if code, sat, _ := c.do("POST", "/api/documents/"+str(cfdiDoc, "id")+"/verify-sat", contador, map[string]any{}); code != 200 || str(sat, "cfdi_status") != "sin_verificar" {
+		t.Fatalf("verify-sat apagado %d %v", code, sat)
+	}
+	if code, up, _ := c.upload("/api/documents/upload", operador, batchID, "files", "ticket.jpg", []byte("<html>no soy foto</html>")); code != 207 || len(up["errors"].([]any)) != 1 {
+		t.Fatalf("magic bytes debe rechazar con resumen 207, fue %d %v", code, up)
+	}
+	if n, err := app.DisableDemo(ctx); err != nil || n != 5 {
+		t.Fatalf("DisableDemo n=%d err=%v", n, err)
+	}
+	if code, _, _ := c.do("POST", "/api/auth/login", "", map[string]any{"email": "admin@demo.local", "password": "Admin123!"}); code != 401 {
+		t.Fatalf("demo desactivada debe dar 401, fue %d", code)
 	}
 	fmt.Println("integración OK")
 }

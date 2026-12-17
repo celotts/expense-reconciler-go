@@ -23,7 +23,46 @@ make up        # crea .env si falta, levanta Postgres 16 + API
   Solo desarrollo: `make limpiar-tickets` (conserva usuarios, fuentes y
   lotes) y `make limpiar-datos` (conserva empresa, usuarios y contraseñas).
 
+### Todo-en-uno para cliente (IA en contenedor)
+
+Para entregar al cliente sin depender del Ollama de una Mac:
+
+```bash
+make up-ia     # o el alias: make cliente
+```
+
+Levanta **todo junto**: app Go (front incluido) + PostgreSQL + Ollama
+en contenedor, con la API hablando con la IA por la red interna
+(`OLLAMA_URL=http://ollama:11434`, sin importar lo que traiga `.env`).
+El `make up` ligero de siempre no cambia: sigue usando el Ollama local
+de la Mac.
+
+- **Primera vez:** descarga la imagen de Ollama y el modelo de visión
+  `qwen3.5:4b` (**aprox. 3.4 GB**) al volumen
+  `expense_ollama_models`. Puede tardar varios minutos según la
+  conexión; la API espera a que el modelo termine de bajar
+  (servicio `ollama-pull`) antes de arrancar.
+- **Después:** el modelo vive en el volumen, así que apagar y volver a
+  levantar no lo descarga otra vez. Solo se borra si se elimina el
+  volumen a propósito (`docker compose down -v`, no usar con datos de
+  cliente).
+- **Equipo:** mínimo 8 GB de RAM, recomendado 16 GB. Sin GPU la lectura
+  funciona por CPU, más lenta; una lectura a la vez a propósito.
+- Ollama no se expone a la red: solo escucha en `127.0.0.1:11435` para
+  diagnóstico local. La app sigue en http://localhost:8083.
+- `make ps-ia`, `make logs-ia` y `make down-ia` para el conjunto
+  completo; `make down-ia` apaga sin borrar datos ni modelo.
+- En cliente real: `SEED_DEMO=false`, `JWT_SECRET` y contraseña de la
+  base propios, y respaldo probado antes de operar.
+
 ## Usuarios demo (SEED_DEMO=true, idempotente)
+
+En desarrollo local `.env.example` ya trae `SEED_DEMO=true`, así que al
+levantar con `make up` la demo se siembra sola. Si tu `.env` ya existía
+con `SEED_DEMO=false`, cámbialo a `true` y vuelve a correr `make up`
+(el seed es idempotente: crea la demo si falta, sin duplicar). En
+producción debe ir `SEED_DEMO=false`; con `false` el login ya no muestra
+las credenciales demo.
 
 | Rol | Correo | Contraseña |
 |---|---|---|
@@ -59,10 +98,15 @@ contenido, uno que requiere revisión y movimientos sin conciliar.
   contra el RFC de la empresa: si no coincide, queda en revisión y no
   deducible. PPD sin complemento queda marcado «falta complemento».
   Estado CFDI local vigente/cancelado/desconocido editable por contador
-  (sin validación SAT en línea). Imagen/PDF sin Ollama queda
+  (sin validación SAT en línea). PDF de factura: primero se lee el texto
+  embebido con `pdftotext` y un parser determinista (emisor/RFC, receptor,
+  folio, UUID, fecha, subtotal, IVA/IEPS, descuento y total etiquetado),
+  sin IA. Solo si el PDF es escaneado (sin texto útil) se rinde a imagen
+  —primera y última página, 300 dpi— y va a Ollama con un reintento
+  enfocado en el bloque de totales. Imagen sin Ollama queda
   `requiere_revision` pendiente de captura: nunca se inventan datos.
   Con `OLLAMA_URL`/`OLLAMA_MODEL` se intenta leer con el modelo local y,
-  si falla, también queda pendiente. En el detalle de un comprobante en
+  si falla, también queda pendiente con el motivo preciso. En el detalle de un comprobante en
   revisión, **«Volver a leer con IA»** (`POST /api/documents/{id}/reprocess`)
   relee el original ya guardado sin volver a subirlo (no choca con el
   duplicado por hash) y sin alterarlo; solo actualiza datos si la lectura
@@ -137,8 +181,9 @@ conciliación, cierre con diferencia, refresh/logout y seed idempotente.
 ### A. Cuando el sistema inicia vacío
 
 1. Deja Ollama encendido en la Mac. El modelo de visión configurado por
-   defecto es `qwen3.5:4b`; debe existir en `ollama list`.
-2. Levanta la app con `make up` y abre http://localhost:8083.
+   defecto es `qwen3.5:4b`; debe existir en `ollama list`. (O usa
+   `make up-ia` y Ollama va en contenedor, sin instalar nada en la Mac.)
+2. Levanta la app con `make up` (o `make up-ia`) y abre http://localhost:8083.
    Recarga fuerte con Cmd + Shift + R si el navegador muestra una versión vieja.
 3. Entra con tu usuario.
 4. **Fuentes**: crea una fuente por cada cuenta de donde sale el dinero
@@ -195,6 +240,12 @@ conciliación, cierre con diferencia, refresh/logout y seed idempotente.
   es obligatorio antes de borrar.
 
 ## Seguridad alta y normativa MX
+
+Matriz completa de la auditoría 2026-12-16 (corregido, verificado y riesgos
+residuales): [docs/seguridad-matriz.md](docs/seguridad-matriz.md). Nadie
+garantiza 100% absoluto; con HTTPS el servidor se niega a arrancar con
+secreto demo o SEED_DEMO=true, y los puertos locales solo escuchan en
+127.0.0.1.
 
 - Cierre de sesión por inactividad: 15 minutos (`SESSION_IDLE_MINUTES`), aviso 1 minuto antes en pantalla, actividad real reinicia; el servidor revoca la sesión. Expiración absoluta 12 h (`SESSION_ABSOLUTE_HOURS`), acceso 15 min.
 - Bloqueo tras 5 intentos fallidos por 15 min; contraseña mínima 10 con mayúscula, minúscula, número y símbolo. Sesiones listables y revocables.

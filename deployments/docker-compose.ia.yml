@@ -1,0 +1,59 @@
+# Perfil opcional todo-en-uno para cliente: app Go + PostgreSQL + Ollama.
+# Se usa junto con docker-compose.yml (make up-ia / make cliente).
+# El make up ligero no carga este archivo y sigue usando el Ollama de la Mac.
+services:
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      # Un solo modelo cargado y una lectura a la vez: predecible en
+      # equipos de cliente sin GPU.
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - expense_ollama_models:/root/.ollama
+    # Solo diagnóstico local; la API habla con Ollama por la red interna.
+    ports:
+      - "127.0.0.1:${OLLAMA_HOST_PORT:-11435}:11434"
+    healthcheck:
+      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  # Primera vez: descarga el modelo de visión al volumen (aprox. 3.4 GB
+  # para qwen3.5:4b). Después es rápido: el modelo ya vive en el volumen
+  # y no se vuelve a descargar aunque se apaguen los contenedores.
+  ollama-pull:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+    entrypoint: ["/bin/sh", "-c", "ollama pull \"$$OLLAMA_MODEL\" && ollama list"]
+    restart: "no"
+
+  postgres:
+    restart: unless-stopped
+
+  api:
+    restart: unless-stopped
+    environment:
+      # En todo-en-uno la IA siempre es el contenedor interno, aunque
+      # .env traiga la dirección del Ollama de la Mac.
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
+
+volumes:
+  expense_ollama_models:

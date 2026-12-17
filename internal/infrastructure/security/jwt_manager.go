@@ -52,6 +52,18 @@ func (m JWTManager) Parse(token string) (*Claims, error) {
 	if len(parts) != 3 {
 		return nil, shared.ErrUnauthorized
 	}
+	// El algoritmo se exige, no se negocia: nada de alg=none ni confusión RS/HS.
+	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, shared.ErrUnauthorized
+	}
+	var header struct {
+		Alg string `json:"alg"`
+		Typ string `json:"typ"`
+	}
+	if err := json.Unmarshal(headerRaw, &header); err != nil || header.Alg != "HS256" {
+		return nil, shared.ErrUnauthorized
+	}
 	mac := hmac.New(sha256.New, m.Secret)
 	mac.Write([]byte(parts[0] + "." + parts[1]))
 	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
@@ -66,8 +78,12 @@ func (m JWTManager) Parse(token string) (*Claims, error) {
 	if err := json.Unmarshal(payload, &c); err != nil {
 		return nil, shared.ErrUnauthorized
 	}
-	if time.Now().Unix() > c.Exp {
+	now := time.Now().Unix()
+	if c.Exp == 0 || now >= c.Exp {
 		return nil, fmt.Errorf("%w: sesión expirada", shared.ErrUnauthorized)
+	}
+	if c.Iat > now+60 || c.Subject == "" || c.TenantID == "" || c.JTI == "" || c.Role == "" {
+		return nil, shared.ErrUnauthorized
 	}
 	return &c, nil
 }

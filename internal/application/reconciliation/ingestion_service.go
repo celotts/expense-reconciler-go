@@ -220,8 +220,20 @@ func ValidateDocumentFields(d *rec.Document) error {
 	return nil
 }
 
+// ensureBatchOpen: un lote cerrado es periodo cerrado; nada entra ni cambia.
+func (s IngestionService) ensureBatchOpen(ctx context.Context, tenantID, batchID string) error {
+	b, err := s.Repo.GetBatch(ctx, tenantID, batchID)
+	if err != nil {
+		return err
+	}
+	if b.Status == "cerrado" {
+		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
+	}
+	return nil
+}
+
 func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Document) (*rec.Document, error) {
-	if _, err := s.Repo.GetBatch(ctx, a.TenantID, d.BatchID); err != nil {
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
 	if d.Kind == "" {
@@ -267,6 +279,9 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	}
 	if existing.Status == "conciliado" {
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de corregirlo")
+	}
+	if err := s.ensureBatchOpen(ctx, a.TenantID, existing.BatchID); err != nil {
+		return nil, err
 	}
 	if d.CFDIStatus != "" && d.CFDIStatus != existing.CFDIStatus && a.Role == "digitalizador" {
 		return nil, shared.Validation("el estado del CFDI (vigente/cancelado) solo lo cambia contador o administrador")
@@ -382,6 +397,34 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 		if reason == "" {
 			reason = "No se pudo leer automáticamente; captura los datos del comprobante para validarlo."
 		}
+		// Conserva lo que sí se leyó (emisor, folio, fecha) sin pisar lo
+		// capturado a mano ni inventar el total que falta.
+		merged := *existing
+		if merged.IssuerRFC == "" {
+			merged.IssuerRFC = extracted.IssuerRFC
+		}
+		if merged.IssuerName == "" {
+			merged.IssuerName = extracted.IssuerName
+		}
+		if merged.ReceiverRFC == "" {
+			merged.ReceiverRFC = extracted.ReceiverRFC
+		}
+		if merged.Folio == "" {
+			merged.Folio = extracted.Folio
+		}
+		if merged.UUID == "" {
+			merged.UUID = extracted.UUID
+		}
+		if merged.IssuedAt == nil && extracted.IssuedAt != "" {
+			v := extracted.IssuedAt
+			merged.IssuedAt = &v
+		}
+		if merged.Kind == "" || merged.Kind == "ticket" {
+			if extracted.Kind != "" {
+				merged.Kind = extracted.Kind
+			}
+		}
+		existing = &merged
 		return fail(reason)
 	}
 
@@ -438,9 +481,45 @@ var allowedExt = map[string]string{
 	".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".heic": "image/heic", ".heif": "image/heif", ".avif": "image/avif", ".tif": "image/tiff", ".tiff": "image/tiff", ".bmp": "image/bmp", ".gif": "image/gif",
 }
 
+// magicMatches verifica la firma real del archivo, no solo la extensión:
+// un HTML renombrado a .jpg no entra.
+func magicMatches(ext string, data []byte) bool {
+	has := func(prefix ...byte) bool { return bytes.HasPrefix(data, prefix) }
+	switch ext {
+	case ".jpg", ".jpeg":
+		return has(0xFF, 0xD8, 0xFF)
+	case ".png":
+		return has(0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A)
+	case ".gif":
+		return has('G', 'I', 'F', '8')
+	case ".bmp":
+		return has('B', 'M')
+	case ".pdf":
+		return has('%', 'P', 'D', 'F', '-')
+	case ".webp":
+		return len(data) > 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+	case ".tif", ".tiff":
+		return has('I', 'I', 0x2A, 0) || has('M', 'M', 0, 0x2A)
+	case ".heic", ".heif", ".avif":
+		if len(data) < 12 || string(data[4:8]) != "ftyp" {
+			return false
+		}
+		brand := string(data[8:12])
+		return map[string]bool{"heic": true, "heix": true, "hevc": true, "heim": true, "heis": true,
+			"hevm": true, "hevs": true, "mif1": true, "mif2": true, "msf1": true, "avif": true, "avis": true}[brand]
+	case ".xml":
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF}))
+		return bytes.HasPrefix(trimmed, []byte("<"))
+	}
+	return false
+}
+
 func (s IngestionService) Upload(ctx context.Context, a Actor, batchID string, files []UploadFile) ([]UploadResult, error) {
-	if _, err := s.Repo.GetBatch(ctx, a.TenantID, batchID); err != nil {
+	if err := s.ensureBatchOpen(ctx, a.TenantID, batchID); err != nil {
 		return nil, err
+	}
+	if len(files) > 50 {
+		return nil, shared.Validation("sube máximo 50 archivos por vez")
 	}
 	if len(files) == 0 {
 		return nil, shared.Validation("no llegó ningún archivo")
@@ -463,6 +542,9 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID string
 	}
 	if len(f.Data) > 15<<20 {
 		return nil, shared.Validation(fmt.Sprintf("el archivo %s supera el límite de 15 MB", f.Name))
+	}
+	if !magicMatches(ext, f.Data) {
+		return nil, shared.Validation(fmt.Sprintf("el archivo %s no coincide con su extensión %s; parece otro tipo de archivo renombrado", f.Name, ext))
 	}
 	sum := sha256.Sum256(f.Data)
 	sha := hex.EncodeToString(sum[:])
@@ -700,8 +782,11 @@ func RowHash(batchID, date, desc, ref string, amount int64, balance *int64) stri
 }
 
 func (s IngestionService) CreateTransaction(ctx context.Context, a Actor, t *rec.BankTransaction) (*rec.BankTransaction, error) {
-	if _, err := s.Repo.GetBatch(ctx, a.TenantID, t.BatchID); err != nil {
+	if err := s.ensureBatchOpen(ctx, a.TenantID, t.BatchID); err != nil {
 		return nil, err
+	}
+	if len(t.Description) > 500 || len(t.Reference) > 200 {
+		return nil, shared.Validation("la descripción o la referencia es demasiado larga")
 	}
 	if _, err := time.Parse("2006-01-02", t.TxnDate); err != nil {
 		return nil, shared.Validation("la fecha del movimiento debe ser AAAA-MM-DD")
@@ -790,6 +875,12 @@ func ParseBankCSV(data []byte) ([]rec.BankTransaction, []string, error) {
 	}
 	if len(records) < 2 {
 		return nil, nil, shared.Validation("el CSV no trae movimientos")
+	}
+	if len(records) > 20001 {
+		return nil, nil, shared.Validation("el CSV trae más de 20,000 movimientos; divídelo por periodo")
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return nil, nil, shared.Validation("ese archivo no parece un CSV de texto")
 	}
 	idx := map[string]int{}
 	for i, h := range records[0] {
@@ -885,6 +976,9 @@ func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string
 	if err != nil {
 		return nil, err
 	}
+	if batch.Status == "cerrado" {
+		return nil, shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
+	}
 	var txns []rec.BankTransaction
 	var errs []string
 	if bytes.HasPrefix(data, []byte("%PDF")) {
@@ -935,10 +1029,15 @@ func ParseBankPDF(ctx context.Context, data []byte) ([]rec.BankTransaction, []st
 	if err := os.WriteFile(in, data, 0o600); err != nil {
 		return nil, nil, err
 	}
-	out, err := exec.CommandContext(ctx, "pdftotext", "-layout", in, "-").Output()
-	if err != nil {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "pdftotext", "-layout", in, "-")
+	var buf bytes.Buffer
+	cmd.Stdout = &limitedWriter{w: &buf, n: 8 << 20}
+	if err := cmd.Run(); err != nil {
 		return nil, nil, shared.Validation("no se pudo leer el PDF del banco; prueba con el CSV o un PDF con texto")
 	}
+	out := buf.Bytes()
 	dateRe := regexp.MustCompile(`(?i)(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}[-/ ](?:ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)[-/ ]?\d{0,4})`)
 	amtRe := regexp.MustCompile(`-?\$?\s?\d{1,3}(?:,\d{3})*\.\d{2}-?`)
 	var txns []rec.BankTransaction
@@ -997,6 +1096,19 @@ func ParseBankPDF(ctx context.Context, data []byte) ([]rec.BankTransaction, []st
 		return nil, errs, shared.Validation("no se reconocieron movimientos en el PDF; prueba con el CSV del banco")
 	}
 	return txns, errs, nil
+}
+
+type limitedWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (l *limitedWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > l.n {
+		p = p[:l.n]
+	}
+	l.n -= int64(len(p))
+	return l.w.Write(p)
 }
 
 func normalizePDFDate(s string) string {
