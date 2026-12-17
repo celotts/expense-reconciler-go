@@ -149,6 +149,7 @@ func (s BatchService) BankReconciliation(ctx context.Context, a Actor, batchID s
 	if err != nil {
 		return nil, err
 	}
+
 	f, _ := s.Repo.GetFunding(ctx, a.TenantID, b.FundingSourceID)
 	docs, err := s.Repo.ListDocuments(ctx, a.TenantID, batchID, "", "")
 	if err != nil {
