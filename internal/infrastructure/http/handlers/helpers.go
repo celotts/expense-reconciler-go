@@ -3,8 +3,10 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
+	"strings"
 
 	"expense-reconciler-go/internal/domain/shared"
 )
@@ -36,9 +38,18 @@ func WriteError(w http.ResponseWriter, err error) {
 }
 
 func Decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	if ct := r.Header.Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "application/json") {
+		WriteJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "el cuerpo debe venir como JSON (application/json)"})
+		return false
+	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "el cuerpo de la petición no es JSON válido"})
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "el cuerpo debe traer un solo objeto JSON"})
 		return false
 	}
 	return true

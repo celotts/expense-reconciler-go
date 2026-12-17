@@ -24,11 +24,29 @@ func (h ActivationHandler) Status(w http.ResponseWriter, r *http.Request) {
 	}})
 }
 func (h ActivationHandler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Password string `json:"password"`
+		Code     string `json:"code"`
+	}
+	if r.ContentLength > 0 && !Decode(w, r, &req) {
+		return
+	}
 	claims := middleware.ClaimsFrom(r.Context())
 	u, err := h.Auth.Users.GetUserByID(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)
 		return
+	}
+	// Re-enrolar con MFA activo lo desactivaba en silencio: una sesión
+	// robada no debe poder quitar el segundo factor. Exige contraseña+código.
+	if u.MFAEnabled {
+		secret, derr := security.DecryptSecret(h.Auth.Service.MFASecretKey, u.MFASecretEnc)
+		counter, ok := security.ValidTOTPCounter(secret, req.Code)
+		if derr != nil || !h.Auth.Service.Hasher.Compare(u.PasswordHash, req.Password) || !ok || counter <= u.MFALastCounter {
+			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Para cambiar tu MFA escribe tu contraseña y un código MFA vigente."})
+			return
+		}
+		_ = h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
 	}
 	secret := security.NewTOTPSecret()
 	enc, err := security.EncryptSecret(h.Auth.Service.MFASecretKey, secret)
@@ -55,11 +73,17 @@ func (h ActivationHandler) MFAConfirm(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	if u.MFAEnabled || u.MFASecretEnc == "" {
+		WriteJSON(w, http.StatusConflict, map[string]string{"error": "Primero inicia la activación de MFA; si ya está activo, no se confirma otra vez."})
+		return
+	}
 	secret, err := security.DecryptSecret(h.Auth.Service.MFASecretKey, u.MFASecretEnc)
-	if err != nil || !security.ValidTOTP(secret, req.Code) {
+	counter, ok := security.ValidTOTPCounter(secret, req.Code)
+	if err != nil || !ok || counter <= u.MFALastCounter {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "El código MFA no coincide; revisa la hora del celular e inténtalo otra vez."})
 		return
 	}
+	_ = h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
 	codes, hashes := security.NewRecoveryCodes()
 	if err := h.Auth.Users.UpdateMFA(r.Context(), u.ID, u.MFASecretEnc, true, strings.Join(hashes, ",")); err != nil {
 		WriteError(w, err)
@@ -85,13 +109,17 @@ func (h ActivationHandler) MFADisable(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret, _ := security.DecryptSecret(h.Auth.Service.MFASecretKey, u.MFASecretEnc)
-	if !h.Auth.Service.Hasher.Compare(u.PasswordHash, req.Password) || !security.ValidTOTP(secret, req.Code) {
+	counter, ok := security.ValidTOTPCounter(secret, req.Code)
+	if !u.MFAEnabled || !h.Auth.Service.Hasher.Compare(u.PasswordHash, req.Password) || !ok || counter <= u.MFALastCounter {
 		WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña o código MFA incorrectos."})
 		return
 	}
 	if err := h.Auth.Users.UpdateMFA(r.Context(), u.ID, "", false, ""); err != nil {
 		WriteError(w, err)
 		return
+	}
+	if h.Auth.Audit != nil {
+		h.Auth.Audit(r.Context(), claims.TenantID, claims.Subject, claims.Name, "mfa_desactivado", fmt.Sprintf("%s desactivó MFA en su cuenta.", claims.Name))
 	}
 	WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "message": "MFA desactivado en tu cuenta."})
 }

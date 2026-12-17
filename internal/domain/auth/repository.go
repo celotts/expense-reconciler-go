@@ -18,4 +18,6 @@ type Repository interface {
 	RecordFailedLogin(ctx context.Context, userID string, maxFailed int, lockoutMinutes int) error
 	ResetFailedLogins(ctx context.Context, userID string) error
 	UpdateMFA(ctx context.Context, userID, secretEnc string, enabled bool, recoveryHashes string) error
+	SetMFALastCounter(ctx context.Context, userID string, counter int64) error
+	GetSessionByPrevRefreshHash(ctx context.Context, hash string) (*Session, error)
 }

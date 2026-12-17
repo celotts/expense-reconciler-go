@@ -7,6 +7,7 @@ COMPOSE = docker compose --env-file .env -f deployments/docker-compose.yml
 	@echo "Se creó .env desde .env.example (revisa JWT_SECRET antes de producción)."
 
 up: .env
+	@if grep -qi '^SEED_DEMO=false' .env; then echo "Aviso: SEED_DEMO=false en .env, el acceso demo no existirá ni se anunciará en el login. Para desarrollo local pon SEED_DEMO=true."; fi
 	$(COMPOSE) up --build -d
 	@echo "App en http://localhost:8083  (base de datos en localhost:5436)"
 

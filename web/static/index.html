@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
-<title>Expense Reconciler</title>
+<title>Expense Reconciler · Go</title>
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -13,7 +13,7 @@
 <!-- ============ AUTENTICACIÓN ============ -->
 <section id="vista-auth" class="auth" aria-labelledby="auth-titulo">
   <div class="auth__panel">
-    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span>Expense&nbsp;Reconciler</span></div>
+    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
     <h1 id="auth-titulo">Concilia tus comprobantes con el banco, sin perder el original.</h1>
     <p class="auth__sub">Sube CFDI y tickets, importa movimientos, concilia por lote y deja la diferencia explicada para el cierre mensual.</p>
 
@@ -34,7 +34,7 @@
       <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 dígitos"></div>
       <p class="form-error" id="login-error" role="alert" hidden></p>
       <button class="btn btn--primary btn--block" type="submit" id="login-submit">Entrar</button>
-      <div class="demo-box">
+      <div class="demo-box" id="demo-box" hidden>
         <p><strong>Acceso demo local</strong><br>
         Correo: <code>admin@demo.local</code> · Contraseña: <code>Admin123!</code></p>
         <button class="btn btn--ghost btn--sm" type="button" id="btn-demo">Usar credenciales demo</button>
@@ -60,8 +60,8 @@
           <input id="reg-email" name="email" type="email" autocomplete="username" required placeholder="tu@empresa.mx">
         </div>
         <div class="field field--full">
-          <label for="reg-password">Contraseña (mínimo 8 caracteres)</label>
-          <input id="reg-password" name="password" type="password" autocomplete="new-password" required minlength="8" placeholder="Crea una contraseña segura">
+          <label for="reg-password">Contraseña (mínimo 10, con mayúscula, número y símbolo)</label>
+          <input id="reg-password" name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="72" placeholder="Crea una contraseña segura">
         </div>
       </div>
       <p class="form-error" id="registro-error" role="alert" hidden></p>
@@ -84,7 +84,7 @@
 <!-- ============ APLICACIÓN ============ -->
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Navegación principal">
-    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span>Expense&nbsp;Reconciler</span></div>
+    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
     <p class="sidebar__tenant" id="tenant-info"></p>
     <nav id="nav-lateral"></nav>
     <div class="sidebar__user">

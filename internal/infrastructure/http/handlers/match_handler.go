@@ -108,6 +108,10 @@ func (h MatchHandler) ExportFile(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	if format != "csv" && format != "xlsx" {
+		WriteError(w, shared.Validation("el formato debe ser csv o xlsx"))
+		return
+	}
 	actor := middleware.ActorFrom(r.Context())
 	if h.AuditFn != nil {
 		h.AuditFn(r.Context(), actor.TenantID, actor.ID, actor.Name, "exportacion",

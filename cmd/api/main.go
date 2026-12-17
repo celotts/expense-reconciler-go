@@ -19,6 +19,12 @@ import (
 
 func main() {
 	cfg := configs.Load()
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("configuración insegura: %v", err)
+	}
+	if cfg.JWTSecret == configs.DefaultJWTSecret {
+		log.Println("AVISO: JWT_SECRET es el conocido de desarrollo. Solo para local; cámbialo antes de exponer el sistema.")
+	}
 	ctx := context.Background()
 	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL)
 	if err != nil {
@@ -35,6 +41,17 @@ func main() {
 	if cfg.SeedDemo {
 		if err := app.SeedDemo(ctx); err != nil {
 			log.Fatalf("seed demo: %v", err)
+		}
+		log.Println("demo sembrada (SEED_DEMO=true): acceso demo local disponible en el login")
+	} else {
+		// Sin demo no debe quedar la puerta trasera sembrada de antes:
+		// se desactivan las cuentas demo y se revocan sus sesiones.
+		if n, err := app.DisableDemo(ctx); err != nil {
+			log.Printf("no se pudieron desactivar las cuentas demo: %v", err)
+		} else if n > 0 {
+			log.Printf("demo desactivada (SEED_DEMO=false): %d cuenta(s) demo desactivadas y sesiones revocadas", n)
+		} else {
+			log.Println("demo desactivada (SEED_DEMO=false): el login no anuncia credenciales demo")
 		}
 	}
 	srv := app.Server()

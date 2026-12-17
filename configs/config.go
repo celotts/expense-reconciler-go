@@ -1,6 +1,8 @@
 package configs
 
 import (
+	"fmt"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -28,6 +30,9 @@ type Config struct {
 	TLSKeyFile        string
 	ForceHTTPS        bool
 	BackupExternalDir string
+	// TrustProxy: solo encender detrás de un proxy inverso propio que
+	// sobrescriba X-Forwarded-Proto. Si no, cualquiera puede falsificarlo.
+	TrustProxy bool
 }
 
 func Load() Config {
@@ -51,8 +56,47 @@ func Load() Config {
 		TLSCertFile:      env("TLS_CERT_FILE", ""), TLSKeyFile: env("TLS_KEY_FILE", ""),
 		ForceHTTPS:        strings.EqualFold(env("FORCE_HTTPS", "false"), "true"),
 		BackupExternalDir: env("BACKUP_EXTERNAL_DIR", ""),
+		TrustProxy:        strings.EqualFold(env("TRUST_PROXY", "false"), "true"),
 	}
 	return c
+}
+
+// DefaultJWTSecret es el secreto conocido de desarrollo. Nunca en producción.
+const DefaultJWTSecret = "dev-secret-cambiar-en-produccion-0123456789"
+
+// ProductionSignals: hay TLS o HTTPS forzado = se está exponiendo en serio.
+func (c Config) ProductionSignals() bool {
+	return c.ForceHTTPS || (c.TLSCertFile != "" && c.TLSKeyFile != "")
+}
+
+// Validate rechaza arrancar con agujeros conocidos cuando hay señales de
+// producción, y valida la URL del SAT (anti-SSRF por configuración).
+func (c Config) Validate() error {
+	if c.ProductionSignals() {
+		if c.JWTSecret == DefaultJWTSecret || len(c.JWTSecret) < 32 {
+			return fmt.Errorf("JWT_SECRET es el de desarrollo o demasiado corto; genera uno de 32+ caracteres antes de exponer con HTTPS")
+		}
+		if c.SeedDemo {
+			return fmt.Errorf("SEED_DEMO=true con HTTPS: la demo es una puerta trasera conocida; pon SEED_DEMO=false en producción")
+		}
+	}
+	if c.SATURL != "" {
+		u, err := url.Parse(c.SATURL)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("SAT_VALIDATION_URL no es una URL válida")
+		}
+		local := u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1"
+		if u.Scheme != "https" && !local {
+			return fmt.Errorf("SAT_VALIDATION_URL debe ser https (solo se permite http en localhost para pruebas)")
+		}
+	}
+	if c.OllamaURL != "" && !strings.EqualFold(c.OllamaURL, "off") {
+		u, err := url.Parse(c.OllamaURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("OLLAMA_URL debe ser off o una URL http(s) válida")
+		}
+	}
+	return nil
 }
 func env(k, d string) string {
 	if v := strings.TrimSpace(os.Getenv(k)); v != "" {

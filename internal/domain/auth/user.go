@@ -28,5 +28,6 @@ type User struct {
 	MFAEnabled        bool       `json:"mfa_enabled"`
 	MFASecretEnc      string     `json:"-"`
 	MFARecoveryHashes string     `json:"-"`
+	MFALastCounter    int64      `json:"-"` // último contador TOTP aceptado (anti-repetición)
 	CreatedAt         time.Time  `json:"created_at"`
 }

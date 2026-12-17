@@ -112,6 +112,10 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		if err != nil || sess.RevokedAt != nil || !time.Now().Before(sess.ExpiresAt) {
 			return false
 		}
+		// Usuario desactivado = sesión muerta al instante, no al expirar el JWT.
+		if u, uerr := a.users.GetUserByID(ctx, sess.TenantID, sess.UserID); uerr != nil || !u.Active {
+			return false
+		}
 		idle := a.Config.IdleTimeout
 		if idle <= 0 {
 			idle = 15 * time.Minute
@@ -140,6 +144,12 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	loginLimit := middleware.NewRateLimiter(30, time.Minute)
 	mux.Handle("GET /health", healthH)
+	// Config pública mínima para el login: solo dice si la demo está
+	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
+	// demo aunque el seed estuviera apagado y el acceso no existía.
+	mux.Handle("GET /api/public-config", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": a.Config.SeedDemo})
+	}))
 	mux.Handle("POST /api/auth/login", loginLimit.Handler(http.HandlerFunc(authH.Login)))
 	mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
 	mux.Handle("POST /api/auth/refresh", loginLimit.Handler(http.HandlerFunc(authH.Refresh)))
@@ -202,6 +212,12 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	staticFS, _ := fs.Sub(web.Static, "static")
 	fileServer := http.FileServer(http.FS(staticFS))
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			handlers.WriteJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "método no permitido"})
+			return
+		}
+		// Sin caché heurística: el front nuevo se ve sin recarga fuerte.
+		w.Header().Set("Cache-Control", "no-cache")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			handlers.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "ruta no encontrada"})
 			return
@@ -221,13 +237,13 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	general := middleware.NewRateLimiter(1200, time.Minute)
 	withIP := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.Config.ForceHTTPS && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" && r.URL.Path != "/health" {
+		if a.Config.ForceHTTPS && r.TLS == nil && !(a.Config.TrustProxy && r.Header.Get("X-Forwarded-Proto") == "https") && r.URL.Path != "/health" {
 			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 			return
 		}
 		general.Handler(mux).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
 	})
-	return middleware.SecurityHeaders(withIP)
+	return middleware.SecurityHeaders(withIP, a.Config.TrustProxy)
 }
 
 func (a *App) Server() *http.Server {
@@ -235,13 +251,30 @@ func (a *App) Server() *http.Server {
 		Addr:              ":" + a.Config.Port,
 		Handler:           a.Handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       2 * time.Minute,
-		WriteTimeout:      2 * time.Minute,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      10 * time.Minute, // la lectura con IA puede tardar minutos
 		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    64 << 10,
 	}
 }
 
 var _ = fmt.Sprint
+
+// DisableDemo desactiva las cuentas demo sembradas y revoca sus sesiones.
+// Se corre cuando SEED_DEMO=false para que no quede puerta trasera conocida.
+func (a *App) DisableDemo(ctx context.Context) (int64, error) {
+	ct, err := a.Pool.Exec(ctx, `UPDATE users SET active=false
+		WHERE tenant_id IN (SELECT id FROM tenants WHERE rfc='DEM010101AAA')
+		  AND lower(email) LIKE '%@demo.local' AND active`)
+	if err != nil {
+		return 0, err
+	}
+	_, err = a.Pool.Exec(ctx, `UPDATE sessions SET revoked_at=now()
+		WHERE revoked_at IS NULL AND user_id IN (
+			SELECT u.id FROM users u JOIN tenants t ON t.id=u.tenant_id
+			WHERE t.rfc='DEM010101AAA' AND lower(u.email) LIKE '%@demo.local')`)
+	return ct.RowsAffected(), err
+}
 
 // SeedDemo creates the demo tenant idempotently (safe to run on every boot).
 func (a *App) SeedDemo(ctx context.Context) error {

@@ -210,7 +210,8 @@ func (r ReconciliationRepo) ListDocuments(ctx context.Context, tenantID, batchID
 		query += fmt.Sprintf(` AND status=$%d`, len(args))
 	}
 	if q != "" {
-		args = append(args, "%"+q+"%")
+		esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(q)
+		args = append(args, "%"+esc+"%")
 		query += fmt.Sprintf(` AND (issuer_name ILIKE $%d OR issuer_rfc ILIKE $%d OR folio ILIKE $%d OR description ILIKE $%d OR file_name ILIKE $%d)`, len(args), len(args), len(args), len(args), len(args))
 	}
 	query += ` ORDER BY created_at ASC, id ASC LIMIT 1000`

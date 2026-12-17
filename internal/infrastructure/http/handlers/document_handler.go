@@ -74,6 +74,14 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "falta el lote (batch_id) para subir comprobantes"})
 		return
 	}
+	totalFiles := 0
+	for _, field := range []string{"files", "file"} {
+		totalFiles += len(r.MultipartForm.File[field])
+	}
+	if totalFiles > 50 {
+		WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "sube máximo 50 archivos por vez"})
+		return
+	}
 	var files []apprec.UploadFile
 	for _, field := range []string{"files", "file"} {
 		for _, fh := range r.MultipartForm.File[field] {
@@ -200,7 +208,12 @@ func (h DocumentHandler) Original(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
-	mime := d.Mime
+	// El tipo se decide por extensión permitida, nunca por lo que diga el cliente.
+	mime := map[string]string{
+		".xml": "application/xml", ".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+		".png": "image/png", ".webp": "image/webp", ".heic": "image/heic", ".heif": "image/heif",
+		".avif": "image/avif", ".tif": "image/tiff", ".tiff": "image/tiff", ".bmp": "image/bmp", ".gif": "image/gif",
+	}[strings.ToLower(filepath.Ext(d.FileName))]
 	if mime == "" {
 		mime = "application/octet-stream"
 	}
@@ -228,8 +241,9 @@ func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
-	if d.Mime != "image/jpeg" && d.Mime != "image/png" {
-		converted, err := ai.ConvertToJPEG(r.Context(), strings.ToLower(filepath.Ext(d.FileName)), data)
+	ext := strings.ToLower(filepath.Ext(d.FileName))
+	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
+		converted, err := ai.ConvertToJPEG(r.Context(), ext, data)
 		if err != nil {
 			WriteError(w, err)
 			return
@@ -237,7 +251,12 @@ func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		data = converted
 		d.Mime = "image/jpeg"
 	}
-	w.Header().Set("Content-Type", d.Mime)
+	previewMime := "image/jpeg"
+	if ext == ".png" {
+		previewMime = "image/png"
+	}
+	w.Header().Set("Content-Type", previewMime)
+	w.Header().Set("Content-Disposition", "inline")
 	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)

@@ -25,6 +25,13 @@ make up        # crea .env si falta, levanta Postgres 16 + API
 
 ## Usuarios demo (SEED_DEMO=true, idempotente)
 
+En desarrollo local `.env.example` ya trae `SEED_DEMO=true`, así que al
+levantar con `make up` la demo se siembra sola. Si tu `.env` ya existía
+con `SEED_DEMO=false`, cámbialo a `true` y vuelve a correr `make up`
+(el seed es idempotente: crea la demo si falta, sin duplicar). En
+producción debe ir `SEED_DEMO=false`; con `false` el login ya no muestra
+las credenciales demo.
+
 | Rol | Correo | Contraseña |
 |---|---|---|
 | admin | admin@demo.local | Admin123! |
@@ -195,6 +202,12 @@ conciliación, cierre con diferencia, refresh/logout y seed idempotente.
   es obligatorio antes de borrar.
 
 ## Seguridad alta y normativa MX
+
+Matriz completa de la auditoría 2026-12-16 (corregido, verificado y riesgos
+residuales): [docs/seguridad-matriz.md](docs/seguridad-matriz.md). Nadie
+garantiza 100% absoluto; con HTTPS el servidor se niega a arrancar con
+secreto demo o SEED_DEMO=true, y los puertos locales solo escuchan en
+127.0.0.1.
 
 - Cierre de sesión por inactividad: 15 minutos (`SESSION_IDLE_MINUTES`), aviso 1 minuto antes en pantalla, actividad real reinicia; el servidor revoca la sesión. Expiración absoluta 12 h (`SESSION_ABSOLUTE_HOURS`), acceso 15 min.
 - Bloqueo tras 5 intentos fallidos por 15 min; contraseña mínima 10 con mayúscula, minúscula, número y símbolo. Sesiones listables y revocables.

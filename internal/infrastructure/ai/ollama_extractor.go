@@ -74,7 +74,7 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 			Content string `json:"content"`
 		} `json:"message"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return o.fallback(ctx, fileName, mime, data)
 	}
 	var f struct {
@@ -156,6 +156,13 @@ func (o OllamaExtractor) fallback(ctx context.Context, fn, mime string, data []b
 }
 
 func ConvertToJPEG(ctx context.Context, ext string, data []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	switch ext {
+	case ".heic", ".heif", ".avif", ".pdf", ".webp", ".tif", ".tiff", ".bmp", ".gif", ".jpg", ".jpeg", ".png":
+	default:
+		ext = ".img"
+	}
 	dir, err := os.MkdirTemp("", "heic-*")
 	if err != nil {
 		return nil, err
@@ -170,7 +177,7 @@ func ConvertToJPEG(ctx context.Context, ext string, data []byte) ([]byte, error)
 		return nil, err
 	}
 	attempts := [][]string{
-		{"magick", in + "[0]", "-auto-orient", "-quality", "90", out},
+		{"magick", "-limit", "memory", "256MiB", "-limit", "map", "512MiB", "-limit", "disk", "1GiB", "-limit", "area", "64MP", in + "[0]", "-auto-orient", "-quality", "90", out},
 		{"ffmpeg", "-y", "-i", in, "-frames:v", "1", "-q:v", "2", out},
 	}
 	if ext == ".heic" || ext == ".heif" || ext == ".avif" {
@@ -203,6 +210,8 @@ func ConvertToJPEG(ctx context.Context, ext string, data []byte) ([]byte, error)
 
 // reduceForAI achica la copia que va al modelo (máx 1400 px, JPEG 80).
 func reduceForAI(ctx context.Context, data []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
 	dir, err := os.MkdirTemp("", "ai-*")
 	if err != nil {
 		return nil, err
@@ -213,7 +222,7 @@ func reduceForAI(ctx context.Context, data []byte) ([]byte, error) {
 	if err := os.WriteFile(in, data, 0o600); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, "magick", in, "-auto-orient", "-resize", "1400x1400>", "-quality", "80", out)
+	cmd := exec.CommandContext(ctx, "magick", "-limit", "memory", "256MiB", "-limit", "map", "512MiB", "-limit", "disk", "1GiB", "-limit", "area", "64MP", in, "-auto-orient", "-resize", "1400x1400>", "-quality", "80", out)
 	if err := cmd.Run(); err != nil {
 		return nil, err
 	}

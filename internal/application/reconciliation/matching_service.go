@@ -60,7 +60,23 @@ func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID stri
 	return out, nil
 }
 
+func (s MatchingService) ensureOpen(ctx context.Context, tenantID, batchID string) error {
+	b, err := s.Repo.GetBatch(ctx, tenantID, batchID)
+	if err != nil {
+		return err
+	}
+	if b.Status == "cerrado" {
+		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo para cambiar la conciliación")
+	}
+	return nil
+}
+
 func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, txnID string) ([]rec.Match, error) {
+	if txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID); err == nil {
+		if err := s.ensureOpen(ctx, a.TenantID, txn.BatchID); err != nil {
+			return nil, err
+		}
+	}
 	// score/explanation per document for the audit trail
 	scores := map[string]int{}
 	explanations := map[string]string{}
@@ -92,6 +108,12 @@ type AutoResult struct {
 }
 
 func (s MatchingService) Auto(ctx context.Context, a Actor, batchID string, toleranceCents int64, toleranceDays int) (*AutoResult, error) {
+	if err := s.ensureOpen(ctx, a.TenantID, batchID); err != nil {
+		return nil, err
+	}
+	if toleranceCents < 0 || toleranceCents > 100000 || toleranceDays < 0 || toleranceDays > 366 {
+		return nil, shared.Validation("la tolerancia debe ser de $0 a $1,000 y de 0 a 366 días")
+	}
 	suggestions, err := s.Suggestions(ctx, a.TenantID, batchID, toleranceCents, toleranceDays)
 	if err != nil {
 		return nil, err
@@ -123,6 +145,11 @@ func (s MatchingService) Auto(ctx context.Context, a Actor, batchID string, tole
 }
 
 func (s MatchingService) Undo(ctx context.Context, a Actor, matchID string) error {
+	if existing, err := s.Repo.GetMatch(ctx, a.TenantID, matchID); err == nil {
+		if err := s.ensureOpen(ctx, a.TenantID, existing.BatchID); err != nil {
+			return err
+		}
+	}
 	m, err := s.Repo.DeleteMatch(ctx, a.TenantID, matchID)
 	if err != nil {
 		return err
