@@ -75,17 +75,16 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 	byResp := map[string]*ResponsibleBalance{}
 	var respOrder []string
 	for _, d := range docs {
-		if d.Status == "duplicado" {
+		switch d.Status {
+		case "duplicado":
 			continue
-		}
-		out.DocumentsTotalCents += d.TotalCents
-		if d.Status == "conciliado" {
+		case "conciliado":
 			out.MatchedTotalCents += d.TotalCents
 			out.ComprobadoCents += d.TotalCents
-		} else if d.Status == "validado" {
+		case "validado":
 			out.ComprobadoCents += d.TotalCents
 			out.TransitDocuments = append(out.TransitDocuments, d)
-		} else {
+		default:
 			out.PorComprobarCents += d.TotalCents
 			out.TransitDocuments = append(out.TransitDocuments, d)
 		}
