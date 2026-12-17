@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
+<title>Expense Reconciler</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<a class="skip-link" href="#contenido">Saltar al contenido principal</a>
+
+<!-- ============ AUTENTICACIÓN ============ -->
+<section id="vista-auth" class="auth" aria-labelledby="auth-titulo">
+  <div class="auth__panel">
+    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span>Expense&nbsp;Reconciler</span></div>
+    <h1 id="auth-titulo">Concilia tus comprobantes con el banco, sin perder el original.</h1>
+    <p class="auth__sub">Sube CFDI y tickets, importa movimientos, concilia por lote y deja la diferencia explicada para el cierre mensual.</p>
+
+    <div class="tabs" role="tablist" aria-label="Acceso">
+      <button type="button" role="tab" id="tab-login" aria-selected="true" aria-controls="form-login" class="tabs__btn is-active">Iniciar sesión</button>
+      <button type="button" role="tab" id="tab-registro" aria-selected="false" aria-controls="form-registro" class="tabs__btn">Registrar empresa</button>
+    </div>
+
+    <form id="form-login" novalidate>
+      <div class="field">
+        <label for="login-email">Correo electrónico</label>
+        <input id="login-email" name="email" type="email" autocomplete="username" required placeholder="tu@empresa.mx">
+      </div>
+      <div class="field">
+        <label for="login-password">Contraseña</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Tu contraseña">
+      </div>
+      <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 dígitos"></div>
+      <p class="form-error" id="login-error" role="alert" hidden></p>
+      <button class="btn btn--primary btn--block" type="submit" id="login-submit">Entrar</button>
+      <div class="demo-box">
+        <p><strong>Acceso demo local</strong><br>
+        Correo: <code>admin@demo.local</code> · Contraseña: <code>Admin123!</code></p>
+        <button class="btn btn--ghost btn--sm" type="button" id="btn-demo">Usar credenciales demo</button>
+      </div>
+    </form>
+
+    <form id="form-registro" novalidate hidden>
+      <div class="grid-2">
+        <div class="field">
+          <label for="reg-empresa">Nombre de la empresa</label>
+          <input id="reg-empresa" name="company_name" autocomplete="organization" required placeholder="Mi Empresa, S.A. de C.V.">
+        </div>
+        <div class="field">
+          <label for="reg-rfc">RFC de la empresa</label>
+          <input id="reg-rfc" name="rfc" required maxlength="13" placeholder="XAXX010101000" style="text-transform:uppercase">
+        </div>
+        <div class="field">
+          <label for="reg-nombre">Tu nombre</label>
+          <input id="reg-nombre" name="name" autocomplete="name" required placeholder="Nombre y apellidos">
+        </div>
+        <div class="field">
+          <label for="reg-email">Correo electrónico</label>
+          <input id="reg-email" name="email" type="email" autocomplete="username" required placeholder="tu@empresa.mx">
+        </div>
+        <div class="field field--full">
+          <label for="reg-password">Contraseña (mínimo 8 caracteres)</label>
+          <input id="reg-password" name="password" type="password" autocomplete="new-password" required minlength="8" placeholder="Crea una contraseña segura">
+        </div>
+      </div>
+      <p class="form-error" id="registro-error" role="alert" hidden></p>
+      <button class="btn btn--primary btn--block" type="submit" id="registro-submit">Crear empresa y entrar</button>
+    </form>
+  </div>
+  <aside class="auth__side" aria-hidden="true">
+    <div class="auth__card">
+      <p class="auth__card-k">Cadena de custodia</p>
+      <ul>
+        <li>El documento original se guarda intacto, junto a sus datos.</li>
+        <li>Cada lote muestra esperado, comprobantes, banco y diferencia.</li>
+        <li>Duplicados y revisiones se ven, no se esconden.</li>
+        <li>Cerrar con diferencia exige motivo y queda en auditoría.</li>
+      </ul>
+    </div>
+  </aside>
+</section>
+
+<!-- ============ APLICACIÓN ============ -->
+<div id="app" class="app" hidden>
+  <aside class="sidebar" aria-label="Navegación principal">
+    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span>Expense&nbsp;Reconciler</span></div>
+    <p class="sidebar__tenant" id="tenant-info"></p>
+    <nav id="nav-lateral"></nav>
+    <div class="sidebar__user">
+      <p id="user-info"></p>
+      <button class="btn btn--ghost btn--sm" type="button" id="btn-logout">Cerrar sesión</button>
+    </div>
+  </aside>
+
+  <div class="main-wrap">
+    <header class="topbar">
+      <div>
+        <h1 id="vista-titulo" tabindex="-1">Panel</h1>
+        <p id="vista-subtitulo" class="topbar__sub"></p>
+      </div>
+      <p class="topbar__user" id="topbar-user"></p>
+    </header>
+    <main id="contenido" class="contenido" tabindex="-1">
+      <div id="vista" aria-live="polite"></div>
+    </main>
+  </div>
+
+  <nav class="bottom-nav" aria-label="Navegación móvil" id="nav-inferior"></nav>
+  <div class="more-menu" id="more-menu" hidden></div>
+</div>
+
+<dialog id="dialog-confirm" aria-labelledby="confirm-titulo">
+  <form method="dialog" class="dialog-box">
+    <h2 id="confirm-titulo">¿Confirmas?</h2>
+    <p id="confirm-texto"></p>
+    <div class="dialog-actions">
+      <button class="btn btn--ghost" value="cancelar" formnovalidate>Cancelar</button>
+      <button class="btn btn--danger" value="confirmar" id="confirm-ok">Sí, continuar</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="app.js" defer></script>
+</body>
+</html>

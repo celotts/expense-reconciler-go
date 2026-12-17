@@ -1,0 +1,77 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"expense-reconciler-go/internal/domain/auth"
+	"expense-reconciler-go/internal/domain/shared"
+)
+
+type SessionRepo struct{ Pool *pgxpool.Pool }
+
+const sessionCols = `id,tenant_id,user_id,device,refresh_hash,access_jti,expires_at,revoked_at,created_at,last_used_at`
+
+func scanSession(row pgx.Row) (*auth.Session, error) {
+	var s auth.Session
+	err := row.Scan(&s.ID, &s.TenantID, &s.UserID, &s.Device, &s.RefreshHash, &s.AccessJTI, &s.ExpiresAt, &s.RevokedAt, &s.CreatedAt, &s.LastUsedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, shared.ErrNotFound
+	}
+	return &s, err
+}
+func (r SessionRepo) CreateSession(ctx context.Context, s *auth.Session) error {
+	_, err := r.Pool.Exec(ctx, `INSERT INTO sessions(id,tenant_id,user_id,device,refresh_hash,access_jti,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
+		s.ID, s.TenantID, s.UserID, s.Device, s.RefreshHash, s.AccessJTI, s.ExpiresAt)
+	return mapErr(err)
+}
+func (r SessionRepo) GetSessionByJTI(ctx context.Context, jti string) (*auth.Session, error) {
+	return scanSession(r.Pool.QueryRow(ctx, `SELECT `+sessionCols+` FROM sessions WHERE access_jti=$1`, jti))
+}
+func (r SessionRepo) GetSessionByRefreshHash(ctx context.Context, hash string) (*auth.Session, error) {
+	return scanSession(r.Pool.QueryRow(ctx, `SELECT `+sessionCols+` FROM sessions WHERE refresh_hash=$1`, hash))
+}
+func (r SessionRepo) UpdateSessionTokens(ctx context.Context, id, refreshHash, jti string) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET refresh_hash=$2, access_jti=$3, last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id, refreshHash, jti)
+	return mapErr(err)
+}
+func (r SessionRepo) RevokeSession(ctx context.Context, tenantID, userID, id string) error {
+	ct, err := r.Pool.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL`, tenantID, userID, id)
+	if err == nil && ct.RowsAffected() == 0 {
+		// already revoked or not owned: distinguish existence for 404 isolation
+		var n int
+		_ = r.Pool.QueryRow(ctx, `SELECT count(*) FROM sessions WHERE tenant_id=$1 AND user_id=$2 AND id=$3`, tenantID, userID, id).Scan(&n)
+		if n == 0 {
+			return shared.ErrNotFound
+		}
+	}
+	return err
+}
+func (r SessionRepo) RevokeByJTI(ctx context.Context, jti string) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE access_jti=$1`, jti)
+	return err
+}
+func (r SessionRepo) ListSessions(ctx context.Context, tenantID, userID string) ([]auth.Session, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT `+sessionCols+` FROM sessions WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL ORDER BY created_at DESC`, tenantID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []auth.Session{}
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *s)
+	}
+	return out, rows.Err()
+}
+
+func (r SessionRepo) TouchSession(ctx context.Context, id string) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id)
+	return err
+}

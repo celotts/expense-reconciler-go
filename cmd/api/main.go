@@ -1,0 +1,61 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	_ "time/tzdata"
+
+	"expense-reconciler-go/configs"
+	httpx "expense-reconciler-go/internal/infrastructure/http"
+	"expense-reconciler-go/internal/infrastructure/postgres"
+)
+
+func main() {
+	cfg := configs.Load()
+	ctx := context.Background()
+	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("no se pudo conectar a la base de datos: %v", err)
+	}
+	defer pool.Close()
+	if err := os.MkdirAll(cfg.FileStorageDir, 0o750); err != nil {
+		log.Fatalf("no se pudo crear el directorio de archivos: %v", err)
+	}
+	app := httpx.NewApp(cfg, pool)
+	if err := app.Migrate(ctx); err != nil {
+		log.Fatalf("migraciones: %v", err)
+	}
+	if cfg.SeedDemo {
+		if err := app.SeedDemo(ctx); err != nil {
+			log.Fatalf("seed demo: %v", err)
+		}
+	}
+	srv := app.Server()
+	go func() {
+		if cfg.TLSCertFile != "" && cfg.TLSKeyFile != "" {
+			log.Printf("expense-reconciler-go escuchando en https://localhost:%s", cfg.Port)
+			if err := srv.ListenAndServeTLS(cfg.TLSCertFile, cfg.TLSKeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Fatalf("servidor TLS: %v", err)
+			}
+			return
+		}
+		log.Printf("expense-reconciler-go escuchando en http://localhost:%s", cfg.Port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("servidor: %v", err)
+		}
+	}()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+	log.Println("servidor detenido")
+}

@@ -1,0 +1,109 @@
+package dto
+
+type LoginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Device   string `json:"device"`
+	MFACode  string `json:"mfa_code"`
+}
+type RegisterRequest struct {
+	CompanyName string `json:"company_name"`
+	RFC         string `json:"rfc"`
+	Name        string `json:"name"`
+	Email       string `json:"email"`
+	Password    string `json:"password"`
+}
+type RefreshRequest struct {
+	RefreshToken string `json:"refresh_token"`
+}
+type FundingRequest struct {
+	Name                string `json:"name"`
+	Type                string `json:"type"`
+	Bank                string `json:"bank"`
+	Last4               string `json:"last4"`
+	Currency            string `json:"currency"`
+	OpeningBalanceCents int64  `json:"opening_balance_cents"`
+	FixedFundCents      int64  `json:"fixed_fund_cents"`
+	Active              *bool  `json:"active"`
+}
+type BatchRequest struct {
+	FundingSourceID       string `json:"funding_source_id"`
+	PeriodYear            int    `json:"period_year"`
+	PeriodMonth           int    `json:"period_month"`
+	ExpectedTotalCents    int64  `json:"expected_total_cents"`
+	OpeningBalanceCents   *int64 `json:"opening_balance_cents"`
+	StatementBalanceCents *int64 `json:"statement_balance_cents"`
+}
+type CloseRequest struct {
+	Reason   string `json:"reason"`
+	Override bool   `json:"override"`
+}
+type ReasonRequest struct {
+	Reason string `json:"reason"`
+}
+type DocumentRequest struct {
+	BatchID               string  `json:"batch_id"`
+	Kind                  string  `json:"kind"`
+	IssuerRFC             string  `json:"issuer_rfc"`
+	IssuerName            string  `json:"issuer_name"`
+	ReceiverRFC           string  `json:"receiver_rfc"`
+	Folio                 string  `json:"folio"`
+	UUID                  string  `json:"uuid"`
+	IssuedAt              *string `json:"issued_at"`
+	SubtotalCents         int64   `json:"subtotal_cents"`
+	TaxCents              int64   `json:"tax_cents"`
+	DiscountCents         int64   `json:"discount_cents"`
+	TotalCents            int64   `json:"total_cents"`
+	Currency              string  `json:"currency"`
+	Category              string  `json:"category"`
+	Description           string  `json:"description"`
+	PaymentForm           string  `json:"payment_form"`
+	PaymentMethod         string  `json:"payment_method"`
+	CFDIUse               string  `json:"cfdi_use"`
+	CFDIStatus            string  `json:"cfdi_status"`
+	HasPaymentComplement  bool    `json:"has_payment_complement"`
+	RetentionISRCents     int64   `json:"retention_isr_cents"`
+	RetentionIVACents     int64   `json:"retention_iva_cents"`
+	AccountingAccount     string  `json:"accounting_account"`
+	CostCenter            string  `json:"cost_center"`
+	Deductible            *bool   `json:"deductible"`
+	DeductibleReason      string  `json:"deductible_reason"`
+	CreditableIVACents    int64   `json:"creditable_iva_cents"`
+	NonCreditableIVACents int64   `json:"non_creditable_iva_cents"`
+	ResponsibleName       string  `json:"responsible_name"`
+}
+type ApprovalRequest struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason"`
+}
+type CompanyRequest struct {
+	Name               string `json:"name"`
+	RFC                string `json:"rfc"`
+	ApprovalLimitCents *int64 `json:"approval_limit_cents"`
+}
+type TransactionRequest struct {
+	BatchID      string `json:"batch_id"`
+	TxnDate      string `json:"txn_date"`
+	Description  string `json:"description"`
+	Reference    string `json:"reference"`
+	AmountCents  int64  `json:"amount_cents"`
+	BalanceCents *int64 `json:"balance_cents"`
+}
+type TransactionStatusRequest struct {
+	Status string `json:"status"`
+}
+type MatchRequest struct {
+	DocumentIDs       []string `json:"document_ids"`
+	BankTransactionID string   `json:"bank_transaction_id"`
+}
+type AutoMatchRequest struct {
+	BatchID        string `json:"batch_id"`
+	ToleranceCents *int64 `json:"tolerance_cents"`
+	ToleranceDays  *int   `json:"tolerance_days"`
+}
+type CreateUserRequest struct {
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}

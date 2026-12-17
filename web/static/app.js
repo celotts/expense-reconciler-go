@@ -1,0 +1,1669 @@
+"use strict";
+/* Expense Reconciler — frontend vanilla. API Go misma origen (puerto 8083).
+   Montos siempre en centavos enteros; nunca float para mostrar ni capturar. */
+
+const $ = (sel, root) => (root || document).querySelector(sel);
+const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+const store = {
+  get access() { return localStorage.getItem("gr_access") || ""; },
+  get refresh() { return localStorage.getItem("gr_refresh") || ""; },
+  get user() { try { return JSON.parse(localStorage.getItem("gr_user") || "null"); } catch { return null; } },
+  get tenant() { try { return JSON.parse(localStorage.getItem("gr_tenant") || "null"); } catch { return null; } },
+  get batchId() { return localStorage.getItem("gr_batch_id") || ""; },
+  set batchId(v) { if (v) localStorage.setItem("gr_batch_id", String(v)); else localStorage.removeItem("gr_batch_id"); },
+  saveSession(d) {
+    if (d.access_token) localStorage.setItem("gr_access", d.access_token);
+    if (d.refresh_token) localStorage.setItem("gr_refresh", d.refresh_token);
+    if (d.user) localStorage.setItem("gr_user", JSON.stringify(d.user));
+    if (d.tenant) localStorage.setItem("gr_tenant", JSON.stringify(d.tenant));
+  },
+  clear() { ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k)); },
+};
+
+const docFilters = { status: "", q: "", sort: "escaneo", dir: 1 };
+const state = {
+  view: "panel",
+  batches: [],
+  sources: [],
+  docDetailId: null,
+  originalUrl: null,
+  editingSourceId: null,
+  batchDetailId: null,
+};
+
+/* ---------- Utilidades ---------- */
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+/* Centavos enteros -> "$1,234.56" con división entera, sin float. */
+function money(cents) {
+  const n = Math.trunc(Number(cents) || 0);
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  const pesos = Math.floor(abs / 100);
+  const cent = abs % 100;
+  return sign + "$" + pesos.toLocaleString("es-MX") + "." + String(cent).padStart(2, "0");
+}
+/* "1,234.5" / "-250" -> centavos enteros, sin float. null si no es válido. */
+function pesosToCents(str) {
+  const s = String(str ?? "").trim().replace(/[$,\s]/g, "");
+  const m = s.match(/^(-?)(\d+)(?:\.(\d{1,2}))?$/);
+  if (!m) return null;
+  const cents = parseInt(m[2], 10) * 100 + parseInt((m[3] || "").padEnd(2, "0") || "0", 10);
+  return m[1] === "-" ? -cents : cents;
+}
+function centsToInput(cents) {
+  const n = Math.trunc(Number(cents) || 0);
+  const sign = n < 0 ? "-" : "";
+  const abs = Math.abs(n);
+  return sign + Math.floor(abs / 100) + "." + String(abs % 100).padStart(2, "0");
+}
+function fmtDate(v) {
+  if (!v) return "—";
+  const s = String(v).slice(0, 10);
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return esc(v);
+  const meses = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+  return Number(m[3]) + " " + meses[Number(m[2]) - 1] + " " + m[1];
+}
+function fmtDateTime(v) {
+  if (!v) return "—";
+  const d = new Date(v);
+  if (isNaN(d)) return esc(v);
+  return d.toLocaleString("es-MX", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+const MESES = ["Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio", "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"];
+function periodo(b) { return (MESES[(b.period_month || 1) - 1] || "") + " " + (b.period_year || ""); }
+
+const STATUS = {
+  abierto: ["Abierto", "info"], en_revision: ["En revisión", "warn"], cerrado: ["Cerrado", "neutral"],
+  validado: ["Validado", "ok"], requiere_revision: ["Requiere revisión", "warn"],
+  duplicado: ["Duplicado", "bad"], conciliado: ["Conciliado", "ok"], pendiente: ["Pendiente", "info"],
+  sin_conciliar: ["Sin conciliar", "warn"], ignorado: ["Ignorado", "neutral"],
+  banco: ["Banco", "info"], caja_chica: ["Caja chica", "warn"], tarjeta: ["Tarjeta", "info"],
+  aprobado: ["Aprobado", "ok"], rechazado: ["Rechazado", "bad"],
+  vigente: ["CFDI vigente", "ok"], cancelado: ["CFDI cancelado", "bad"], desconocido: ["CFDI por verificar", "warn"], no_aplica: ["Sin CFDI", "neutral"],
+};
+function badge(status) {
+  const [label, tone] = STATUS[status] || [String(status || "—").replace(/_/g, " "), "neutral"];
+  return `<span class="badge badge--${tone}">${esc(label)}</span>`;
+}
+function role() { return String((store.user || {}).role || "").toLowerCase(); }
+const isAdmin = () => role() === "admin" || role() === "administrador";
+const canCloseExport = () => isAdmin() || role() === "contador";
+const canReconcile = () => isAdmin() || role() === "contador";
+const canCapture = () => ["admin", "administrador", "contador", "operador", "digitalizador"].includes(role());
+const roleLabel = () => ({ admin: "Administrador", administrador: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", solo_lectura: "Solo lectura" }[role()] || role() || "—");
+
+let toastTimer = null;
+function toast(msg, isError) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = "toast" + (isError ? " toast--error" : "");
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 4500);
+}
+function confirmDialog(title, text, okLabel) {
+  return new Promise((resolve) => {
+    const dlg = $("#dialog-confirm");
+    $("#confirm-titulo").textContent = title;
+    $("#confirm-texto").textContent = text;
+    $("#confirm-ok").textContent = okLabel || "Sí, continuar";
+    const onClose = () => { dlg.removeEventListener("close", onClose); resolve(dlg.returnValue === "confirmar"); };
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+  });
+}
+
+/* ---------- API con refresh rotativo ---------- */
+let refreshing = null;
+async function doRefresh() {
+  if (!store.refresh) return false;
+  if (!refreshing) {
+    refreshing = fetch("/api/auth/refresh", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: store.refresh }),
+    }).then(async (r) => {
+      if (!r.ok) return false;
+      store.saveSession(await r.json());
+      return true;
+    }).catch(() => false).finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+/* Última vez que el servidor vio actividad: leer/desplazar también cuenta,
+   así la inactividad de 15 min no mata una sesión en uso (ver noteActivity). */
+let lastServerActivity = Date.now();
+function sessionExpired() {
+  store.clear(); state.batches = []; state.sources = []; showAuth();
+  return new Error("Tu sesión expiró. Inicia sesión de nuevo.");
+}
+async function api(path, opts = {}, attempts = 0) {
+  const accessUsed = store.access;
+  const headers = Object.assign({}, opts.headers || {});
+  if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
+  let body = opts.body;
+  if (body && !(body instanceof FormData) && typeof body !== "string") {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(body);
+  }
+  lastServerActivity = Date.now();
+  const res = await fetch(path, { method: opts.method || "GET", headers, body });
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    /* Carrera de rotación: otra petición paralela ya refrescó y el token con
+       el que salió esta petición quedó viejo. Reintentar con el token actual
+       sin refrescar otra vez (eso invalidaría el acceso recién emitido). */
+    if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1);
+    if (attempts < 2 && store.refresh && await doRefresh()) return api(path, opts, attempts + 1);
+    throw sessionExpired();
+  }
+  if (!res.ok) throw new Error(await errorMessage(res, path));
+  if (res.status === 204) return null;
+  const ct = res.headers.get("content-type") || "";
+  return ct.includes("json") ? res.json() : res.text();
+}
+
+function apiUpload(path, formData, onProgress, attempts = 0) {
+  return new Promise((resolve, reject) => {
+    const accessUsed = store.access;
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", path);
+    if (accessUsed) xhr.setRequestHeader("Authorization", "Bearer " + accessUsed);
+    lastServerActivity = Date.now();
+    xhr.upload.addEventListener("progress", (e) => {
+      if (e.lengthComputable && onProgress) onProgress(Math.min(100, Math.round(e.loaded * 100 / e.total)));
+    });
+    xhr.addEventListener("load", async () => {
+      let data = null;
+      try { data = JSON.parse(xhr.responseText); } catch { data = xhr.responseText; }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+      if (xhr.status === 401) {
+        if (store.access && store.access !== accessUsed && attempts < 3) {
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+        }
+        if (attempts < 2 && store.refresh && await doRefresh()) {
+          try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1)); } catch (err) { return reject(err); }
+        }
+        return reject(sessionExpired());
+      }
+      const detail = data && (data.message || data.error || data.detail);
+      reject(new Error(detail || ("Ocurrió un error (" + xhr.status + ").")));
+    });
+    xhr.addEventListener("error", () => reject(new Error("No se pudo subir. Revisa tu conexión e inténtalo de nuevo.")));
+    xhr.send(formData);
+  });
+}
+function showUploadProgress(box, pct, label) {
+  if (!box) return;
+  box.hidden = false;
+  box.innerHTML = `<p class="muted" role="status">${esc(label)} ${pct}%</p>
+    <div class="progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="${esc(label)}">
+    <div class="progress__bar" style="width:${pct}%"></div></div>`;
+}
+async function errorMessage(res, path) {
+  let detail = "";
+  try {
+    const data = await res.clone().json();
+    detail = data.message || data.error || data.detail || "";
+    if (typeof detail === "object") detail = JSON.stringify(detail);
+  } catch { try { detail = (await res.text()).slice(0, 300); } catch { /* sin detalle */ } }
+  const base = {
+    400: "Revisa los datos: algo no es válido.",
+    401: (path || "").startsWith("/api/auth/") ? "Correo o contraseña incorrectos." : "Tu sesión expiró. Inicia sesión de nuevo.",
+    403: "No tienes permiso para hacer esto con tu rol.", 404: "No se encontró lo que buscabas.",
+    409: "Hay un conflicto con el estado actual (puede ser un duplicado o un lote cerrado).",
+    413: "El archivo es demasiado grande.", 422: "Revisa los datos: faltan campos o hay valores no válidos.",
+    500: "El servidor tuvo un problema. Inténtalo de nuevo en un momento.",
+  }[res.status] || ("Ocurrió un error (" + res.status + ").");
+  if (res.status === 401) return base;
+  return detail && !base.includes(detail) ? base + " Detalle: " + detail : base;
+}
+/* Descarga / visor con Authorization (no se puede con <a> normal). */
+async function fetchBlob(path, attempts = 0) {
+  const accessUsed = store.access;
+  const headers = {};
+  if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
+  lastServerActivity = Date.now();
+  const res = await fetch(path, { headers });
+  if (res.status === 401) {
+    if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1);
+    if (attempts < 2 && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1);
+    throw sessionExpired();
+  }
+  if (!res.ok) throw new Error(await errorMessage(res, path));
+  return res;
+}
+async function downloadExport(batchId, format, type) {
+  const res = await fetchBlob(`/api/export?batch_id=${encodeURIComponent(batchId)}&format=${format}&type=${type}`);
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename="?([^";]+)"?/);
+  const name = m ? m[1] : `conciliacion-${type}.${format}`;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast("Archivo descargado: " + name);
+}
+const asList = (d) => Array.isArray(d) ? d : (d && (d.items || d.data || d.results)) || [];
+
+/* ---------- Vistas: estados comunes ---------- */
+const vistaEl = () => $("#vista");
+function loading(msg) {
+  vistaEl().innerHTML = `<div class="loading-box" role="status"><div class="spinner" aria-hidden="true"></div><p>${esc(msg || "Cargando…")}</p></div>`;
+}
+function errorBox(err, retryView) {
+  vistaEl().innerHTML = `<div class="error-box" role="alert"><h2>No se pudo cargar</h2>
+    <p>${esc(err.message || err)}</p>
+    <button class="btn btn--primary" type="button" id="btn-retry">Intentar de nuevo</button></div>`;
+  $("#btn-retry").addEventListener("click", () => go(retryView || state.view));
+}
+function emptyState(title, text, actionHtml) {
+  return `<div class="empty"><h2>${esc(title)}</h2><p>${esc(text)}</p>${actionHtml || ""}</div>`;
+}
+async function loadBatches(force) {
+  if (!state.batches.length || force) state.batches = asList(await api("/api/batches"));
+  if (store.batchId && !state.batches.some((b) => String(b.id) === String(store.batchId))) store.batchId = "";
+  if (!store.batchId && state.batches.length) {
+    const open = state.batches.find((b) => b.status !== "cerrado") || state.batches[0];
+    store.batchId = open.id;
+  }
+  return state.batches;
+}
+async function loadSources(force) {
+  if (!state.sources.length || force) state.sources = asList(await api("/api/funding-sources"));
+  return state.sources;
+}
+function batchSelectorHtml(id) {
+  if (!state.batches.length) return "";
+  const opts = state.batches.map((b) =>
+    `<option value="${esc(b.id)}" ${String(b.id) === String(store.batchId) ? "selected" : ""}>${esc(b.folio || ("Lote " + b.id))} · ${esc(periodo(b))} · ${esc((STATUS[b.status] || [b.status])[0])}</option>`).join("");
+  return `<div class="field"><label for="${id}">Lote de trabajo</label><select id="${id}">${opts}</select></div>`;
+}
+function bindBatchSelector(id, rerender) {
+  const sel = document.getElementById(id);
+  if (sel) sel.addEventListener("change", () => { store.batchId = sel.value; rerender(); });
+}
+function noBatchHtml() {
+  return emptyState("Todavía no hay lotes", "Crea primero un lote (por ejemplo, el de este mes) para poder subir comprobantes e importar movimientos.",
+    `<button class="btn btn--primary" type="button" data-go="lotes">Ir a crear un lote</button>`);
+}
+function bindGoButtons(root) {
+  $$("[data-go]", root || document).forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+}
+function setBusy(btn, busy, label) {
+  if (!btn) return;
+  if (busy) { btn.dataset.label = btn.textContent; btn.textContent = label || "Trabajando…"; btn.disabled = true; }
+  else { btn.textContent = btn.dataset.label || btn.textContent; btn.disabled = false; }
+}
+function formData(form) { return Object.fromEntries(new FormData(form).entries()); }
+function requireCents(form, field, label, allowZero) {
+  const v = pesosToCents(form[field]);
+  if (v === null || (!allowZero && v === 0)) throw new Error(`Escribe un monto válido en «${label}», por ejemplo 1234.56.`);
+  return v;
+}
+
+/* ---------- Autenticación ---------- */
+
+/* ---------- Cierre por inactividad (15 min, aviso 1 min antes) ---------- */
+let idleMinutes = 15, idleTimer = null, idleWarnTimer = null, lastActivity = Date.now();
+async function loadSessionPolicy() {
+  try { const pol = await api("/api/session-policy"); if (pol && pol.idle_minutes > 0) idleMinutes = pol.idle_minutes; } catch { /* default 15 */ }
+}
+function stopIdleWatch() { clearTimeout(idleTimer); clearTimeout(idleWarnTimer); idleTimer = idleWarnTimer = null; }
+async function closeForInactivity() {
+  stopIdleWatch();
+  try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* servidor ya la revocó */ }
+  store.clear(); state.batches = []; state.sources = []; showAuth();
+  toast("Tu sesión se cerró por inactividad. Inicia sesión de nuevo.", true);
+}
+function armIdleWatch() {
+  stopIdleWatch();
+  if (!store.access) return;
+  const total = idleMinutes * 60 * 1000;
+  idleWarnTimer = setTimeout(() => {
+    if (Date.now() - lastActivity >= total - 60000) toast("Tu sesión se cerrará en 1 minuto por inactividad. Toca o escribe para seguir.", true);
+  }, Math.max(1000, total - 60000));
+  idleTimer = setTimeout(() => { if (Date.now() - lastActivity >= total) closeForInactivity(); else armIdleWatch(); }, total);
+}
+function noteActivity() {
+  if (!store.access) return;
+  const now = Date.now();
+  if (now - lastActivity > 5000) { lastActivity = now; armIdleWatch(); }
+  /* Leer o desplazarse es actividad, pero el servidor solo ve peticiones:
+     sin este aviso, a los 15 min revocaba la sesión aunque estuvieras usando
+     la pantalla y el primer clic (p. ej. Ver comprobante) salía con 401. */
+  if (now - lastServerActivity > 4 * 60 * 1000) {
+    lastServerActivity = now;
+    api("/api/session-policy").catch(() => { /* api ya manda a login si expiró */ });
+  }
+}
+["click", "keydown", "touchstart", "scroll"].forEach((ev) => document.addEventListener(ev, noteActivity, { passive: true }));
+window.addEventListener("pageshow", (e) => { if (!store.access) showAuth(); else if (e.persisted) { lastActivity = Date.now(); armIdleWatch(); } });
+
+function showAuth() {
+  stopIdleWatch();
+  $("#app").hidden = true;
+  $("#vista-auth").hidden = false;
+}
+function showApp() {
+  $("#vista-auth").hidden = true;
+  $("#app").hidden = false;
+  const u = store.user || {}, t = store.tenant || {};
+  $("#tenant-info").textContent = [t.name, t.rfc].filter(Boolean).join(" · ");
+  $("#user-info").innerHTML = `<strong>${esc(u.name || u.email || "")}</strong><br><span class="muted">${esc(roleLabel())}</span>`;
+  $("#topbar-user").innerHTML = `${esc(u.name || "")}<br>${esc(roleLabel())}${t.name ? " · " + esc(t.name) : ""}`;
+  renderNav();
+  lastActivity = Date.now(); lastServerActivity = Date.now(); loadSessionPolicy().then(armIdleWatch);
+  go(state.view || "panel");
+}
+function authError(id, msg) { const e = $(id); e.textContent = msg; e.hidden = !msg; }
+function setupAuth() {
+  const tabL = $("#tab-login"), tabR = $("#tab-registro");
+  const switchTab = (login) => {
+    tabL.classList.toggle("is-active", login); tabR.classList.toggle("is-active", !login);
+    tabL.setAttribute("aria-selected", String(login)); tabR.setAttribute("aria-selected", String(!login));
+    $("#form-login").hidden = !login; $("#form-registro").hidden = login;
+  };
+  tabL.addEventListener("click", () => switchTab(true));
+  tabR.addEventListener("click", () => switchTab(false));
+  $("#btn-demo").addEventListener("click", () => {
+    $("#login-email").value = "admin@demo.local";
+    $("#login-password").value = "Admin123!";
+    authError("#login-error", "");
+    $("#login-submit").focus();
+  });
+  $("#form-login").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = $("#login-submit"); setBusy(btn, true, "Entrando…"); authError("#login-error", "");
+    try {
+      const data = await api("/api/auth/login", { method: "POST", body: {
+        email: $("#login-email").value.trim(), password: $("#login-password").value, mfa_code: ($("#login-mfa")||{}).value || "",
+        device: navigator.userAgent.slice(0, 120),
+      } }, false);
+      store.saveSession(data); state.batches = []; state.sources = []; showApp();
+      toast("Hola de nuevo, " + ((data.user || {}).name || ""));
+    } catch (err) { authError("#login-error", err.message); }
+    finally { setBusy(btn, false); }
+  });
+  $("#form-registro").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const btn = $("#registro-submit"); setBusy(btn, true, "Creando empresa…"); authError("#registro-error", "");
+    try {
+      const f = formData(ev.target);
+      if (!f.company_name.trim() || !f.rfc.trim() || !f.name.trim() || !f.email.trim())
+        throw new Error("Completa todos los campos de la empresa y de tu cuenta.");
+      if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{10,}$/.test(f.password)) throw new Error("La contraseña debe tener al menos 10 caracteres, con mayúscula, minúscula, número y símbolo.");
+      const data = await api("/api/auth/register", { method: "POST", body: {
+        company_name: f.company_name.trim(), rfc: f.rfc.trim().toUpperCase(),
+        name: f.name.trim(), email: f.email.trim(), password: f.password,
+      } }, false);
+      store.saveSession(data); state.batches = []; state.sources = []; showApp();
+      toast("Empresa creada. Empieza creando una fuente de fondos y un lote.");
+    } catch (err) { authError("#registro-error", err.message); }
+    finally { setBusy(btn, false); }
+  });
+  $("#btn-logout").addEventListener("click", async () => {
+    if (!await confirmDialog("Cerrar sesión", "¿Quieres cerrar tu sesión en este dispositivo?", "Cerrar sesión")) return;
+    try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* cerrar local de todos modos */ }
+    store.clear(); state.batches = []; state.sources = []; stopIdleWatch(); showAuth(); history.replaceState(null, "", location.pathname); });
+}
+
+/* ---------- Navegación ---------- */
+const NAV = [
+  { group: "Operación", items: [
+    { id: "panel", label: "Panel", icon: "◉" },
+    { id: "lotes", label: "Lotes", icon: "▦" },
+    { id: "comprobantes", label: "Comprobantes", icon: "▤" },
+    { id: "movimientos", label: "Movimientos", icon: "⇅" },
+    { id: "conciliacion", label: "Conciliación", icon: "✓" },
+  ] },
+  { group: "Administración", items: [
+    { id: "fuentes", label: "Fuentes de fondos", icon: "◎" },
+    { id: "usuarios", label: "Usuarios", icon: "☺", adminOnly: true },
+    { id: "sesiones", label: "Sesiones", icon: "⬢" },
+    { id: "auditoria", label: "Auditoría", icon: "☰" },
+  ] },
+];
+const TITLES = {
+  panel: ["Panel", "Cómo va la conciliación de tu empresa."],
+  lotes: ["Lotes", "Agrupa comprobantes y movimientos por periodo y fuente."],
+  comprobantes: ["Comprobantes", "CFDI y tickets: el original se guarda intacto junto a sus datos."],
+  movimientos: ["Movimientos", "Cargos y abonos del banco o la caja."],
+  conciliacion: ["Conciliación", "Empareja comprobantes con movimientos y deja la diferencia explicada."],
+  fuentes: ["Fuentes de fondos", "Bancos, tarjetas y caja chica de donde sale el dinero."],
+  usuarios: ["Usuarios", "Quién puede entrar y con qué rol."],
+  sesiones: ["Sesiones", "Dispositivos con sesión abierta en tu cuenta."],
+  auditoria: ["Auditoría", "Qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
+};
+function visibleNavItems() {
+  return NAV.flatMap((g) => g.items).filter((i) => !i.adminOnly || isAdmin());
+}
+function renderNav() {
+  $("#nav-lateral").innerHTML = NAV.map((g) => {
+    const items = g.items.filter((i) => !i.adminOnly || isAdmin());
+    if (!items.length) return "";
+    return `<div class="nav-group"><p class="nav-group__title">${esc(g.group)}</p>` +
+      items.map((i) => `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}" aria-current="${state.view === i.id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("") +
+      `</div>`;
+  }).join("");
+  const primary = ["panel", "lotes", "comprobantes", "conciliacion"];
+  const all = visibleNavItems();
+  $("#nav-inferior").innerHTML =
+    primary.map((id) => { const i = all.find((x) => x.id === id);
+      return `<button type="button" data-view="${id}" class="${state.view === id ? "is-active" : ""}" aria-current="${state.view === id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`; }).join("") +
+    `<button type="button" id="btn-mas" aria-expanded="false" aria-controls="more-menu"><span class="nav-item__ico" aria-hidden="true">•••</span>Más</button>`;
+  const rest = all.filter((i) => !primary.includes(i.id));
+  $("#more-menu").innerHTML = rest.map((i) =>
+    `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("");
+  $$("[data-view]").forEach((b) => b.addEventListener("click", () => { $("#more-menu").hidden = true; go(b.dataset.view); }));
+  const mas = $("#btn-mas");
+  if (mas) mas.addEventListener("click", () => {
+    const menu = $("#more-menu");
+    menu.hidden = !menu.hidden;
+    mas.setAttribute("aria-expanded", String(!menu.hidden));
+  });
+}
+function go(view) {
+  if (view === "usuarios" && !isAdmin()) view = "panel";
+  state.view = view;
+  const [title, sub] = TITLES[view] || [view, ""];
+  $("#vista-titulo").textContent = title;
+  $("#vista-subtitulo").textContent = sub;
+  renderNav();
+  if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
+  ({ panel: viewDashboard, lotes: viewBatches, comprobantes: viewDocuments,
+     movimientos: viewTransactions, conciliacion: viewReconciliation, fuentes: viewSources,
+     usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit }[view] || viewDashboard)();
+}
+
+/* ---------- Panel ---------- */
+async function viewDashboard() {
+  loading("Cargando tu panel…");
+  try {
+    const d = await api("/api/dashboard");
+    let pct = Number(d.porcentaje_conciliado) || 0;
+    if (pct > 0 && pct <= 1) pct = pct * 100;
+    pct = Math.max(0, Math.min(100, Math.round(pct)));
+    const saldos = asList(d.saldos_por_fuente);
+    vistaEl().innerHTML = `
+      <section class="metrics" aria-label="Indicadores de conciliación">
+        <article class="metric metric--good metric--click" data-detail="conciliacion" tabindex="0" role="button" aria-label="Ver conciliación"><p class="metric__label">Conciliado</p>
+          <p class="metric__value">${pct}%</p>
+          <div class="progress" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100" aria-label="Porcentaje conciliado"><div class="progress__bar" style="width:${pct}%"></div></div>
+          <p class="metric__note">${esc(d.conciliados ?? 0)} comprobante(s) conciliados</p></article>
+        <article class="metric metric--click ${Number(d.por_conciliar) ? "metric--warn" : ""}" data-detail="comprobantes:pendiente" tabindex="0" role="button" aria-label="Ver comprobantes por conciliar"><p class="metric__label">Por conciliar</p>
+          <p class="metric__value">${esc(d.por_conciliar ?? 0)}</p><p class="metric__note">Comprobantes esperando emparejarse</p></article>
+        <article class="metric metric--click ${Number(d.diferencias_cents) ? "metric--bad" : "metric--good"}" data-detail="conciliacion" tabindex="0" role="button" aria-label="Ver diferencias en conciliación"><p class="metric__label">Diferencias</p>
+          <p class="metric__value">${money(d.diferencias_cents)}</p><p class="metric__note">${Number(d.diferencias_cents) ? "Hay diferencia por explicar" : "Sin diferencias"}</p></article>
+        <article class="metric metric--click ${Number(d.requiere_revision) ? "metric--warn" : ""}" data-detail="comprobantes:requiere_revision" tabindex="0" role="button" aria-label="Ver comprobantes que requieren revisión"><p class="metric__label">Requiere revisión</p>
+          <p class="metric__value">${esc(d.requiere_revision ?? 0)}</p><p class="metric__note">Datos por corregir antes de conciliar</p></article>
+        <article class="metric metric--click ${Number(d.duplicados) ? "metric--bad" : ""}" data-detail="comprobantes:duplicado" tabindex="0" role="button" aria-label="Ver comprobantes duplicados"><p class="metric__label">Duplicados</p>
+          <p class="metric__value">${esc(d.duplicados ?? 0)}</p><p class="metric__note">Posibles comprobantes repetidos</p></article>
+        <article class="metric metric--click ${Number(d.aprobacion_pendiente) ? "metric--warn" : ""}" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver aprobaciones pendientes"><p class="metric__label">Aprobación pendiente</p>
+          <p class="metric__value">${esc(d.aprobacion_pendiente ?? 0)}</p><p class="metric__note">${Number(d.falta_complemento) ? esc(d.falta_complemento) + " CFDI PPD sin complemento de pago" : "Sin complementos PPD faltantes"}</p></article>
+        <article class="metric metric--click" data-detail="lotes" tabindex="0" role="button" aria-label="Ver lotes"><p class="metric__label">Lotes abiertos</p>
+          <p class="metric__value">${esc(d.lotes_abiertos ?? 0)}</p><p class="metric__note">Periodos aún sin cerrar</p></article>
+      </section>
+      <section class="card"><h2>Totales</h2>
+        <div class="totales">
+          <div class="total total--click" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver comprobantes"><p class="total__label">Total comprobantes</p><p class="total__value">${money(d.total_comprobantes_cents)}</p></div>
+          <div class="total total--click" data-detail="movimientos" tabindex="0" role="button" aria-label="Ver movimientos"><p class="total__label">Total banco</p><p class="total__value">${money(d.total_banco_cents)}</p></div>
+        </div>
+        <div class="actions">
+          <button class="btn btn--primary" type="button" data-go="conciliacion">Ir a conciliar</button>
+          <button class="btn btn--ghost" type="button" data-go="comprobantes">Subir comprobantes</button>
+          <button class="btn btn--ghost" type="button" data-go="lotes">Ver lotes</button>
+        </div>
+      </section>
+      <section class="card"><h2>Saldos por fuente</h2>
+        ${saldos.length ? `<div class="table-wrap"><table><caption class="muted small">Saldo actual de cada fuente de fondos</caption>
+          <thead><tr><th scope="col">Fuente</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Fondo fijo</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Por reponer</th></tr></thead>
+          <tbody>${saldos.map((s) => `<tr><td data-label="Fuente">${esc(s.name)}${s.type === "caja_chica" ? ` <span class="badge badge--warn">Caja chica</span>` : ""}</td>
+            <td data-label="Saldo" class="num ${Number(s.balance_cents) < 0 ? "neg" : ""}">${money(s.balance_cents)}</td>
+            <td data-label="Fondo fijo" class="num">${s.type === "caja_chica" ? money(s.fixed_fund_cents) : "—"}</td>
+            <td data-label="Comprobado" class="num">${money(s.comprobado_cents)}</td>
+            <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
+            <td data-label="Por reponer" class="num"><strong>${s.type === "caja_chica" ? money(s.por_reponer_cents) : "—"}</strong></td></tr>`).join("")}</tbody></table>
+          <p class="muted small">Caja chica: fondo fijo − comprobado = por reponer. Por comprobar es gasto aún en revisión o sin validar.</p></div>`
+        : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica para empezar.", `<button class="btn btn--primary" type="button" data-go="fuentes">Crear fuente</button>`)}
+      </section>`;
+    bindGoButtons();
+    $$("[data-detail]").forEach((el) => {
+      const open = () => {
+        const [view, status] = el.dataset.detail.split(":");
+        if (view === "comprobantes") docFilters.status = status || "";
+        go(view);
+      };
+      el.addEventListener("click", open);
+      el.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } });
+    });
+  } catch (err) { errorBox(err, "panel"); }
+}
+
+/* ---------- Lotes ---------- */
+async function viewBatches() {
+  loading("Cargando lotes…");
+  try {
+    const [batches, sources] = await Promise.all([loadBatches(true), loadSources()]);
+    const now = new Date();
+    const detail = state.batchDetailId ? batches.find((b) => String(b.id) === String(state.batchDetailId)) : null;
+    vistaEl().innerHTML = `
+      ${canCapture() ? `<section class="card"><h2>Crear lote</h2>
+        <form id="form-lote"><div class="grid-3">
+          <div class="field"><label for="lote-mes">Mes del periodo</label>
+            <select id="lote-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
+          <div class="field"><label for="lote-anio">Año</label>
+            <input id="lote-anio" name="period_year" type="number" min="2000" max="2100" value="${now.getFullYear()}" required></div>
+          <div class="field"><label for="lote-fuente">Fuente de fondos</label>
+            <select id="lote-fuente" name="funding_source_id" required>
+              <option value="">Elige una fuente…</option>
+              ${sources.filter((s) => s.active !== false).map((s) => `<option value="${esc(s.id)}">${esc(s.name)}</option>`).join("")}
+            </select>
+            ${sources.length ? "" : `<span class="hint">Primero crea una fuente en «Fuentes de fondos».</span>`}</div>
+          <div class="field"><label for="lote-esperado">Total esperado (MXN, opcional)</label>
+            <input id="lote-esperado" name="expected" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="lote-saldo-inicial">Saldo inicial del periodo (MXN, opcional)</label>
+            <input id="lote-saldo-inicial" name="opening" inputmode="decimal" placeholder="Si vacío, el de la fuente"></div>
+          <div class="field"><label for="lote-saldo-estado">Saldo final del estado de cuenta (MXN, opcional)</label>
+            <input id="lote-saldo-estado" name="statement" inputmode="decimal" placeholder="Para el cuadre formal"></div>
+        </div>
+        <p class="form-error" id="lote-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Crear lote</button></form></section>` : ""}
+      <section class="card"><h2>Lotes</h2>
+        ${batches.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Folio</th><th scope="col">Periodo</th><th scope="col">Fuente</th>
+          <th scope="col">Estado</th><th scope="col" class="num">Comprobantes</th><th scope="col" class="num">Banco</th>
+          <th scope="col" class="num">Diferencia</th><th scope="col">Acciones</th></tr></thead>
+          <tbody>${batches.map((b) => `<tr>
+            <td data-label="Folio"><strong>${esc(b.folio || ("Lote " + b.id))}</strong>${b.is_complementary ? `<br><span class="badge badge--info">Complementario</span>` : ""}</td>
+            <td data-label="Periodo">${esc(periodo(b))}</td>
+            <td data-label="Fuente">${esc(b.funding_source_name || "—")}</td>
+            <td data-label="Estado">${badge(b.status)}</td>
+            <td data-label="Comprobantes" class="num">${money(b.documents_total_cents)}</td>
+            <td data-label="Banco" class="num">${money(b.bank_total_cents)}</td>
+            <td data-label="Diferencia" class="num ${Number(b.difference_cents) ? "neg" : "pos"}">${money(b.difference_cents)}</td>
+            <td data-label="Acciones" class="cell-actions">
+              <button class="btn btn--ghost btn--sm" type="button" data-batch-detail="${esc(b.id)}">Ver detalle</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-batch-use="${esc(b.id)}">Trabajar aquí</button>
+            </td></tr>`).join("")}</tbody></table></div>`
+        : emptyState("Aún no hay lotes", "Crea el lote de este mes para agrupar comprobantes y movimientos.")}
+      </section>
+      <div id="lote-detalle">${detail ? batchDetailHtml(detail) : ""}</div>`;
+    const form = $("#form-lote");
+    if (form) form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(form), errEl = $("#lote-error"); errEl.hidden = true;
+      try {
+        if (!f.funding_source_id) throw new Error("Elige la fuente de fondos del lote.");
+        const expected = f.expected.trim() ? requireCents(f, "expected", "Total esperado", true) : 0;
+        const created = await api("/api/batches", { method: "POST", body: {
+          period_year: Number(f.period_year), period_month: Number(f.period_month),
+          funding_source_id: isNaN(Number(f.funding_source_id)) ? f.funding_source_id : Number(f.funding_source_id),
+          expected_total_cents: expected,
+          opening_balance_cents: f.opening.trim() ? requireCents(f, "opening", "Saldo inicial", true) : null,
+          statement_balance_cents: f.statement.trim() ? requireCents(f, "statement", "Saldo del estado", true) : null,
+        } });
+        if (created && created.id) { store.batchId = created.id; state.batchDetailId = created.id; }
+        toast("Lote creado."); viewBatches();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    $$("[data-batch-detail]").forEach((b) => b.addEventListener("click", async () => {
+      state.batchDetailId = b.dataset.batchDetail;
+      try {
+        const fresh = await api("/api/batches/" + encodeURIComponent(state.batchDetailId));
+        const idx = state.batches.findIndex((x) => String(x.id) === String(fresh.id));
+        if (idx >= 0) state.batches[idx] = fresh;
+        $("#lote-detalle").innerHTML = batchDetailHtml(fresh);
+        bindBatchDetail(fresh);
+        $("#lote-detalle").scrollIntoView({ behavior: "smooth", block: "start" });
+      } catch (err) { toast(err.message, true); }
+    }));
+    $$("[data-batch-use]").forEach((b) => b.addEventListener("click", () => {
+      store.batchId = b.dataset.batchUse; toast("Lote de trabajo actualizado."); go("comprobantes");
+    }));
+    if (detail) bindBatchDetail(detail);
+  } catch (err) { errorBox(err, "lotes"); }
+}
+function batchDetailHtml(b) {
+  const diff = Number(b.difference_cents) || 0;
+  const closed = b.status === "cerrado";
+  return `<section class="card" aria-labelledby="lote-detalle-titulo">
+    <h2 id="lote-detalle-titulo">${esc(b.folio || ("Lote " + b.id))} · ${esc(periodo(b))} ${badge(b.status)}
+      ${b.is_complementary ? `<span class="badge badge--info">Complementario</span>` : ""}</h2>
+    <p class="muted">Fuente: ${esc(b.funding_source_name || "—")}${b.close_reason ? ` · Motivo de cierre: ${esc(b.close_reason)}` : ""}</p>
+    <div class="totales">
+      <div class="total"><p class="total__label">Esperado</p><p class="total__value">${money(b.expected_total_cents)}</p></div>
+      <div class="total"><p class="total__label">Comprobantes</p><p class="total__value">${money(b.documents_total_cents)}</p></div>
+      <div class="total"><p class="total__label">Banco</p><p class="total__value">${money(b.bank_total_cents)}</p></div>
+      <div class="total"><p class="total__label">Conciliado</p><p class="total__value">${money(b.matched_total_cents)}</p></div>
+      <div class="total ${diff ? "total--diff-bad" : "total--diff-ok"}"><p class="total__label">Diferencia</p>
+        <p class="total__value">${money(diff)}</p>
+        <p class="small">${diff ? "Diferencia por explicar antes de cerrar." : "Cuadra: sin diferencia."}</p></div>
+    </div>
+    <div class="actions">
+      <button class="btn btn--primary" type="button" data-batch-work="${esc(b.id)}">Trabajar en este lote</button>
+      ${canCloseExport() ? `
+        <button class="btn btn--ghost" type="button" data-export="csv:reconciliation">Exportar conciliación CSV</button>
+        <button class="btn btn--ghost" type="button" data-export="xlsx:reconciliation">Exportar conciliación Excel</button>
+        <button class="btn btn--ghost" type="button" data-export="csv:pending">Pendientes CSV</button>
+        <button class="btn btn--ghost" type="button" data-export="csv:differences">Diferencias CSV</button>
+        <button class="btn btn--ghost" type="button" data-export="xlsx:accounting">Clasificación contable Excel</button>` : ""}
+      <button class="btn btn--ghost" type="button" id="btn-bank-rec">Conciliación bancaria formal</button>
+    </div>
+    <div id="bank-rec"></div>
+    ${canCloseExport() && !closed ? `<form id="form-cerrar" style="margin-top:1.2rem">
+      <h3>Cerrar lote</h3>
+      ${diff ? `<p class="form-error">Este lote tiene una diferencia de ${money(diff)}. Para cerrarlo así, marca la autorización y escribe el motivo; quedará en auditoría.</p>` : ""}
+      <div class="field"><label for="cerrar-motivo">Motivo del cierre ${diff ? "(obligatorio si hay diferencia)" : "(opcional)"}</label>
+        <textarea id="cerrar-motivo" name="reason" placeholder="Ej. Cierre de mes revisado con el contador."></textarea></div>
+      ${diff ? `<label class="check"><input type="checkbox" name="override" id="cerrar-override">
+        Autorizo cerrar aunque exista diferencia (override)</label>` : ""}
+      <p class="form-error" id="cerrar-error" role="alert" hidden></p>
+      <button class="btn btn--danger" type="submit">Cerrar lote</button></form>` : ""}
+    ${canCloseExport() && closed ? `<form id="form-reabrir" style="margin-top:1.2rem">
+      <h3>Reabrir lote</h3>
+      <div class="field"><label for="reabrir-motivo">Motivo para reabrir (obligatorio)</label>
+        <textarea id="reabrir-motivo" name="reason" required placeholder="Ej. Llegó un comprobante extemporáneo."></textarea></div>
+      <p class="form-error" id="reabrir-error" role="alert" hidden></p>
+      <div class="actions">
+        <button class="btn btn--ghost" type="submit">Reabrir lote</button>
+        <button class="btn btn--primary" type="button" id="btn-complementario">Crear lote complementario</button>
+      </div></form>` : ""}
+  </section>`;
+}
+function bankRecHtml(br) {
+  const transitT = asList(br.transit_transactions), transitD = asList(br.transit_documents), resp = asList(br.por_responsable);
+  return `<section class="card" style="margin-top:1rem"><h3>Conciliación bancaria formal · ${esc(br.batch_folio || "")}</h3>
+    <p class="muted">${esc(br.explanation || "")}</p>
+    <div class="totales">
+      <div class="total"><p class="total__label">Saldo inicial</p><p class="total__value">${money(br.opening_balance_cents)}</p></div>
+      <div class="total"><p class="total__label">Abonos</p><p class="total__value">${money(br.total_abonos_cents)}</p></div>
+      <div class="total"><p class="total__label">Cargos</p><p class="total__value">${money(br.total_cargos_cents)}</p></div>
+      <div class="total"><p class="total__label">Saldo final calculado</p><p class="total__value">${money(br.calculated_balance_cents)}</p></div>
+      <div class="total"><p class="total__label">Saldo del estado</p><p class="total__value">${br.statement_balance_cents == null ? "No capturado" : money(br.statement_balance_cents)}</p></div>
+      <div class="total ${br.balance_difference_cents ? "total--diff-bad" : "total--diff-ok"}"><p class="total__label">Diferencia de saldo</p><p class="total__value">${br.balance_difference_cents == null ? "—" : money(br.balance_difference_cents)}</p></div>
+    </div>
+    ${br.funding_type === "caja_chica" ? `<p><strong>Caja chica:</strong> fondo fijo ${money(br.fixed_fund_cents)} − comprobado ${money(br.comprobado_cents)} = <strong>por reponer ${money(br.por_reponer_cents)}</strong>; por comprobar ${money(br.por_comprobar_cents)}.</p>` : ""}
+    <h4>Partidas en tránsito</h4>
+    <p class="muted small">Movimientos sin conciliar: ${transitT.length} · Comprobantes sin cargo: ${transitD.length}</p>
+    ${transitT.length ? `<ul>${transitT.map((t) => `<li>${fmtDate(t.txn_date)} · ${esc(t.description || "Movimiento")} · ${money(t.amount_cents)}</li>`).join("")}</ul>` : ""}
+    ${transitD.length ? `<ul>${transitD.map((d) => `<li>${fmtDate(d.issued_at)} · ${esc(d.issuer_name || "Comprobante")} · ${money(d.total_cents)} · ${esc(d.responsible_name || "")}</li>`).join("")}</ul>` : ""}
+    ${resp.length ? `<h4>Gastos por responsable</h4><div class="table-wrap"><table><thead><tr><th scope="col">Responsable</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Comprobantes</th></tr></thead>
+      <tbody>${resp.map((r) => `<tr><td data-label="Responsable">${esc(r.responsible_name)}</td><td data-label="Comprobado" class="num">${money(r.comprobado_cents)}</td><td data-label="Por comprobar" class="num">${money(r.por_comprobar_cents)}</td><td data-label="Comprobantes" class="num">${esc(r.count)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+  </section>`;
+}
+async function loadBankRec(batchId, boxId) {
+  const box = document.getElementById(boxId);
+  if (!box) return;
+  box.innerHTML = `<p class="muted" role="status">Calculando conciliación bancaria formal…</p>`;
+  try { box.innerHTML = bankRecHtml(await api("/api/batches/" + encodeURIComponent(batchId) + "/bank-reconciliation")); }
+  catch (err) { box.innerHTML = `<p class="form-error" role="alert">${esc(err.message)}</p>`; }
+}
+function bindBatchDetail(b) {
+  const work = $("[data-batch-work]");
+  const bankBtn = $("#btn-bank-rec");
+  if (bankBtn) bankBtn.addEventListener("click", () => loadBankRec(b.id, "bank-rec"));
+  if (work) work.addEventListener("click", () => { store.batchId = b.id; go("conciliacion"); });
+  $$("[data-export]").forEach((btn) => btn.addEventListener("click", async () => {
+    const [format, type] = btn.dataset.export.split(":");
+    setBusy(btn, true, "Descargando…");
+    try { await downloadExport(b.id, format, type); }
+    catch (err) { toast(err.message, true); }
+    finally { setBusy(btn, false); }
+  }));
+  const closeForm = $("#form-cerrar");
+  if (closeForm) closeForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = formData(closeForm), errEl = $("#cerrar-error"); errEl.hidden = true;
+    const diff = Number(b.difference_cents) || 0;
+    const override = !!$("#cerrar-override")?.checked;
+    try {
+      if (diff && !override) throw new Error("Marca la autorización (override) para cerrar con diferencia.");
+      if (diff && !f.reason.trim()) throw new Error("Escribe el motivo del cierre con diferencia.");
+      if (!await confirmDialog("Cerrar lote", diff
+        ? `Vas a cerrar ${b.folio || "el lote"} con una diferencia de ${money(diff)}. Quedará registrado en auditoría.`
+        : `Vas a cerrar ${b.folio || "el lote"}. Podrás reabrirlo con un motivo si hace falta.`, "Cerrar lote")) return;
+      await api(`/api/batches/${encodeURIComponent(b.id)}/close`, { method: "POST", body: { reason: f.reason.trim(), override } });
+      toast("Lote cerrado."); viewBatches();
+    } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+  });
+  const reopenForm = $("#form-reabrir");
+  if (reopenForm) reopenForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const f = formData(reopenForm), errEl = $("#reabrir-error"); errEl.hidden = true;
+    try {
+      if (!f.reason.trim()) throw new Error("Escribe el motivo para reabrir el lote.");
+      if (!await confirmDialog("Reabrir lote", "El lote volverá a estar abierto y se podrá modificar. El motivo quedará en auditoría.", "Reabrir")) return;
+      await api(`/api/batches/${encodeURIComponent(b.id)}/reopen`, { method: "POST", body: { reason: f.reason.trim() } });
+      toast("Lote reabierto."); viewBatches();
+    } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+  });
+  const comp = $("#btn-complementario");
+  if (comp) comp.addEventListener("click", async () => {
+    if (!await confirmDialog("Lote complementario", "Se creará un lote complementario ligado a este, para comprobantes extemporáneos sin tocar el lote cerrado.", "Crear complementario")) return;
+    setBusy(comp, true, "Creando…");
+    try {
+      const created = await api(`/api/batches/${encodeURIComponent(b.id)}/complementary`, { method: "POST", body: {} });
+      if (created && created.id) { store.batchId = created.id; state.batchDetailId = created.id; }
+      toast("Lote complementario creado."); viewBatches();
+    } catch (err) { toast(err.message, true); setBusy(comp, false); }
+  });
+}
+
+/* ---------- Comprobantes ---------- */
+async function viewDocuments() {
+  loading("Cargando comprobantes…");
+  try {
+    await loadBatches();
+    if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
+    const params = new URLSearchParams({ batch_id: store.batchId });
+    if (docFilters.status) params.set("status", docFilters.status);
+    if (docFilters.q) params.set("q", docFilters.q);
+    const docsRaw = asList(await api("/api/documents?" + params));
+    const sortKey = { escaneo: (d) => d.created_at || "", emisor: (d) => (d.issuer_name || "").toLowerCase(), fecha: (d) => d.issued_at || "", folio: (d) => d.folio || d.uuid || "", estado: (d) => d.status || "", total: (d) => Number(d.total_cents || 0) }[docFilters.sort];
+    if (sortKey && docFilters.sort !== "escaneo") docsRaw.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) * docFilters.dir);
+    if (docFilters.sort === "escaneo" && docFilters.dir < 0) docsRaw.reverse();
+    const sortHead = (key, label, cls = "") => `<th scope="col" class="${cls}"><button type="button" class="sort-btn" data-sort="${key}" aria-label="Ordenar por ${label}">${label}${docFilters.sort === key ? (docFilters.dir > 0 ? " ↑" : " ↓") : ""}</button></th>`;
+    const docs = [];
+    docsRaw.filter((d) => d.status !== "duplicado").forEach((d) => {
+      docs.push(d);
+      docsRaw.filter((x) => x.status === "duplicado" && String(x.duplicate_of || "") === String(d.id)).forEach((x) => docs.push(x));
+    });
+    docsRaw.filter((d) => !docs.includes(d)).forEach((d) => docs.push(d));
+    const docById = new Map(docsRaw.map((d) => [String(d.id), d]));
+    const today = new Date().toISOString().slice(0, 10);
+    vistaEl().innerHTML = `
+      <section class="card"><div class="toolbar">
+        ${batchSelectorHtml("docs-lote")}
+        <div class="field"><label for="docs-estado">Estado</label>
+          <select id="docs-estado">
+            <option value="">Todos</option>
+            ${["pendiente", "validado", "requiere_revision", "duplicado", "conciliado"].map((s) =>
+              `<option value="${s}" ${docFilters.status === s ? "selected" : ""}>${STATUS[s][0]}</option>`).join("")}
+          </select></div>
+        <div class="field"><label for="docs-buscar">Buscar (emisor, folio, RFC, UUID)</label>
+          <input id="docs-buscar" type="search" value="${esc(docFilters.q)}" placeholder="Escribe y pulsa Enter"></div>
+      </div></section>
+
+      ${canCapture() ? `<section class="card"><h2>Subir comprobantes</h2>
+        <p class="muted">Puedes subir varios a la vez: CFDI en XML, PDF o foto del ticket. El original se guarda intacto; si algo ya existe, se marcará como duplicado y lo verás en la lista.</p>
+        <form id="form-upload"><div class="toolbar">
+          <div class="field"><label for="upload-files">Archivos (XML, PDF, JPG, PNG, HEIC, HEIF, AVIF, WEBP, TIFF, BMP, GIF)</label>
+            <input id="upload-files" type="file" multiple required></div>
+          <button class="btn btn--primary" type="submit" id="upload-btn">Subir al lote</button>
+        </div><div id="upload-progress" hidden></div><p class="form-error" id="upload-error" role="alert" hidden></p>
+        <p class="form-ok" id="upload-ok" role="status" hidden></p><div id="upload-summary"></div></form>
+        <details style="margin-top:1rem"><summary><strong>Captura manual</strong> (ticket sin archivo)</summary>
+        <form id="form-doc-manual" style="margin-top:1rem"><div class="grid-3">
+          <div class="field"><label for="dm-emisor">Emisor</label><input id="dm-emisor" name="issuer_name" required placeholder="Nombre del negocio"></div>
+          <div class="field"><label for="dm-rfc">RFC del emisor</label><input id="dm-rfc" name="issuer_rfc" maxlength="13" placeholder="XAXX010101000" style="text-transform:uppercase"></div>
+          <div class="field"><label for="dm-fecha">Fecha de emisión</label><input id="dm-fecha" name="issued_at" type="date" value="${today}" required></div>
+          <div class="field"><label for="dm-folio">Folio</label><input id="dm-folio" name="folio" placeholder="Folio del ticket"></div>
+          <div class="field"><label for="dm-categoria">Categoría</label><input id="dm-categoria" name="category" placeholder="Ej. Combustible, papelería…"></div>
+          <div class="field"><label for="dm-total">Total (MXN)</label><input id="dm-total" name="total" inputmode="decimal" required placeholder="0.00"></div>
+          <div class="field"><label for="dm-subtotal">Subtotal (MXN, opcional)</label><input id="dm-subtotal" name="subtotal" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="dm-iva">Impuestos / IVA (MXN, opcional)</label><input id="dm-iva" name="tax" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="dm-descuento">Descuento (MXN, opcional)</label><input id="dm-descuento" name="discount" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="dm-responsable">Responsable (quién gastó)</label><input id="dm-responsable" name="responsible_name" placeholder="Nombre"></div>
+          <div class="field"><label for="dm-cuenta">Cuenta contable</label><input id="dm-cuenta" name="accounting_account" placeholder="Ej. 601-01"></div>
+          <div class="field"><label for="dm-centro">Centro de costo</label><input id="dm-centro" name="cost_center" placeholder="Ej. Administración"></div>
+          <div class="field field--full"><label for="dm-desc">Descripción</label><input id="dm-desc" name="description" placeholder="¿De qué fue el gasto?"></div>
+        </div>
+        <p class="form-error" id="dm-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Guardar comprobante</button></form></details>
+      </section>` : ""}
+
+      <section class="card"><h2>Comprobantes del lote (${docs.length})</h2>
+        ${docs.length ? `<div class="table-wrap"><table>
+          <thead><tr>${sortHead("escaneo", "#")}${sortHead("emisor", "Emisor")}${sortHead("fecha", "Fecha")}${sortHead("folio", "Folio / UUID")}${sortHead("estado", "Estado")}${sortHead("total", "Total", "num")}<th scope="col">Acciones</th></tr></thead>
+          <tbody>${docs.map((d, i) => `<tr class="${d.status === "duplicado" ? "summary-duplicate" : ""}"><td data-label="#">${i + 1}</td>
+            <td data-label="Emisor">${d.status === "duplicado" ? "↳ " : ""}<strong>${esc(d.issuer_name || "Sin emisor")}</strong>${d.file_name ? `<br><span class="muted small">${esc(d.file_name)}</span>` : ""}
+              ${d.issuer_rfc ? `<br><span class="muted small">${esc(d.issuer_rfc)}</span>` : ""}
+              ${d.category ? `<br><span class="muted small">${esc(d.category)}</span>` : ""}
+              ${d.status === "duplicado" ? `<br><span class="badge badge--bad">Duplicado de ${esc(docById.get(String(d.duplicate_of))?.file_name || "el comprobante anterior")}</span>` : ""}
+              ${d.review_reason ? `<br><span class="muted small">${esc(d.review_reason)}</span>` : ""}</td>
+            <td data-label="Fecha" class="nowrap">${fmtDate(d.issued_at)}</td>
+            <td data-label="Folio / UUID">${esc(d.folio || "—")}${d.uuid ? `<br><span class="muted small">${esc(d.uuid)}</span>` : ""}</td>
+            <td data-label="Estado">${badge(d.status)}<br>${badge(d.approval_status || "aprobado")}${d.deductible ? `<br><span class="badge badge--ok">Deducible</span>` : `<br><span class="badge badge--neutral">No deducible</span>`}${d.missing_complement ? `<br><span class="badge badge--warn">Falta complemento PPD</span>` : ""}${d.accounting_account ? `<br><span class="muted small">Cta. ${esc(d.accounting_account)}${d.cost_center ? " · " + esc(d.cost_center) : ""}</span>` : ""}</td>
+            <td data-label="Total" class="num"><strong>${money(d.total_cents)}</strong></td>
+            <td data-label="Acciones" class="cell-actions">
+              <button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver datos y original">Ver</button>
+            </td></tr>`).join("")}</tbody></table></div>`
+        : emptyState("Sin comprobantes con ese filtro", "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.")}
+      </section>
+      <div id="doc-detalle"></div>`;
+
+    bindBatchSelector("docs-lote", viewDocuments);
+    $$("[data-sort]").forEach((b) => b.addEventListener("click", () => {
+      if (docFilters.sort === b.dataset.sort) docFilters.dir *= -1;
+      else { docFilters.sort = b.dataset.sort; docFilters.dir = 1; }
+      viewDocuments();
+    }));
+    $("#docs-estado").addEventListener("change", (e) => { docFilters.status = e.target.value; viewDocuments(); });
+    $("#docs-buscar").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { docFilters.q = e.target.value.trim(); viewDocuments(); }
+    });
+    const upload = $("#form-upload");
+    if (upload) upload.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const files = $("#upload-files").files;
+      const errEl = $("#upload-error"), okEl = $("#upload-ok");
+      errEl.hidden = true; okEl.hidden = true;
+      if (!files.length) { errEl.textContent = "Elige al menos un archivo."; errEl.hidden = false; return; }
+      const btn = $("#upload-btn"); setBusy(btn, true, "Procesando…");
+      const startedAt = performance.now();
+      const elapsed = () => { const sec = Math.floor((performance.now() - startedAt) / 1000); return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0"); };
+      const timer = setInterval(() => { const el = $("#upload-progress .progress-label"); if (el) el.textContent = el.textContent.replace(/Tiempo: [0-9]+:[0-9]{2}/, "Tiempo: " + elapsed()); }, 1000);
+      try {
+        const docs = [], errors = [], list = Array.from(files);
+        for (let i = 0; i < list.length; i++) {
+          const fd = new FormData();
+          fd.append("batch_id", store.batchId);
+          fd.append("files", list[i]);
+          const base = Math.round(i * 100 / list.length);
+          showUploadProgress($("#upload-progress"), base, `Procesando ticket ${i + 1} de ${list.length}: ${list[i].name}… Tiempo: ${elapsed()}`);
+          try {
+            const r = await apiUpload("/api/documents/upload", fd, (pct) => {
+              const overall = Math.min(99, Math.round(((i + pct / 100) * 100) / list.length));
+              showUploadProgress($("#upload-progress"), overall, pct >= 100
+                ? `Leyendo con IA ticket ${i + 1} de ${list.length}: ${list[i].name}… Tiempo: ${elapsed()}`
+                : `Subiendo ticket ${i + 1} de ${list.length}: ${list[i].name}… Tiempo: ${elapsed()}`);
+            });
+            docs.push(...(r.documents || asList(r)));
+            errors.push(...(r.errors || []));
+          } catch (err) { errors.push(list[i].name + ": " + err.message); }
+          showUploadProgress($("#upload-progress"), Math.round((i + 1) * 100 / list.length), `Ticket ${i + 1} de ${list.length} terminado. Tiempo: ${elapsed()}`);
+        }
+        const missing = (d) => [!d.issuer_name && "emisor", !d.issued_at && "fecha", !(Number(d.total_cents) > 0) && "total", !d.issuer_rfc && "RFC", !d.folio && !d.uuid && "folio"].filter(Boolean);
+        const classify = (d) => d.status === "duplicado" ? ["Duplicado", "badge--bad"]
+          : d.extraction_status === "error" ? ["Error de lectura", "badge--bad"]
+          : d.status === "requiere_revision" || missing(d).length ? ["Incompleto / revisar", "badge--warn"]
+          : ["Leído sin error", "badge--good"];
+        const counts = { ok: 0, review: 0, dup: 0 };
+        docs.forEach((d) => { const c = classify(d)[0]; if (c.startsWith("Leído")) counts.ok++; else if (c === "Duplicado") counts.dup++; else counts.review++; });
+        const byId = new Map(docs.map((d) => [String(d.id), d]));
+        const ordered = [];
+        docs.filter((d) => d.status !== "duplicado").forEach((d) => {
+          ordered.push(d);
+          docs.filter((x) => x.status === "duplicado" && String(x.duplicate_of || "") === String(d.id)).forEach((x) => ordered.push(x));
+        });
+        docs.filter((d) => !ordered.includes(d)).forEach((d) => ordered.push(d));
+        clearInterval(timer);
+        const dupErrors = errors.filter((e) => /ya se había subido|mismo contenido/i.test(e));
+        const realErrors = errors.filter((e) => !/ya se había subido|mismo contenido/i.test(e));
+        const totalLeido = docs.filter((d) => d.status !== "duplicado").reduce((sum, d) => sum + (Number(d.total_cents) || 0), 0);
+        okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
+        okEl.hidden = false;
+        $("#upload-summary").innerHTML = `<div class="table-wrap" style="margin-top:1rem"><table class="summary-table">
+          <thead><tr><th scope="col">Archivo / emisor</th><th scope="col">Resultado</th><th scope="col">Qué falta o motivo</th><th scope="col" class="num">Total</th><th scope="col">Acción</th></tr></thead>
+          <tbody>${ordered.map((d) => { const [label, cls] = classify(d); const falta = missing(d);
+            return `<tr class="${d.status === "duplicado" ? "summary-duplicate" : ""}"><td data-label="Archivo">${d.status === "duplicado" ? "↳ " : ""}<strong>${esc(d.file_name || d.issuer_name || "Comprobante")}</strong>${d.issuer_name ? `<br><span class="muted small">${esc(d.issuer_name)}</span>` : ""}</td>
+            <td data-label="Resultado"><span class="badge ${cls}">${label}</span></td>
+            <td data-label="Motivo">${esc(d.status === "duplicado" && byId.get(String(d.duplicate_of)) ? "Duplicado de " + (byId.get(String(d.duplicate_of)).file_name || "un comprobante anterior") + ". No cuenta en los totales." : d.review_reason || (falta.length ? "Incompleto porque falta: " + falta.join(", ") + ". Captúralo en Ver y corregir." : "Datos completos"))}</td>
+            <td data-label="Total" class="num"><strong>${money(d.total_cents)}</strong></td>
+            <td data-label="Acción"><button class="btn btn--ghost btn--sm" type="button" data-summary-doc="${esc(d.id)}">Ver y corregir</button></td></tr>`; }).join("")}
+          ${errors.map((e) => { const dup = /ya se había subido|mismo contenido/i.test(e); return `<tr class="${dup ? "summary-duplicate" : ""}"><td data-label="Archivo"><strong>${dup ? "Archivo duplicado" : "Archivo no guardado"}</strong></td><td data-label="Resultado"><span class="badge ${dup ? "badge--warn" : "badge--bad"}">${dup ? "Duplicado" : "Error"}</span></td><td data-label="Motivo" colspan="3">${esc(e)}</td></tr>`; }).join("")}
+          </tbody></table></div>
+          <div class="actions" style="margin-top:1rem"><button class="btn btn--primary" type="button" id="upload-refresh">Ver lista actualizada del lote</button></div>`;
+        $$("[data-summary-doc]").forEach((b) => b.addEventListener("click", () => showDocument(b.dataset.summaryDoc)));
+        $("#upload-refresh").addEventListener("click", viewDocuments);
+        toast("Lectura terminada. Revisa el resumen.");
+      } catch (err) { clearInterval(timer); errEl.textContent = err.message + " Tiempo: " + elapsed() + " min."; errEl.hidden = false; }
+      finally { setBusy(btn, false); }
+    });
+    const manual = $("#form-doc-manual");
+    if (manual) manual.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(manual), errEl = $("#dm-error"); errEl.hidden = true;
+      try {
+        const opt = (v, label) => v.trim() ? requireCents({ v }, "v", label, true) : 0;
+        await api("/api/documents/manual", { method: "POST", body: {
+          batch_id: isNaN(Number(store.batchId)) ? store.batchId : Number(store.batchId),
+          kind: "ticket", issuer_name: f.issuer_name.trim(), issuer_rfc: f.issuer_rfc.trim().toUpperCase(),
+          folio: f.folio.trim(), issued_at: f.issued_at, category: f.category.trim(),
+          description: f.description.trim(), currency: "MXN",
+          total_cents: requireCents(f, "total", "Total"),
+          subtotal_cents: opt(f.subtotal, "Subtotal"), tax_cents: opt(f.tax, "Impuestos"),
+          discount_cents: opt(f.discount, "Descuento"),
+          responsible_name: f.responsible_name.trim(), accounting_account: f.accounting_account.trim(), cost_center: f.cost_center.trim(),
+        } });
+        toast("Comprobante guardado."); viewDocuments();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    $$("[data-doc]").forEach((b) => b.addEventListener("click", () => showDocument(b.dataset.doc)));
+    const vs=$("#verify-sat"); if(vs) vs.addEventListener("click",async()=>{setBusy(vs,true,"Consultando SAT…");try{const d=await api("/api/documents/"+encodeURIComponent(state.docDetailId)+"/verify-sat",{method:"POST",body:{}});toast(d.sat_message||"Consulta SAT terminada.");showDocument(state.docDetailId,true);}catch(e){toast(e.message,true);setBusy(vs,false);}});
+    if (state.docDetailId) showDocument(state.docDetailId, true);
+  } catch (err) { errorBox(err, "comprobantes"); }
+}
+
+async function showDocument(id, keepScroll) {
+  state.docDetailId = id;
+  const box = $("#doc-detalle");
+  if (!box) return;
+  box.innerHTML = `<div class="loading-box" role="status"><div class="spinner" aria-hidden="true"></div><p>Cargando comprobante y su original…</p></div>`;
+  if (!keepScroll) box.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const d = await api("/api/documents/" + encodeURIComponent(id));
+    const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
+    box.innerHTML = `<section class="card" aria-labelledby="doc-titulo">
+      <h2 id="doc-titulo">${esc(d.issuer_name || "Comprobante")} ${badge(d.status)}</h2>
+      ${d.review_reason ? `<p class="form-error">Motivo de revisión: ${esc(d.review_reason)}</p>` : ""}
+      ${canCapture() && d.has_original && (d.status === "requiere_revision" || d.status === "pendiente") ? `
+        <p><button class="btn btn--primary" type="button" id="doc-reprocess">Volver a leer con IA</button>
+        <span class="muted small">Lee el original ya guardado, sin volver a subirlo y sin alterarlo.</span></p>
+        <p class="form-error" id="doc-reprocess-error" role="alert" hidden></p>` : ""}
+      ${d.status === "duplicado" ? `<p class="form-error">Este comprobante está marcado como duplicado: probablemente ya existe otro igual en el sistema. No se borró nada; revísalo antes de conciliar.</p>` : ""}
+      <div class="doc-detail">
+        <div>
+          <dl class="dl">
+            <dt>Emisor</dt><dd>${esc(d.issuer_name || "—")} ${d.issuer_rfc ? "(" + esc(d.issuer_rfc) + ")" : ""}</dd>
+            <dt>Receptor RFC</dt><dd>${esc(d.receiver_rfc || "—")}</dd>
+            <dt>Fecha</dt><dd>${fmtDate(d.issued_at)}</dd>
+            <dt>Folio</dt><dd>${esc(d.folio || "—")}</dd>
+            <dt>UUID</dt><dd>${esc(d.uuid || "—")}</dd>
+            <dt>Tipo</dt><dd>${esc(d.kind || "—")}</dd>
+            <dt>Categoría</dt><dd>${esc(d.category || "—")}</dd>
+            <dt>Descripción</dt><dd>${esc(d.description || "—")}</dd>
+            <dt>Subtotal</dt><dd>${money(d.subtotal_cents)}</dd>
+            <dt>Impuestos</dt><dd>${money(d.tax_cents)}</dd>
+            <dt>Descuento</dt><dd>${money(d.discount_cents)}</dd>
+            <dt>Total</dt><dd><strong>${money(d.total_cents)} ${esc(d.currency || "MXN")}</strong></dd>
+            <dt>Forma / método pago</dt><dd>${esc(d.payment_form || "—")} / ${esc(d.payment_method || "—")}${d.missing_complement ? ` <span class="badge badge--warn">Falta complemento de pago</span>` : ""}</dd>
+            <dt>Uso CFDI</dt><dd>${esc(d.cfdi_use || "—")}</dd>
+            <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> <button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button></dd>
+            <dt>Retenciones ISR / IVA</dt><dd>${money(d.retention_isr_cents)} / ${money(d.retention_iva_cents)}</dd>
+            <dt>Cuenta / centro costo</dt><dd>${esc(d.accounting_account || "—")} / ${esc(d.cost_center || "—")}</dd>
+            <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
+            <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
+            <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
+            <dt>Aprobación</dt><dd>${badge(d.approval_status || "aprobado")}${d.approver_name ? ` por ${esc(d.approver_name)}` : ""}${d.approved_at ? ` · ${fmtDateTime(d.approved_at)}` : ""}${d.approval_reason ? `<br><span class="muted small">${esc(d.approval_reason)}</span>` : ""}</dd>
+            <dt>Cadena de custodia</dt><dd>Origen: ${esc(d.origin || "—")}${d.extemporaneous ? ` <span class="badge badge--warn">Extemporáneo · pertenece a ${esc(String(d.accounting_period_year))}-${esc(String(d.accounting_period_month).padStart(2,"0"))}</span>` : ""}${d.spot_check_required ? ` <span class="badge badge--info">En muestra 5%</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Muestra correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Muestra incorrecta</button>` : ""}</dd>
+            <dt>Extracción</dt><dd>${esc(d.extraction_status || "—")}</dd>
+            <dt>Archivo</dt><dd>${esc(d.file_name || "—")}</dd>
+            <dt>Huella SHA-256</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
+          </dl>
+          ${canReconcile() && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
+            <h3>Aprobación del gasto</h3>
+            <p class="muted small">Supera el límite de la empresa. No puedes aprobar un gasto que tú capturaste.</p>
+            <div class="field"><label for="ap-reason">Motivo (obligatorio si rechazas)</label><input id="ap-reason" name="reason" placeholder="Motivo de aprobación o rechazo"></div>
+            <p class="form-error" id="ap-error" role="alert" hidden></p>
+            <div class="actions"><button class="btn btn--primary" type="submit" data-decision="aprobado">Aprobar</button>
+            <button class="btn btn--danger" type="submit" data-decision="rechazado">Rechazar</button></div></form>` : ""}
+          ${editable ? `<form id="form-doc-edit" style="margin-top:1.2rem">
+            <h3>Corregir datos y clasificación contable</h3>
+            <p class="muted small">Corregir los datos no altera el documento original.</p>
+            <div class="grid-2">
+              <div class="field"><label for="de-emisor">Emisor</label><input id="de-emisor" name="issuer_name" value="${esc(d.issuer_name || "")}"></div>
+              <div class="field"><label for="de-rfc">RFC del emisor</label><input id="de-rfc" name="issuer_rfc" maxlength="13" value="${esc(d.issuer_rfc || "")}" style="text-transform:uppercase"></div>
+              <div class="field"><label for="de-fecha">Fecha</label><input id="de-fecha" name="issued_at" type="date" value="${esc(String(d.issued_at || "").slice(0, 10))}"></div>
+              <div class="field"><label for="de-folio">Folio</label><input id="de-folio" name="folio" value="${esc(d.folio || "")}"></div>
+              <div class="field"><label for="de-categoria">Categoría</label><input id="de-categoria" name="category" value="${esc(d.category || "")}"></div>
+              <div class="field"><label for="de-total">Total (MXN)</label><input id="de-total" name="total" inputmode="decimal" value="${centsToInput(d.total_cents)}"></div>
+              <div class="field"><label for="de-subtotal">Subtotal (MXN)</label><input id="de-subtotal" name="subtotal" inputmode="decimal" value="${centsToInput(d.subtotal_cents)}"></div>
+              <div class="field"><label for="de-iva">Impuestos (MXN)</label><input id="de-iva" name="tax" inputmode="decimal" value="${centsToInput(d.tax_cents)}"></div>
+              <div class="field"><label for="de-descuento">Descuento (MXN)</label><input id="de-descuento" name="discount" inputmode="decimal" value="${centsToInput(d.discount_cents)}"></div>
+              <div class="field"><label for="de-receptor">RFC receptor</label><input id="de-receptor" name="receiver_rfc" maxlength="13" value="${esc(d.receiver_rfc || "")}" style="text-transform:uppercase"></div>
+              <div class="field"><label for="de-uuid">UUID CFDI</label><input id="de-uuid" name="uuid" value="${esc(d.uuid || "")}"></div>
+              <div class="field"><label for="de-forma">Forma de pago</label><input id="de-forma" name="payment_form" value="${esc(d.payment_form || "")}" placeholder="03 transferencia"></div>
+              <div class="field"><label for="de-metodo">Método de pago</label><select id="de-metodo" name="payment_method">
+                <option value="" ${!d.payment_method ? "selected" : ""}>Sin método</option>
+                <option value="PUE" ${d.payment_method === "PUE" ? "selected" : ""}>PUE</option>
+                <option value="PPD" ${d.payment_method === "PPD" ? "selected" : ""}>PPD (requiere complemento)</option></select></div>
+              <div class="field"><label for="de-uso">Uso CFDI</label><input id="de-uso" name="cfdi_use" value="${esc(d.cfdi_use || "")}" placeholder="G03"></div>
+              <div class="field"><label for="de-estado-cfdi">Estado CFDI ${canReconcile() ? "" : "(solo contador/admin)"}</label><select id="de-estado-cfdi" name="cfdi_status" ${canReconcile() ? "" : "disabled"}>
+                ${["desconocido", "vigente", "cancelado", "no_aplica"].map((v) => `<option value="${v}" ${d.cfdi_status === v ? "selected" : ""}>${STATUS[v][0]}</option>`).join("")}</select></div>
+              <label class="check"><input type="checkbox" name="has_payment_complement" ${d.has_payment_complement ? "checked" : ""}> Ya tiene complemento de pago</label>
+              <div class="field"><label for="de-ret-isr">Retención ISR (MXN)</label><input id="de-ret-isr" name="retention_isr" inputmode="decimal" value="${centsToInput(d.retention_isr_cents)}"></div>
+              <div class="field"><label for="de-ret-iva">Retención IVA (MXN)</label><input id="de-ret-iva" name="retention_iva" inputmode="decimal" value="${centsToInput(d.retention_iva_cents)}"></div>
+              <div class="field"><label for="de-cuenta">Cuenta contable</label><input id="de-cuenta" name="accounting_account" value="${esc(d.accounting_account || "")}" placeholder="Ej. 601-01"></div>
+              <div class="field"><label for="de-centro">Centro de costo</label><input id="de-centro" name="cost_center" value="${esc(d.cost_center || "")}"></div>
+              <div class="field"><label for="de-deducible">Deducible</label><select id="de-deducible" name="deductible">
+                <option value="si" ${d.deductible ? "selected" : ""}>Sí</option>
+                <option value="no" ${!d.deductible ? "selected" : ""}>No</option></select></div>
+              <div class="field"><label for="de-ded-motivo">Motivo deducible</label><input id="de-ded-motivo" name="deductible_reason" value="${esc(d.deductible_reason || "")}"></div>
+              <div class="field"><label for="de-iva-acred">IVA acreditable (MXN)</label><input id="de-iva-acred" name="creditable_iva" inputmode="decimal" value="${centsToInput(d.creditable_iva_cents)}"></div>
+              <div class="field"><label for="de-iva-no">IVA no acreditable (MXN)</label><input id="de-iva-no" name="non_creditable_iva" inputmode="decimal" value="${centsToInput(d.non_creditable_iva_cents)}"></div>
+              <div class="field"><label for="de-responsable">Responsable (quién gastó)</label><input id="de-responsable" name="responsible_name" value="${esc(d.responsible_name || "")}"></div>
+              <div class="field field--full"><label for="de-desc">Descripción</label><input id="de-desc" name="description" value="${esc(d.description || "")}"></div>
+            </div>
+            <p class="form-error" id="de-error" role="alert" hidden></p>
+            <button class="btn btn--primary" type="submit">Guardar corrección</button></form>` : ""}
+        </div>
+        <div class="original">
+          <div class="original__head"><strong>Documento original (intacto)</strong>
+            <span id="original-actions"></span></div>
+          <div class="original__body" id="original-body">
+            ${d.has_original ? `<p class="muted" role="status">Cargando original…</p>`
+              : `<p class="muted">Este comprobante fue captura manual: no hay archivo original.</p>`}
+          </div>
+        </div>
+      </div></section>`;
+    const reprocessBtn = $("#doc-reprocess");
+    if (reprocessBtn) reprocessBtn.addEventListener("click", async () => {
+      const ok = await confirmDialog("Volver a leer con IA",
+        "Se leerá otra vez el documento original ya guardado. No se vuelve a subir ni se altera el original; si la lectura trae total, se actualizan los datos del comprobante.",
+        "Sí, volver a leer");
+      if (!ok) return;
+      const errEl = $("#doc-reprocess-error"); errEl.hidden = true;
+      setBusy(reprocessBtn, true, "Leyendo con IA…");
+      try {
+        const res = await api("/api/documents/" + encodeURIComponent(id) + "/reprocess", { method: "POST", body: {} });
+        toast(res.message || (res.updated ? "Datos actualizados desde el original." : "No se pudo leer; el comprobante quedó como estaba."), !res.updated);
+        viewDocuments();
+      } catch (err) {
+        errEl.textContent = err.message; errEl.hidden = false;
+        setBusy(reprocessBtn, false);
+      }
+    });
+    const approvalForm = $("#form-approval");
+    if (approvalForm) approvalForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const decision = ev.submitter?.dataset.decision || "aprobado";
+      const f = formData(approvalForm), errEl = $("#ap-error"); errEl.hidden = true;
+      try {
+        if (decision === "rechazado" && !f.reason.trim()) throw new Error("Escribe el motivo del rechazo.");
+        await api("/api/documents/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason: f.reason.trim() } });
+        toast(decision === "aprobado" ? "Gasto aprobado." : "Gasto rechazado.");
+        viewDocuments();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    document.querySelectorAll("[data-spot]").forEach((b) => b.addEventListener("click", async () => {
+      try { await api("/api/documents/" + encodeURIComponent(id) + "/spot-check", { method: "POST", body: { verdict: b.dataset.spot } }); toast("Veredicto de muestra firmado."); viewDocuments(); }
+      catch (err) { toast(err.message); }
+    }));
+    const editForm = $("#form-doc-edit");
+    if (editForm) editForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(editForm), errEl = $("#de-error"); errEl.hidden = true;
+      try {
+        await api("/api/documents/" + encodeURIComponent(id), { method: "PUT", body: {
+          kind: d.kind, issuer_name: f.issuer_name.trim(), issuer_rfc: f.issuer_rfc.trim().toUpperCase(),
+          receiver_rfc: f.receiver_rfc.trim().toUpperCase(), uuid: f.uuid.trim(),
+          issued_at: f.issued_at, folio: f.folio.trim(), category: f.category.trim(),
+          description: f.description.trim(), currency: d.currency || "MXN",
+          total_cents: requireCents(f, "total", "Total"),
+          subtotal_cents: requireCents(f, "subtotal", "Subtotal", true),
+          tax_cents: requireCents(f, "tax", "Impuestos", true),
+          discount_cents: requireCents(f, "discount", "Descuento", true),
+          payment_form: f.payment_form.trim(), payment_method: f.payment_method, cfdi_use: f.cfdi_use.trim().toUpperCase(),
+          cfdi_status: f.cfdi_status || d.cfdi_status,
+          has_payment_complement: !!editForm.querySelector("[name=has_payment_complement]").checked,
+          retention_isr_cents: requireCents(f, "retention_isr", "Retención ISR", true),
+          retention_iva_cents: requireCents(f, "retention_iva", "Retención IVA", true),
+          accounting_account: f.accounting_account.trim(), cost_center: f.cost_center.trim(),
+          deductible: f.deductible === "si", deductible_reason: f.deductible_reason.trim(),
+          creditable_iva_cents: requireCents(f, "creditable_iva", "IVA acreditable", true),
+          non_creditable_iva_cents: requireCents(f, "non_creditable_iva", "IVA no acreditable", true),
+          responsible_name: f.responsible_name.trim(),
+        } });
+        toast("Datos corregidos. El original no se tocó.");
+        viewDocuments();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    if (d.has_original) loadOriginal(id, d);
+  } catch (err) {
+    box.innerHTML = `<div class="error-box" role="alert"><h2>No se pudo abrir el comprobante</h2><p>${esc(err.message)}</p></div>`;
+  }
+}
+async function loadOriginal(id, doc) {
+  const body = $("#original-body"), actions = $("#original-actions");
+  try {
+    const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${/\.(heic|heif|avif|tiff?|bmp|gif|webp|pdf)$/i.test(doc.file_name || "") ? "preview" : "original"}`);
+    const blob = await res.blob();
+    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
+    const name = (doc.file_name || "").toLowerCase();
+    if (state.originalUrl) URL.revokeObjectURL(state.originalUrl);
+    state.originalUrl = URL.createObjectURL(blob);
+    actions.innerHTML = `<span class="zoom-controls"><button class="btn btn--ghost btn--sm" type="button" id="zoom-out" aria-label="Alejar imagen">−</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-reset">100%</button><button class="btn btn--ghost btn--sm" type="button" id="zoom-in" aria-label="Acercar imagen">+</button></span> <a class="btn btn--ghost btn--sm" href="${state.originalUrl}" target="_blank" rel="noopener">Abrir en otra pestaña</a>`;
+    if (type.startsWith("image/")) {
+      body.innerHTML = `<div class="zoom-wrap"><img id="original-img" src="${state.originalUrl}" alt="Imagen del documento original de ${esc(doc.issuer_name || "comprobante")}"></div>`;
+      let zoom = 1;
+      const img = $("#original-img"), reset = $("#zoom-reset");
+      const applyZoom = () => { img.style.width = (zoom * 100) + "%"; img.style.maxWidth = "none"; img.style.maxHeight = "none"; reset.textContent = Math.round(zoom * 100) + "%"; };
+      $("#zoom-in").addEventListener("click", () => { zoom = Math.min(4, zoom + 0.25); applyZoom(); });
+      $("#zoom-out").addEventListener("click", () => { zoom = Math.max(0.5, zoom - 0.25); applyZoom(); });
+      reset.addEventListener("click", () => { zoom = 1; applyZoom(); });
+      img.addEventListener("dblclick", () => { zoom = zoom === 1 ? 2 : 1; applyZoom(); });
+    } else if (type.includes("pdf") || name.endsWith(".pdf")) {
+      body.innerHTML = `<iframe src="${state.originalUrl}" title="PDF del documento original"></iframe>`;
+    } else if (type.includes("xml") || type.startsWith("text/") || name.endsWith(".xml")) {
+      const text = await blob.text();
+      body.innerHTML = `<pre tabindex="0" aria-label="Contenido XML del documento original">${esc(text)}</pre>`;
+    } else {
+      body.innerHTML = `<p class="muted">Este tipo de archivo no se puede mostrar aquí. Ábrelo en otra pestaña para ver el original intacto.</p>`;
+    }
+  } catch (err) {
+    body.innerHTML = `<p class="form-error" role="alert">No se pudo cargar el original: ${esc(err.message)}</p>`;
+  }
+}
+
+/* ---------- Movimientos ---------- */
+const txnFilter = { status: "" };
+async function viewTransactions() {
+  loading("Cargando movimientos…");
+  try {
+    await loadBatches();
+    if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
+    const params = new URLSearchParams({ batch_id: store.batchId });
+    if (txnFilter.status) params.set("status", txnFilter.status);
+    const txns = asList(await api("/api/transactions?" + params));
+    const today = new Date().toISOString().slice(0, 10);
+    vistaEl().innerHTML = `
+      <section class="card"><div class="toolbar">
+        ${batchSelectorHtml("txn-lote")}
+        <div class="field"><label for="txn-estado">Estado</label>
+          <select id="txn-estado"><option value="">Todos</option>
+            ${["sin_conciliar", "conciliado", "ignorado"].map((s) =>
+              `<option value="${s}" ${txnFilter.status === s ? "selected" : ""}>${STATUS[s][0]}</option>`).join("")}
+          </select></div>
+      </div></section>
+      ${canCapture() ? `<section class="card"><h2>Importar movimientos (CSV o PDF del banco)</h2>
+        <p class="muted">Sube el CSV de tu banco para este lote. Te diremos cuántos entraron, cuántos eran duplicados y si hubo errores.</p>
+        <form id="form-import"><div class="toolbar">
+          <div class="field"><label for="import-file">Archivo CSV o PDF</label>
+            <input id="import-file" type="file" required></div>
+          <button class="btn btn--primary" type="submit" id="import-btn">Importar</button>
+        </div><div id="import-progress" hidden></div><div id="import-result" role="status"></div></form>
+        <details style="margin-top:1rem"><summary><strong>Captura manual</strong> de un movimiento</summary>
+        <form id="form-txn-manual" style="margin-top:1rem"><div class="grid-3">
+          <div class="field"><label for="tm-fecha">Fecha</label><input id="tm-fecha" name="txn_date" type="date" value="${today}" required></div>
+          <div class="field"><label for="tm-desc">Descripción</label><input id="tm-desc" name="description" required placeholder="Ej. Pago con tarjeta…"></div>
+          <div class="field"><label for="tm-ref">Referencia</label><input id="tm-ref" name="reference" placeholder="Opcional"></div>
+          <div class="field"><label for="tm-monto">Monto (MXN): cargo negativo, abono positivo</label>
+            <input id="tm-monto" name="amount" inputmode="decimal" required placeholder="-1234.56"></div>
+          <div class="field"><label for="tm-saldo">Saldo después (MXN, opcional)</label>
+            <input id="tm-saldo" name="balance" inputmode="decimal" placeholder="0.00"></div>
+        </div>
+        <p class="form-error" id="tm-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Guardar movimiento</button></form></details>
+      </section>` : ""}
+      <section class="card"><h2>Movimientos del lote (${txns.length})</h2>
+        ${txns.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Fecha</th><th scope="col">Descripción</th><th scope="col">Referencia</th>
+          <th scope="col">Estado</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Conciliado</th>
+          <th scope="col" class="num">Saldo</th><th scope="col">Acciones</th></tr></thead>
+          <tbody>${txns.map((t) => `<tr>
+            <td data-label="Fecha" class="nowrap">${fmtDate(t.txn_date)}</td>
+            <td data-label="Descripción">${esc(t.description || "—")}</td>
+            <td data-label="Referencia">${esc(t.reference || "—")}</td>
+            <td data-label="Estado">${badge(t.status)}</td>
+            <td data-label="Monto" class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
+            <td data-label="Conciliado" class="num">${money(t.matched_cents)}</td>
+            <td data-label="Saldo" class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td>
+            <td data-label="Acciones" class="cell-actions">
+              ${canCapture() && t.status !== "conciliado" ? (t.status === "ignorado"
+                ? `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:sin_conciliar">Dejar de ignorar</button>`
+                : `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:ignorado">Ignorar</button>`) : ""}
+            </td></tr>`).join("")}</tbody></table></div>`
+        : emptyState("Sin movimientos con ese filtro", "Importa el CSV del banco o captura un movimiento manual.")}
+      </section>`;
+    bindBatchSelector("txn-lote", viewTransactions);
+    $("#txn-estado").addEventListener("change", (e) => { txnFilter.status = e.target.value; viewTransactions(); });
+    const imp = $("#form-import");
+    if (imp) imp.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const file = $("#import-file").files[0];
+      const result = $("#import-result");
+      if (!file) { result.innerHTML = `<p class="form-error">Elige el archivo CSV.</p>`; return; }
+      const fd = new FormData();
+      fd.append("batch_id", store.batchId);
+      fd.append("file", file);
+      const btn = $("#import-btn"); setBusy(btn, true, "Importando…");
+      try {
+        showUploadProgress($("#import-progress"), 0, "Subiendo CSV…");
+        const r = await apiUpload("/api/transactions/import", fd, (pct) => showUploadProgress($("#import-progress"), pct, pct >= 100 ? "Importando movimientos…" : "Subiendo CSV…"));
+        const errors = Array.isArray(r.errors) ? r.errors : [];
+        const errorCount = Array.isArray(r.errors) ? errors.length : (Number(r.errors) || 0);
+        result.innerHTML = `<p class="${errorCount ? "form-error" : "form-ok"}">
+          Importación terminada: <strong>${esc(r.imported ?? 0)}</strong> movimiento(s) nuevo(s),
+          <strong>${esc(r.duplicates ?? 0)}</strong> duplicado(s) omitido(s),
+          <strong>${errorCount}</strong> error(es).</p>
+          ${errors.length ? `<ul>${errors.slice(0, 20).map((e) => `<li>${esc(typeof e === "string" ? e : (e.message || JSON.stringify(e)))}</li>`).join("")}</ul>` : ""}`;
+        toast("Importación terminada.");
+        setTimeout(viewTransactions, 1600);
+      } catch (err) { result.innerHTML = `<p class="form-error" role="alert">${esc(err.message)}</p>`; }
+      finally { setBusy(btn, false); }
+    });
+    const manual = $("#form-txn-manual");
+    if (manual) manual.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(manual), errEl = $("#tm-error"); errEl.hidden = true;
+      try {
+        await api("/api/transactions", { method: "POST", body: {
+          batch_id: isNaN(Number(store.batchId)) ? store.batchId : Number(store.batchId),
+          txn_date: f.txn_date, description: f.description.trim(), reference: f.reference.trim(),
+          amount_cents: requireCents(f, "amount", "Monto"),
+          balance_cents: f.balance.trim() ? requireCents(f, "balance", "Saldo", true) : null,
+        } });
+        toast("Movimiento guardado."); viewTransactions();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    $$("[data-txn-status]").forEach((b) => b.addEventListener("click", async () => {
+      const [id, status] = b.dataset.txnStatus.split(":");
+      if (status === "ignorado" && !await confirmDialog("Ignorar movimiento",
+        "Este movimiento dejará de contar para conciliar. Puedes dejar de ignorarlo después.", "Ignorar")) return;
+      setBusy(b, true, "Guardando…");
+      try {
+        await api("/api/transactions/" + encodeURIComponent(id), { method: "PUT", body: { status } });
+        toast(status === "ignorado" ? "Movimiento ignorado." : "Movimiento activo de nuevo.");
+        viewTransactions();
+      } catch (err) { toast(err.message, true); setBusy(b, false); }
+    }));
+  } catch (err) { errorBox(err, "movimientos"); }
+}
+
+/* ---------- Conciliación ---------- */
+async function viewReconciliation() {
+  loading("Cargando conciliación…");
+  try {
+    await loadBatches();
+    if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
+    const batchId = store.batchId;
+    const [docs, txns, matches, suggestions] = await Promise.all([
+      api("/api/documents?batch_id=" + encodeURIComponent(batchId)).then(asList),
+      api("/api/transactions?batch_id=" + encodeURIComponent(batchId)).then(asList),
+      api("/api/matches?batch_id=" + encodeURIComponent(batchId)).then(asList).catch(() => []),
+      api("/api/matches/suggestions?batch_id=" + encodeURIComponent(batchId)).then(asList).catch(() => []),
+    ]);
+    const docById = Object.fromEntries(docs.map((d) => [String(d.id), d]));
+    const txnById = Object.fromEntries(txns.map((t) => [String(t.id), t]));
+    const openDocs = docs.filter((d) => ["pendiente", "validado", "requiere_revision"].includes(d.status));
+    const openTxns = txns.filter((t) => t.status === "sin_conciliar");
+    const docLabel = (d) => d ? `${d.issuer_name || "Comprobante"} · ${money(d.total_cents)} · ${fmtDate(d.issued_at)}` : "Comprobante";
+    const txnLabel = (t) => t ? `${t.description || "Movimiento"} · ${money(t.amount_cents)} · ${fmtDate(t.txn_date)}` : "Movimiento";
+
+    vistaEl().innerHTML = `
+      <section class="card"><div class="toolbar">${batchSelectorHtml("rec-lote")}
+        ${canCloseExport() ? `<button class="btn btn--ghost" type="button" id="rec-export">Exportar conciliación CSV</button>
+        <button class="btn btn--ghost" type="button" data-poliza="poliza-contpaqi">Póliza CONTPAQi</button>
+        <button class="btn btn--ghost" type="button" data-poliza="poliza-aspel">Póliza Aspel COI</button>` : ""}
+      </div>
+      ${canReconcile() ? `<form id="form-auto"><h2>Conciliación automática</h2>
+        <p class="muted">Empareja comprobantes con movimientos del mismo monto (con la tolerancia que elijas) y fecha cercana.</p>
+        <div class="toolbar">
+          <div class="field"><label for="auto-tol-monto">Tolerancia de monto (MXN)</label>
+            <input id="auto-tol-monto" name="tolerance" inputmode="decimal" value="0.00"></div>
+          <div class="field"><label for="auto-tol-dias">Tolerancia de días</label>
+            <input id="auto-tol-dias" name="tolerance_days" type="number" min="0" max="60" value="3"></div>
+          <button class="btn btn--primary" type="submit" id="auto-btn">Conciliar automáticamente</button>
+        </div><div id="auto-result" role="status"></div></form>`
+      : `<p class="form-ok">Tu rol (${esc(roleLabel())}) puede ver la conciliación. Conciliar lo hace el contador o el administrador.</p>`}
+      </section>
+
+      <div id="bank-rec"></div>
+      <section class="card"><h2>Sugerencias (${suggestions.length})</h2>
+        ${suggestions.length ? suggestions.map((s, i) => {
+          const d = docById[String(s.document_id)], t = txnById[String(s.bank_transaction_id)];
+          const score = Number(s.score);
+          const pct = isNaN(score) ? "" : Math.round(score <= 1 ? score * 100 : score) + "% de coincidencia";
+          return `<article class="suggestion"><div class="suggestion__main">
+            <p><strong>${esc(docLabel(d))}</strong><br>↔ ${esc(txnLabel(t))}</p>
+            <p class="small">${pct ? `<span class="score">${esc(pct)}</span> · ` : ""}${esc(s.explanation || "")}</p></div>
+            ${canReconcile() ? `<button class="btn btn--primary btn--sm" type="button" data-accept="${i}">Aceptar sugerencia</button>` : ""}
+          </article>`;
+        }).join("")
+        : emptyState("Sin sugerencias por ahora", "Cuando haya comprobantes y movimientos parecidos, aparecerán aquí con su explicación.")}
+      </section>
+
+      ${canReconcile() ? `<section class="card"><h2>Conciliar a mano (uno o varios comprobantes contra un movimiento)</h2>
+        <p class="muted">Marca uno o más comprobantes —por ejemplo, varios tickets que se pagaron en un solo cargo— y elige el movimiento.</p>
+        <div class="match-grid">
+          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Comprobantes por conciliar (${openDocs.length})</strong></legend>
+            <div class="pick-list" id="pick-docs">
+            ${openDocs.length ? openDocs.map((d) => `<label class="pick">
+              <input type="checkbox" name="pick-doc" value="${esc(d.id)}" data-cents="${Math.trunc(Number(d.total_cents) || 0)}">
+              <span class="pick__main"><span class="pick__title">${esc(d.issuer_name || "Comprobante")}</span><br>
+              <span class="muted small">${fmtDate(d.issued_at)} · ${esc(d.folio || "")}</span> ${badge(d.status)}</span>
+              <strong class="num">${money(d.total_cents)}</strong></label>`).join("")
+            : `<p class="muted">No hay comprobantes pendientes en este lote.</p>`}
+            </div></fieldset>
+          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Movimientos sin conciliar (${openTxns.length})</strong></legend>
+            <div class="pick-list" id="pick-txns">
+            ${openTxns.length ? openTxns.map((t) => `<label class="pick">
+              <input type="radio" name="pick-txn" value="${esc(t.id)}" data-cents="${Math.trunc(Number(t.amount_cents) || 0)}">
+              <span class="pick__main"><span class="pick__title">${esc(t.description || "Movimiento")}</span><br>
+              <span class="muted small">${fmtDate(t.txn_date)} · ${esc(t.reference || "")}</span></span>
+              <strong class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</strong></label>`).join("")
+            : `<p class="muted">No hay movimientos sin conciliar en este lote.</p>`}
+            </div></fieldset>
+        </div>
+        <p id="match-summary" class="form-ok" role="status" style="margin-top:1rem">Elige comprobantes y un movimiento para ver la suma.</p>
+        <p class="form-error" id="match-error" role="alert" hidden></p>
+        <div class="actions"><button class="btn btn--primary" type="button" id="btn-match">Conciliar selección</button></div>
+      </section>` : ""}
+
+      <section class="card"><h2>Conciliaciones hechas (${matches.length})</h2>
+        ${matches.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Comprobante(s)</th><th scope="col">Movimiento</th>
+          <th scope="col" class="num">Monto</th><th scope="col">Fecha</th><th scope="col">Acciones</th></tr></thead>
+          <tbody>${matches.map((m) => {
+            const docIds = m.document_ids || (m.document_id != null ? [m.document_id] : []);
+            const docText = docIds.map((id) => docLabel(docById[String(id)])).join(" + ") ||
+              m.document_label || m.issuer_name || "Comprobante";
+            const txnText = txnLabel(txnById[String(m.bank_transaction_id)]) !== "Movimiento"
+              ? txnLabel(txnById[String(m.bank_transaction_id)])
+              : (m.transaction_description || m.bank_transaction_label || "Movimiento");
+            return `<tr><td data-label="Comprobante(s)">${esc(docText)}</td>
+              <td data-label="Movimiento">${esc(txnText)}</td>
+              <td data-label="Monto" class="num">${m.amount_cents == null ? "—" : money(m.amount_cents)}</td>
+              <td data-label="Fecha" class="nowrap">${fmtDateTime(m.created_at)}</td>
+              <td data-label="Acciones" class="cell-actions">
+                ${canReconcile() ? `<button class="btn btn--ghost btn--sm" type="button" data-undo="${esc(m.id)}">Deshacer</button>` : ""}
+              </td></tr>`;
+          }).join("")}</tbody></table></div>`
+        : emptyState("Todavía no hay conciliaciones", "Acepta una sugerencia, usa la conciliación automática o empareja a mano.")}
+      </section>`;
+
+    bindBatchSelector("rec-lote", viewReconciliation);
+    $$("[data-poliza]").forEach((b)=>b.addEventListener("click",()=>downloadExport(batchId,"csv",b.dataset.poliza)));
+    loadBankRec(batchId, "bank-rec");
+    const exp = $("#rec-export");
+    if (exp) exp.addEventListener("click", async () => {
+      setBusy(exp, true, "Descargando…");
+      try { await downloadExport(batchId, "csv", "reconciliation"); }
+      catch (err) { toast(err.message, true); }
+      finally { setBusy(exp, false); }
+    });
+    const auto = $("#form-auto");
+    if (auto) auto.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(auto), result = $("#auto-result");
+      const btn = $("#auto-btn"); setBusy(btn, true, "Conciliando…");
+      try {
+        const r = await api("/api/matches/auto", { method: "POST", body: {
+          batch_id: isNaN(Number(batchId)) ? batchId : Number(batchId),
+          tolerance_cents: requireCents(f, "tolerance", "Tolerancia de monto", true),
+          tolerance_days: Number(f.tolerance_days) || 0,
+        } });
+        const n = r.matched ?? r.created ?? r.count ?? asList(r).length;
+        result.innerHTML = `<p class="form-ok">Conciliación automática terminada: ${esc(n)} emparejamiento(s) nuevo(s).</p>`;
+        toast("Conciliación automática terminada.");
+        setTimeout(viewReconciliation, 1100);
+      } catch (err) { result.innerHTML = `<p class="form-error" role="alert">${esc(err.message)}</p>`; }
+      finally { setBusy(btn, false); }
+    });
+    $$("[data-accept]").forEach((b) => b.addEventListener("click", async () => {
+      const s = suggestions[Number(b.dataset.accept)];
+      setBusy(b, true, "Conciliando…");
+      try {
+        await api("/api/matches", { method: "POST", body: {
+          document_ids: [s.document_id], bank_transaction_id: s.bank_transaction_id,
+        } });
+        toast("Sugerencia aceptada y conciliada.");
+        viewReconciliation();
+      } catch (err) { toast(err.message, true); setBusy(b, false); }
+    }));
+    const summary = $("#match-summary");
+    const updateSummary = () => {
+      if (!summary) return;
+      const picked = $$("input[name=pick-doc]:checked");
+      const txn = $("input[name=pick-txn]:checked");
+      const sum = picked.reduce((acc, i) => acc + Number(i.dataset.cents), 0);
+      if (!picked.length && !txn) { summary.textContent = "Elige comprobantes y un movimiento para ver la suma."; return; }
+      let text = `${picked.length} comprobante(s) suman ${money(sum)}.`;
+      if (txn) {
+        const diff = sum - Math.abs(Number(txn.dataset.cents));
+        text += ` Movimiento: ${money(Number(txn.dataset.cents))}. ` +
+          (diff === 0 ? "Cuadra exacto." : `Diferencia: ${money(diff)} (se registrará como diferencia).`);
+      }
+      summary.textContent = text;
+    };
+    $$("input[name=pick-doc], input[name=pick-txn]").forEach((i) => i.addEventListener("change", updateSummary));
+    const matchBtn = $("#btn-match");
+    if (matchBtn) matchBtn.addEventListener("click", async () => {
+      const errEl = $("#match-error"); errEl.hidden = true;
+      const picked = $$("input[name=pick-doc]:checked").map((i) =>
+        isNaN(Number(i.value)) ? i.value : Number(i.value));
+      const txn = $("input[name=pick-txn]:checked");
+      try {
+        if (!picked.length) throw new Error("Marca al menos un comprobante.");
+        if (!txn) throw new Error("Elige el movimiento contra el que se concilia.");
+        setBusy(matchBtn, true, "Conciliando…");
+        await api("/api/matches", { method: "POST", body: {
+          document_ids: picked,
+          bank_transaction_id: isNaN(Number(txn.value)) ? txn.value : Number(txn.value),
+        } });
+        toast(picked.length > 1 ? "Grupo conciliado." : "Conciliado.");
+        viewReconciliation();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; setBusy(matchBtn, false); }
+    });
+    $$("[data-undo]").forEach((b) => b.addEventListener("click", async () => {
+      if (!await confirmDialog("Deshacer conciliación",
+        "El comprobante y el movimiento volverán a quedar sin conciliar. No se borra ningún documento.", "Deshacer")) return;
+      setBusy(b, true, "Deshaciendo…");
+      try {
+        await api("/api/matches/" + encodeURIComponent(b.dataset.undo), { method: "DELETE" });
+        toast("Conciliación deshecha.");
+        viewReconciliation();
+      } catch (err) { toast(err.message, true); setBusy(b, false); }
+    }));
+  } catch (err) { errorBox(err, "conciliacion"); }
+}
+
+/* ---------- Fuentes de fondos ---------- */
+async function viewSources() {
+  loading("Cargando fuentes…");
+  try {
+    const sources = await loadSources(true);
+    const editing = sources.find((s) => String(s.id) === String(state.editingSourceId));
+    vistaEl().innerHTML = `
+      ${canCapture() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
+        <form id="form-source"><div class="grid-3">
+          <div class="field"><label for="src-name">Nombre</label>
+            <input id="src-name" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. BBVA nómina, Caja chica oficina"></div>
+          <div class="field"><label for="src-type">Tipo</label>
+            <select id="src-type" name="type">
+              ${["banco", "caja_chica", "tarjeta"].map((t) =>
+                `<option value="${t}" ${editing?.type === t ? "selected" : ""}>${STATUS[t][0]}</option>`).join("")}
+            </select></div>
+          <div class="field"><label for="src-bank">Banco</label>
+            <input id="src-bank" name="bank" value="${esc(editing?.bank || "")}" placeholder="Ej. BBVA, Banorte…"></div>
+          <div class="field"><label for="src-last4">Últimos 4 dígitos</label>
+            <input id="src-last4" name="last4" maxlength="4" inputmode="numeric" value="${esc(editing?.last4 || "")}" placeholder="1234"></div>
+          <div class="field"><label for="src-currency">Moneda</label>
+            <input id="src-currency" name="currency" maxlength="3" value="${esc(editing?.currency || "MXN")}" style="text-transform:uppercase"></div>
+          <div class="field"><label for="src-opening">Saldo inicial (MXN)</label>
+            <input id="src-opening" name="opening" inputmode="decimal" value="${editing ? centsToInput(editing.opening_balance_cents) : "0.00"}"></div>
+          <div class="field"><label for="src-fondo">Fondo fijo caja chica (MXN)</label>
+            <input id="src-fondo" name="fixed_fund" inputmode="decimal" value="${editing ? centsToInput(editing.fixed_fund_cents) : "0.00"}">
+            <span class="hint">Solo caja chica: por reponer = fondo − comprobado.</span></div>
+          <label class="check"><input type="checkbox" name="active" ${!editing || editing.active !== false ? "checked" : ""}> Fuente activa</label>
+        </div>
+        <p class="form-error" id="src-error" role="alert" hidden></p>
+        <div class="actions">
+          <button class="btn btn--primary" type="submit">${editing ? "Guardar cambios" : "Crear fuente"}</button>
+          ${editing ? `<button class="btn btn--ghost" type="button" id="src-cancel">Cancelar edición</button>` : ""}
+        </div></form></section>` : ""}
+      <section class="card"><h2>Fuentes (${sources.length})</h2>
+        ${sources.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Nombre</th><th scope="col">Tipo</th><th scope="col">Banco / terminación</th>
+          <th scope="col">Estado</th><th scope="col" class="num">Saldo inicial</th><th scope="col" class="num">Saldo actual</th><th scope="col" class="num">Fondo fijo</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Por reponer</th>
+          <th scope="col">Acciones</th></tr></thead>
+          <tbody>${sources.map((s) => `<tr>
+            <td data-label="Nombre"><strong>${esc(s.name)}</strong></td>
+            <td data-label="Tipo">${badge(s.type)}</td>
+            <td data-label="Banco / terminación">${esc(s.bank || "—")}${s.last4 ? " · ••" + esc(s.last4) : ""} · ${esc(s.currency || "MXN")}</td>
+            <td data-label="Estado">${s.active === false ? `<span class="badge badge--neutral">Inactiva</span>` : `<span class="badge badge--ok">Activa</span>`}</td>
+            <td data-label="Saldo inicial" class="num">${money(s.opening_balance_cents)}</td>
+            <td data-label="Saldo actual" class="num"><strong>${money(s.balance_cents)}</strong></td>
+            <td data-label="Fondo fijo" class="num">${s.type === "caja_chica" ? money(s.fixed_fund_cents) : "—"}</td>
+            <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
+            <td data-label="Por reponer" class="num"><strong>${s.type === "caja_chica" ? money(s.por_reponer_cents) : "—"}</strong></td>
+            <td data-label="Acciones" class="cell-actions">
+              ${canCapture() ? `<button class="btn btn--ghost btn--sm" type="button" data-source-edit="${esc(s.id)}">Editar</button>` : ""}
+            </td></tr>`).join("")}</tbody></table></div>`
+        : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica; luego podrás crear lotes sobre esa fuente.")}
+      </section>`;
+    const form = $("#form-source");
+    if (form) form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(form), errEl = $("#src-error"); errEl.hidden = true;
+      try {
+        if (f.last4 && !/^\d{4}$/.test(f.last4.trim())) throw new Error("Los últimos dígitos deben ser exactamente 4 números.");
+        const body = {
+          name: f.name.trim(), type: f.type, bank: f.bank.trim(), last4: f.last4.trim(),
+          currency: (f.currency.trim() || "MXN").toUpperCase(),
+          opening_balance_cents: requireCents(f, "opening", "Saldo inicial", true),
+          fixed_fund_cents: requireCents(f, "fixed_fund", "Fondo fijo", true),
+          active: !!form.querySelector("[name=active]").checked,
+        };
+        if (editing) await api("/api/funding-sources/" + encodeURIComponent(editing.id), { method: "PUT", body });
+        else await api("/api/funding-sources", { method: "POST", body });
+        state.editingSourceId = null;
+        toast(editing ? "Fuente actualizada." : "Fuente creada.");
+        viewSources();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    const cancel = $("#src-cancel");
+    if (cancel) cancel.addEventListener("click", () => { state.editingSourceId = null; viewSources(); });
+    $$("[data-source-edit]").forEach((b) => b.addEventListener("click", () => {
+      state.editingSourceId = b.dataset.sourceEdit; viewSources();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }));
+  } catch (err) { errorBox(err, "fuentes"); }
+}
+
+/* ---------- Usuarios (admin) ---------- */
+async function viewUsers() {
+  if (!isAdmin()) { go("panel"); return; }
+  loading("Cargando usuarios…");
+  try {
+    const users = asList(await api("/api/users")); const activation = await api("/api/admin/activation").catch(()=>({items:[]})); const me = await api("/api/me").catch(()=>({user:{}}));
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Empresa</h2>
+        <p class="muted">Personaliza el nombre y RFC que se muestran en la aplicación.</p>
+        <form id="form-company"><div class="grid-2">
+          <div class="field"><label for="co-name">Nombre de la empresa</label><input id="co-name" name="name" required value="${esc((store.tenant && store.tenant.name) || "")}"></div>
+          <div class="field"><label for="co-rfc">RFC</label><input id="co-rfc" name="rfc" required maxlength="13" value="${esc((store.tenant && store.tenant.rfc) || "")}"></div>
+          <div class="field"><label for="co-limite">Límite de aprobación (MXN)</label>
+            <input id="co-limite" name="approval_limit" inputmode="decimal" value="${centsToInput((store.tenant && store.tenant.approval_limit_cents) ?? 500000)}">
+            <span class="hint">Arriba de este monto, contador/admin aprueba. 0 = todo gasto exige aprobación.</span></div>
+        </div><p class="form-error" id="co-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Guardar empresa</button></form></section>
+      <section class="card"><h2>Activación por cliente</h2><p class="muted">Todo apagado en desarrollo. Se enciende por configuración cuando se necesite, sin tocar código.</p>
+      ${(activation.items||[]).map((i)=>`<p><strong>${esc(i.name)}:</strong> <span class="badge ${i.enabled?"badge--ok":"badge--neutral"}">${i.enabled?"Encendido":"Apagado"}</span><br><span class="muted small">Interruptor: ${esc(i.switch)}. Falta: ${esc(i.missing)}</span></p>`).join("")}</section>
+      <section class="card"><h2>Mi MFA</h2><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
+      <div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div><div id="mfa-box"></div></section>
+      <section class="card"><h2>Invitar / crear usuario</h2>
+        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> aprueba y revisa muestra. <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta. <strong>Administrador:</strong> todo, incluidos usuarios.</p>
+        <form id="form-user"><div class="grid-2">
+          <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
+          <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
+          <div class="field"><label for="usr-password">Contraseña temporal (mínimo 8)</label>
+            <input id="usr-password" name="password" type="password" autocomplete="new-password" required minlength="8"></div>
+          <div class="field"><label for="usr-role">Rol</label>
+            <select id="usr-role" name="role">
+              <option value="digitalizador">Digitalizador</option><option value="aprobador">Aprobador</option><option value="lectura">Solo lectura</option>
+              <option value="contador">Contador</option>
+              <option value="admin">Administrador</option>
+            </select></div>
+        </div>
+        <p class="form-error" id="usr-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Crear usuario</button></form></section>
+      <section class="card"><h2>Usuarios de la empresa (${users.length})</h2>
+        ${users.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Nombre</th><th scope="col">Correo</th><th scope="col">Rol</th><th scope="col">Estado</th></tr></thead>
+          <tbody>${users.map((u) => `<tr>
+            <td data-label="Nombre"><strong>${esc(u.name || "—")}</strong></td>
+            <td data-label="Correo">${esc(u.email || "—")}</td>
+            <td data-label="Rol"><span class="badge badge--info">${esc({ admin: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura" }[String(u.role || "").toLowerCase()] || u.role || "—")}</span></td>
+            <td data-label="Estado">${u.active === false ? `<span class="badge badge--neutral">Inactivo</span>` : `<span class="badge badge--ok">Activo</span>`}</td>
+          </tr>`).join("")}</tbody></table></div>`
+        : emptyState("Sin usuarios", "Crea el primer usuario de tu equipo.")}
+      </section>`;
+    const meBtn=$("#mfa-enroll"); if(meBtn) meBtn.addEventListener("click",async()=>{try{const r=await api("/api/auth/mfa/enroll",{method:"POST",body:{}});$("#mfa-box").innerHTML=`<p>Secreto para tu app autenticadora:</p><p><code>${esc(r.secret)}</code></p><p class="muted small">${esc(r.otpauth_url)}</p><div class="field"><label for="mfa-code">Código de 6 dígitos</label><input id="mfa-code" inputmode="numeric"></div><button class="btn btn--primary" type="button" id="mfa-confirm">Confirmar MFA</button>`;$("#mfa-confirm").addEventListener("click",async()=>{try{const c=await api("/api/auth/mfa/confirm",{method:"POST",body:{code:$("#mfa-code").value.trim()}});$("#mfa-box").innerHTML=`<p><strong>MFA activado.</strong> Guarda estos códigos de recuperación fuera del sistema:</p><p><code>${esc((c.recovery_codes||[]).join(" · "))}</code></p>`;toast("MFA activado.");}catch(e){toast(e.message,true);}});}catch(e){toast(e.message,true);}});
+    $("#form-company").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(ev.target), errEl = $("#co-error"); errEl.hidden = true;
+      try {
+        const t = await api("/api/company", { method: "PUT", body: { name: f.name.trim(), rfc: f.rfc.trim().toUpperCase(), approval_limit_cents: requireCents(f, "approval_limit", "Límite de aprobación", true) } });
+        localStorage.setItem("gr_tenant", JSON.stringify(t)); $("#tenant-info").textContent = [t.name, t.rfc].filter(Boolean).join(" · ");
+        toast("Empresa actualizada.");
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    $("#form-user").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(ev.target), errEl = $("#usr-error"); errEl.hidden = true;
+      try {
+        if (!/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9]).{10,}$/.test(f.password)) throw new Error("La contraseña debe tener al menos 10 caracteres, con mayúscula, minúscula, número y símbolo.");
+        await api("/api/users", { method: "POST", body: {
+          name: f.name.trim(), email: f.email.trim(), password: f.password, role: f.role,
+        } });
+        toast("Usuario creado."); viewUsers();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+  } catch (err) { errorBox(err, "usuarios"); }
+}
+
+/* ---------- Sesiones ---------- */
+async function viewSessions() {
+  loading("Cargando tus sesiones…");
+  try {
+    const sessions = asList(await api("/api/auth/sessions"));
+    vistaEl().innerHTML = `<section class="card"><h2>Sesiones abiertas (${sessions.length})</h2>
+      <p class="muted">Si ves un dispositivo que no reconoces, revoca su sesión de inmediato.</p>
+      ${sessions.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Dispositivo</th><th scope="col">Creada</th><th scope="col">Último uso</th>
+        <th scope="col">Estado</th><th scope="col">Acciones</th></tr></thead>
+        <tbody>${sessions.map((s) => `<tr>
+          <td data-label="Dispositivo">${esc(s.device || s.user_agent || "Dispositivo")}${s.ip ? `<br><span class="muted small">IP ${esc(s.ip)}</span>` : ""}</td>
+          <td data-label="Creada" class="nowrap">${fmtDateTime(s.created_at)}</td>
+          <td data-label="Último uso" class="nowrap">${fmtDateTime(s.last_seen_at || s.last_used_at || s.updated_at)}</td>
+          <td data-label="Estado">${s.current || s.is_current
+            ? `<span class="badge badge--ok">Esta sesión</span>`
+            : `<span class="badge badge--info">Activa</span>`}</td>
+          <td data-label="Acciones" class="cell-actions">
+            <button class="btn btn--ghost btn--sm" type="button" data-revoke="${esc(s.id)}">Revocar sesión</button>
+          </td></tr>`).join("")}</tbody></table></div>`
+      : emptyState("Sin sesiones registradas", "Cuando inicies sesión en otros dispositivos, aparecerán aquí.")}
+    </section>`;
+    $$("[data-revoke]").forEach((b) => b.addEventListener("click", async () => {
+      if (!await confirmDialog("Revocar sesión",
+        "Ese dispositivo tendrá que iniciar sesión de nuevo. Si es esta sesión, saldrás de la aplicación.", "Revocar")) return;
+      setBusy(b, true, "Revocando…");
+      try {
+        await api("/api/auth/sessions/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" });
+        toast("Sesión revocada.");
+        viewSessions();
+      } catch (err) { toast(err.message, true); setBusy(b, false); }
+    }));
+  } catch (err) { errorBox(err, "sesiones"); }
+}
+
+/* ---------- Auditoría ---------- */
+async function viewAudit() {
+  loading("Cargando auditoría…");
+  try {
+    const rows = asList(await api("/api/audit"));
+    vistaEl().innerHTML = `<section class="card"><h2>Qué ha pasado</h2>
+      ${rows.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Quién</th><th scope="col">Qué hizo</th><th scope="col">Cuándo</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr>
+          <td data-label="Quién"><strong>${esc(r.actor_name || "Sistema")}</strong></td>
+          <td data-label="Qué hizo">${esc(r.summary || r.action || "—")}
+            ${r.summary && r.action ? `<br><span class="muted small">${esc(r.action)}</span>` : ""}</td>
+          <td data-label="Cuándo" class="nowrap">${fmtDateTime(r.created_at)}</td>
+        </tr>`).join("")}</tbody></table></div>`
+      : emptyState("Sin movimientos en auditoría", "Las acciones importantes (cierres, conciliaciones, sesiones) aparecerán aquí.")}
+    </section>`;
+  } catch (err) { errorBox(err, "auditoria"); }
+}
+
+/* ---------- Inicio ---------- */
+document.addEventListener("DOMContentLoaded", async () => {
+  setupAuth();
+  if (store.access && store.user) {
+    try {
+      const me = await api("/api/me");
+      if (me && (me.user || me.id)) {
+        store.saveSession(me.user ? me : { user: me, tenant: me.tenant });
+      }
+    } catch { /* si /api/me falla, el primer 401 con refresh fallido regresa al login */ }
+    if (store.access) { showApp(); return; }
+  }
+  showAuth();
+});

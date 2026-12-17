@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-expense}
+      POSTGRES_USER: ${POSTGRES_USER:-expense}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gastos}
+    ports:
+      - "5436:5432"
+    volumes:
+      - expense_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-expense} -d ${POSTGRES_DB:-expense}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  api:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile.api
+    environment:
+      PORT: "8083"
+      DATABASE_URL: ${DATABASE_URL:-postgres://expense:expense@postgres:5432/expense?sslmode=disable}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-cambiar-en-produccion-0123456789}
+      FILE_STORAGE_DIR: /data/files
+      SEED_DEMO: ${SEED_DEMO:-true}
+      OLLAMA_URL: ${OLLAMA_URL:-off}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      ACCESS_TTL_MINUTES: ${ACCESS_TTL_MINUTES:-15}
+      SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-15}
+      SESSION_ABSOLUTE_HOURS: ${SESSION_ABSOLUTE_HOURS:-12}
+      LOGIN_MAX_FAILED: ${LOGIN_MAX_FAILED:-5}
+      LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
+      REFRESH_TTL_DAYS: ${REFRESH_TTL_DAYS:-30}
+      SAT_VALIDATION_ENABLED: ${SAT_VALIDATION_ENABLED:-false}
+      MFA_REQUIRED_ROLES: ${MFA_REQUIRED_ROLES:-}
+      TLS_CERT_FILE: ${TLS_CERT_FILE:-}
+      TLS_KEY_FILE: ${TLS_KEY_FILE:-}
+      FORCE_HTTPS: ${FORCE_HTTPS:-false}
+      BACKUP_EXTERNAL_DIR: ${BACKUP_EXTERNAL_DIR:-}
+    ports:
+      - "8083:8083"
+    volumes:
+      - expense_files:/data/files
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8083/health || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  expense_pgdata:
+  expense_files:

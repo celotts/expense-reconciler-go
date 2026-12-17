@@ -1,0 +1,30 @@
+package reconciliation
+
+import (
+	"context"
+	rec "expense-reconciler-go/internal/domain/reconciliation"
+	"expense-reconciler-go/internal/domain/shared"
+	"testing"
+)
+
+type polizaRepo struct {
+	rec.Repository
+	docs []rec.Document
+}
+
+func (r polizaRepo) ListDocuments(ctx context.Context, t, b, s, q string) ([]rec.Document, error) {
+	return r.docs, nil
+}
+func TestPolizaCuadraYFaltantes(t *testing.T) {
+	d := rec.Document{FileName: "f.xml", IssuerName: "Proveedor", UUID: "uuid-1", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600, CreditableIVACents: 1600, AccountingAccount: "601-01-000", ApprovalStatus: "aprobado"}
+	name, rows, err := ExportService{Repo: polizaRepo{docs: []rec.Document{d}}}.PolizaRows(context.Background(), "t", "b", "poliza-contpaqi", "", "")
+	if err != nil || name != "poliza-contpaqi" || len(rows) != 4 {
+		t.Fatalf("%s %v %v", name, rows, err)
+	}
+	d.AccountingAccount = ""
+	name, rows, _ = ExportService{Repo: polizaRepo{docs: []rec.Document{d}}}.PolizaRows(context.Background(), "t", "b", "poliza-aspel", "", "")
+	if name != "poliza-faltantes" || len(rows) != 2 {
+		t.Fatalf("%s %v", name, rows)
+	}
+	_ = shared.Cents(0)
+}
