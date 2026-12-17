@@ -155,6 +155,7 @@ func (s BatchService) BankReconciliation(ctx context.Context, a Actor, batchID s
 	if err != nil {
 		return nil, err
 	}
+
 	txns, err := s.Repo.ListTransactions(ctx, a.TenantID, batchID, "")
 	if err != nil {
 		return nil, err
