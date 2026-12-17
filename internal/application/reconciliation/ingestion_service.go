@@ -545,15 +545,25 @@ func applyExtracted(d *rec.Document, e *ports.Extracted) {
 	d.RetentionISRCents, d.RetentionIVACents = e.RetentionISRCents, e.RetentionIVACents
 }
 
-// ParseCFDI reads a real CFDI 3.3/4.0 XML (namespaces ignored by local name).
+// ParseCFDI reads a real CFDI 4.0 XML (namespaces ignored by local name),
+// homologado con cfdi_parser.py de feat/cfdi-40-parser: versión 4.0
+// obligatoria, rechazo anti-XXE, Emisor/Receptor con RFC y Fecha.
 // Incluye forma/método de pago, uso CFDI y retenciones ISR/IVA del nodo
 // Impuestos principal (no las de cada concepto).
 func ParseCFDI(data []byte) (*ports.Extracted, error) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, fmt.Errorf("el archivo XML está vacío")
+	}
+	upper := bytes.ToUpper(data)
+	if bytes.Contains(upper, []byte("<!DOCTYPE")) || bytes.Contains(upper, []byte("<!ENTITY")) {
+		return nil, fmt.Errorf("XML rechazado por seguridad (XXE/entidades)")
+	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	out := &ports.Extracted{Kind: "cfdi", Currency: "MXN"}
 	var concepts []string
 	var stack []string
 	found := false
+	version := ""
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -598,6 +608,7 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 		switch se.Name.Local {
 		case "Comprobante":
 			found = true
+			version = strings.TrimSpace(attr("Version"))
 			out.Folio = strings.TrimSpace(attr("Serie") + attr("Folio"))
 			if f := attr("Fecha"); len(f) >= 10 {
 				out.IssuedAt = f[:10]
@@ -614,6 +625,7 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 			if parent == "Comprobante" {
 				out.IssuerRFC = attr("Rfc")
 				out.IssuerName = attr("Nombre")
+				out.IssuerRegimen = attr("RegimenFiscal")
 			}
 		case "Receptor":
 			if parent == "Comprobante" {
@@ -624,6 +636,15 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 			if parent == "Comprobante" {
 				if v := attr("TotalImpuestosTrasladados"); v != "" {
 					out.TaxCents = parse(v)
+				}
+			}
+		case "Traslado":
+			if parent == "Traslados" && grand == "Impuestos" && len(stack) == 3 {
+				switch attr("Impuesto") {
+				case "002":
+					out.IVACents += parse(attr("Importe"))
+				case "003":
+					out.IEPSCents += parse(attr("Importe"))
 				}
 			}
 		case "Retencion":
@@ -648,6 +669,20 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 	}
 	if !found {
 		return nil, fmt.Errorf("no es un CFDI (falta el nodo Comprobante)")
+	}
+	if version != "4.0" {
+		return nil, fmt.Errorf("versión de CFDI no soportada: %q. Se requiere 4.0", version)
+	}
+	if out.IssuerRFC == "" || out.ReceiverRFC == "" {
+		return nil, fmt.Errorf("el CFDI no contiene RFC de Emisor o Receptor")
+	}
+	if out.IssuedAt == "" {
+		return nil, fmt.Errorf("el CFDI no contiene el atributo Fecha")
+	}
+	if out.IVACents+out.IEPSCents > 0 {
+		out.TaxCents = out.IVACents + out.IEPSCents
+	} else {
+		out.IVACents = out.TaxCents
 	}
 	out.Description = strings.Join(concepts, "; ")
 	return out, nil

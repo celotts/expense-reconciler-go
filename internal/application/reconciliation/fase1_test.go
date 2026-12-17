@@ -21,7 +21,7 @@ func (f fakeTenants) GetByRFC(context.Context, string) (*tenant.Tenant, error) {
 func (f fakeTenants) Update(context.Context, *tenant.Tenant) error { return nil }
 
 const cfdiPPD = `<?xml version="1.0"?>
-<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Serie="A" Folio="10" Fecha="2026-12-01T10:00:00" SubTotal="1000.00" Total="1060.00" Moneda="MXN" FormaPago="99" MetodoPago="PPD">
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="A" Folio="10" Fecha="2026-12-01T10:00:00" SubTotal="1000.00" Total="1060.00" Moneda="MXN" FormaPago="99" MetodoPago="PPD">
  <cfdi:Emisor Rfc="ABC010101AA1" Nombre="Proveedor"/>
  <cfdi:Receptor Rfc="DEM010101AAA" Nombre="Empresa" UsoCFDI="G03"/>
  <cfdi:Conceptos><cfdi:Concepto Descripcion="Honorarios">

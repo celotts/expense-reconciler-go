@@ -23,6 +23,9 @@ type Extracted struct {
 	CFDIUse           string
 	RetentionISRCents int64
 	RetentionIVACents int64
+	IVACents          int64
+	IEPSCents         int64
+	IssuerRegimen     string
 	Pending           bool // true when a human must capture the data
 	Reason            string
 }

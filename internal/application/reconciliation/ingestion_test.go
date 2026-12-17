@@ -55,3 +55,22 @@ func TestRenderXLSX(t *testing.T) {
 		t.Fatalf("xlsx inválido %v", err)
 	}
 }
+
+func TestParseCFDIEstricto40(t *testing.T) {
+	ieps := strings.Replace(sampleCFDI, `<cfdi:Impuestos TotalImpuestosTrasladados="160.00"/>`,
+		`<cfdi:Impuestos TotalImpuestosTrasladados="999.00"><cfdi:Traslados><cfdi:Traslado Impuesto="002" Importe="100.00"/><cfdi:Traslado Impuesto="003" Importe="60.00"/></cfdi:Traslados></cfdi:Impuestos>`, 1)
+	ieps = strings.Replace(ieps, `Nombre="Proveedor Demo SA de CV"/>`, `Nombre="Proveedor Demo SA de CV" RegimenFiscal="601"/>`, 1)
+	e, err := ParseCFDI([]byte(ieps))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.IVACents != 10000 || e.IEPSCents != 6000 || e.TaxCents != 16000 || e.IssuerRegimen != "601" {
+		t.Fatalf("IVA/IEPS/régimen: %+v", e)
+	}
+	if _, err := ParseCFDI([]byte(strings.Replace(sampleCFDI, `Version="4.0"`, `Version="3.3"`, 1))); err == nil {
+		t.Fatal("3.3 debe rechazarse como en cfdi_parser.py")
+	}
+	if _, err := ParseCFDI([]byte(`<!DOCTYPE x [<!ENTITY e "x">]>` + sampleCFDI)); err == nil {
+		t.Fatal("XXE debe rechazarse")
+	}
+}

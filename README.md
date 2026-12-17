@@ -244,7 +244,10 @@ Orden seguro por cliente:
 | Roles admin/contador/aprobador/digitalizador/lectura | Mismos roles con segregación | ✅ |
 | Auditor legible en español inmutable | Bitácora legible + cadena hash + trigger | ✅ |
 | Precisión OCR / foto no auto-aprueba | Foto siempre a revisión; Ollama opcional apagado | ✅ |
-| CFDI, conciliación banco, cierre | CFDI completo, matching, conciliación formal | ✅ |
+| CFDI 4.0 estricto (feat/cfdi-40-parser) | 4.0 obligatorio, anti-XXE, IVA/IEPS separados, régimen | ✅ homologado |
+| Conciliación banco, cierre | Matching, conciliación formal | ✅ |
+| Pantallas Scan/ReviewQueue/Cierre/Categorías | Flujo Comprobantes/Conciliación; sin pantallas dedicadas | ⏳ falta |
+| Payment sources/allocations (3D), bancos/estados, copiloto IA | Fuentes/movimientos parciales; sin copiloto | ⏳ falta |
 | pgvector / búsqueda semántica | — | ⏳ pendiente, sin uso en cierre |
 | Muestra/veredicto en front dedicado | Botones en detalle; informe por API | ⏳ pantalla de cierre dedicada |
 | Empaquetado escritorio sin Docker | Docker obligatorio | ⏳ pendiente (bloqueo adopción) |
@@ -253,3 +256,5 @@ Orden seguro por cliente:
 Pendientes honestos: pantalla dedicada de informe de cierre en front,
 pgvector, empaquetado sin Docker y validación con un contador real.
 No se afirma exactitud de lectura sin muestra firmada.
+
+Comparativa completa contra la rama: `docs/comparativa-python-feat-cfdi-40-parser.md`.
