@@ -25,6 +25,9 @@ func mapErr(err error) error {
 		return shared.ErrNotFound
 	}
 	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+		if strings.Contains(pgErr.Message, "PERIODO_CERRADO") {
+			return shared.Conflict("ese periodo de conciliación está cerrado; registra el ajuste extemporáneo en el periodo abierto o reabre el periodo con motivo y autorización del contador")
+		}
 		return shared.Validation("un dato no cumple las reglas del sistema; revisa la captura")
 	}
 	return err

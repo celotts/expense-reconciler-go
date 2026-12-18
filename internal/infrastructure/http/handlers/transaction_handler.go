@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +21,13 @@ type TransactionHandler struct {
 
 func (h TransactionHandler) List(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	if !queryIDValido(w, q.Get("batch_id"), "batch_id") {
+		return
+	}
+	if len(q.Get("status")) > 40 {
+		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "el filtro de estado es demasiado largo"})
+		return
+	}
 	items, err := h.Service.Repo.ListTransactions(r.Context(), middleware.TenantID(r.Context()), q.Get("batch_id"), q.Get("status"))
 	if err != nil {
 		WriteError(w, err)
@@ -31,6 +39,9 @@ func (h TransactionHandler) List(w http.ResponseWriter, r *http.Request) {
 func (h TransactionHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var req dto.TransactionRequest
 	if !Decode(w, r, &req) {
+		return
+	}
+	if !queryIDValido(w, req.BatchID, "batch_id") {
 		return
 	}
 	t, err := h.Service.CreateTransaction(r.Context(), middleware.ActorFrom(r.Context()), &rec.BankTransaction{
@@ -47,12 +58,21 @@ func (h TransactionHandler) Create(w http.ResponseWriter, r *http.Request) {
 func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV supera el límite de 16 MB"})
+			return
+		}
 		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "no se pudo leer el archivo CSV"})
 		return
 	}
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
 	batchID := r.FormValue("batch_id")
 	if batchID == "" {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "falta el lote (batch_id) para importar"})
+		return
+	}
+	if !queryIDValido(w, batchID, "batch_id") {
 		return
 	}
 	var data []byte
@@ -66,13 +86,18 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, err)
 			return
 		}
-		data, err = io.ReadAll(io.LimitReader(f, 16<<20))
+		data, err = io.ReadAll(io.LimitReader(f, (16<<20)+1))
 		_ = f.Close()
 		if err != nil {
 			WriteError(w, err)
 			return
 		}
 		break
+	}
+	if len(data) > 16<<20 {
+		// Nunca importar un estado de cuenta truncado en silencio.
+		WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV supera el límite de 16 MB"})
+		return
 	}
 	if len(data) == 0 {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no llegó ningún archivo CSV"})
@@ -87,6 +112,10 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h TransactionHandler) UpdateStatus(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req dto.TransactionStatusRequest
 	if !Decode(w, r, &req) {
 		return
@@ -96,7 +125,7 @@ func (h TransactionHandler) UpdateStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	actor := middleware.ActorFrom(r.Context())
-	existing, err := h.Service.Repo.GetTransaction(r.Context(), actor.TenantID, r.PathValue("id"))
+	existing, err := h.Service.Repo.GetTransaction(r.Context(), actor.TenantID, id)
 	if err != nil {
 		WriteError(w, err)
 		return

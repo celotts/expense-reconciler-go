@@ -12,6 +12,7 @@ import (
 	"expense-reconciler-go/internal/domain/tenant"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
+	"expense-reconciler-go/internal/infrastructure/security"
 )
 
 type AuthHandler struct {
@@ -19,6 +20,17 @@ type AuthHandler struct {
 	Users   domauth.Repository
 	Tenants tenant.Repository
 	Audit   func(ctx context.Context, tenantID, actorID, actorName, action, summary string)
+}
+
+// claimsOr401: las rutas ya exigen sesión, pero un handler nunca debe
+// tronar (panic/500) si por alguna ruta llega sin claims.
+func claimsOr401(w http.ResponseWriter, r *http.Request) (*security.Claims, bool) {
+	claims := middleware.ClaimsFrom(r.Context())
+	if claims == nil {
+		WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "tu sesión no es válida o expiró, inicia sesión de nuevo"})
+		return nil, false
+	}
+	return claims, true
 }
 
 func authResponse(w http.ResponseWriter, status int, u *domauth.User, t *tenant.Tenant, tokens *appauth.SessionTokens) {
@@ -70,7 +82,10 @@ func (h AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	if err := h.Users.RevokeByJTI(r.Context(), claims.JTI); err != nil {
 		WriteError(w, err)
 		return
@@ -82,7 +97,10 @@ func (h AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h AuthHandler) Sessions(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	sessions, err := h.Users.ListSessions(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)
@@ -92,8 +110,15 @@ func (h AuthHandler) Sessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h AuthHandler) DeleteSession(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFrom(r.Context())
-	if err := h.Users.RevokeSession(r.Context(), claims.TenantID, claims.Subject, r.PathValue("id")); err != nil {
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.Users.RevokeSession(r.Context(), claims.TenantID, claims.Subject, id); err != nil {
 		WriteError(w, err)
 		return
 	}
@@ -101,7 +126,10 @@ func (h AuthHandler) DeleteSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	u, err := h.Users.GetUserByID(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)

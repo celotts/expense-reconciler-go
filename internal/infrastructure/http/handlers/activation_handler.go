@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"expense-reconciler-go/configs"
-	"expense-reconciler-go/internal/infrastructure/http/middleware"
 	"expense-reconciler-go/internal/infrastructure/security"
 	"fmt"
 	"net/http"
@@ -28,10 +27,13 @@ func (h ActivationHandler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Code     string `json:"code"`
 	}
-	if r.ContentLength > 0 && !Decode(w, r, &req) {
+	if !DecodeOptional(w, r, &req) {
 		return
 	}
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	u, err := h.Auth.Users.GetUserByID(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)
@@ -67,7 +69,10 @@ func (h ActivationHandler) MFAConfirm(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	u, err := h.Auth.Users.GetUserByID(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)
@@ -102,7 +107,10 @@ func (h ActivationHandler) MFADisable(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
-	claims := middleware.ClaimsFrom(r.Context())
+	claims, ok := claimsOr401(w, r)
+	if !ok {
+		return
+	}
 	u, err := h.Auth.Users.GetUserByID(r.Context(), claims.TenantID, claims.Subject)
 	if err != nil {
 		WriteError(w, err)

@@ -14,9 +14,16 @@ func TestSecurityHeadersPermiteVisorPDFBlob(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	csp := rec.Header().Get("Content-Security-Policy")
-	for _, want := range []string{"frame-src 'self' blob:", "img-src 'self' data: blob:", "object-src 'none'"} {
+	for _, want := range []string{"frame-src 'self' blob:", "img-src 'self' data: blob:", "object-src 'none'", "font-src 'self'", "style-src 'self' 'unsafe-inline'"} {
 		if !strings.Contains(csp, want) {
 			t.Fatalf("CSP sin %q: %s", want, csp)
+		}
+	}
+	// El front usa la pila de fuentes del sistema; no se abre la CSP a
+	// Google Fonts ni a ningún origen externo de fuentes o estilos.
+	for _, forbidden := range []string{"fonts.googleapis.com", "fonts.gstatic.com"} {
+		if strings.Contains(csp, forbidden) {
+			t.Fatalf("CSP no debe permitir %q: %s", forbidden, csp)
 		}
 	}
 }

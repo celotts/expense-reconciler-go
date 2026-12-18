@@ -41,12 +41,21 @@ func docFrom(req dto.DocumentRequest) *rec.Document {
 
 func (h DocumentHandler) List(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	items, err := h.Service.Repo.ListDocuments(r.Context(), middleware.TenantID(r.Context()), q.Get("batch_id"), q.Get("status"), q.Get("q"))
+	// tenant_id/company en query se ignoran: la empresa sale del JWT.
+	if !queryIDValido(w, q.Get("batch_id"), "batch_id") {
+		return
+	}
+	if len(q.Get("status")) > 40 || len(q.Get("q")) > 200 {
+		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "los filtros de búsqueda son demasiado largos"})
+		return
+	}
+	tenantID := middleware.TenantID(r.Context())
+	items, err := h.Service.Repo.ListDocuments(r.Context(), tenantID, q.Get("batch_id"), q.Get("status"), q.Get("q"))
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, items)
+	WriteJSON(w, http.StatusOK, enrichDocuments(r.Context(), h.Service.Repo, tenantID, items))
 }
 
 func (h DocumentHandler) Manual(w http.ResponseWriter, r *http.Request) {
@@ -54,29 +63,46 @@ func (h DocumentHandler) Manual(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
+	if !queryIDValido(w, req.BatchID, "batch_id") {
+		return
+	}
 	d, err := h.Service.CreateManual(r.Context(), middleware.ActorFrom(r.Context()), docFrom(req))
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusCreated, d)
+	WriteJSON(w, http.StatusCreated, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
 func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	// 15 MB per file; allow several files plus form overhead.
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<20)
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "la subida supera el límite total de 64 MB"})
+			return
+		}
 		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "no se pudo leer la subida de archivos"})
 		return
 	}
+	// Los temporales del multipart son copias de originales: no quedan en disco.
+	defer func() { _ = r.MultipartForm.RemoveAll() }()
 	batchID := r.FormValue("batch_id")
 	if batchID == "" {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "falta el lote (batch_id) para subir comprobantes"})
 		return
 	}
+	if !queryIDValido(w, batchID, "batch_id") {
+		return
+	}
 	totalFiles := 0
 	for _, field := range []string{"files", "file"} {
 		totalFiles += len(r.MultipartForm.File[field])
+	}
+	if totalFiles == 0 {
+		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no llegó ningún archivo para subir"})
+		return
 	}
 	if totalFiles > 50 {
 		WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "sube máximo 50 archivos por vez"})
@@ -108,19 +134,30 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	tenantID := middleware.TenantID(r.Context())
 	docs := []rec.Document{}
 	errs := []string{}
+	// Hallazgos de los archivos rechazados (p. ej. duplicado por hash):
+	// errors conserva el texto de siempre y findings trae la referencia
+	// estructurada al original (duplicate_of, su lote y su periodo).
+	findings := []rec.Finding{}
 	var firstErr error
-	for _, res := range results {
+	for i, res := range results {
 		if res.Err != nil {
 			errs = append(errs, res.Err.Error())
 			if firstErr == nil {
 				firstErr = res.Err
 			}
+			if i < len(files) {
+				if f := duplicateHashFinding(r.Context(), h.Service.Repo, tenantID, batchID, files[i].Data, res.Err); f != nil {
+					findings = append(findings, *f)
+				}
+			}
 			continue
 		}
 		docs = append(docs, *res.Document)
 	}
+	docs = enrichDocuments(r.Context(), h.Service.Repo, tenantID, docs)
 	_ = firstErr // el resumen por archivo viaja en errors, incluso si todos fallaron
 	if h.Audit != nil {
 		actor := middleware.ActorFrom(r.Context())
@@ -149,49 +186,91 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	if len(errs) > 0 {
 		status = http.StatusMultiStatus
 	}
-	WriteJSON(w, status, map[string]any{"documents": docs, "errors": errs})
+	WriteJSON(w, status, map[string]any{"documents": docs, "errors": errs, "findings": findings})
 }
 
 func (h DocumentHandler) Get(w http.ResponseWriter, r *http.Request) {
-	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	tenantID := middleware.TenantID(r.Context())
+	d, err := h.Service.Repo.GetDocument(r.Context(), tenantID, id)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, d)
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, tenantID, d))
 }
 
 func (h DocumentHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req dto.DocumentRequest
 	if !Decode(w, r, &req) {
 		return
 	}
+	if !queryIDValido(w, req.BatchID, "batch_id") {
+		return
+	}
 	d := docFrom(req)
-	d.ID = r.PathValue("id")
+	d.ID = id
 	updated, err := h.Service.UpdateDocument(r.Context(), middleware.ActorFrom(r.Context()), d)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, updated)
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), updated))
 }
 
 // Reprocess re-reads the stored original (IA/CFDI) without re-uploading,
 // so the SHA-256 duplicate guard is not triggered. Tenant comes from JWT.
 func (h DocumentHandler) Reprocess(w http.ResponseWriter, r *http.Request) {
-	res, err := h.Service.ReprocessDocument(r.Context(), middleware.ActorFrom(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	res, err := h.Service.ReprocessDocument(r.Context(), middleware.ActorFrom(r.Context()), id)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
+	if res != nil {
+		res.Document = enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), res.Document)
+	}
 	WriteJSON(w, http.StatusOK, res)
+}
+
+// auditOriginalNoEncontrado deja constancia, en la empresa del actor, de un
+// intento de ver el original de un comprobante que no existe en su empresa
+// (puede ser de otra: la respuesta sigue siendo el 404 genérico, sin
+// filtrar si existe). Solo original/preview: es el archivo en custodia.
+func (h DocumentHandler) auditOriginalNoEncontrado(r *http.Request, id string) {
+	if h.Audit == nil {
+		return
+	}
+	actor := middleware.ActorFrom(r.Context())
+	if actor.TenantID == "" {
+		return
+	}
+	h.Audit(r.Context(), actor.TenantID, actor.ID, actor.Name, "acceso_original_no_encontrado",
+		fmt.Sprintf("%s intentó ver el original del comprobante %s, que no existe en su empresa; fue rechazado.", actor.Name, id))
 }
 
 // Original serves the untouched original bytes to an authenticated user of
 // the same tenant.
 func (h DocumentHandler) Original(w http.ResponseWriter, r *http.Request) {
-	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id)
 	if err != nil {
+		if errors.Is(err, shared.ErrNotFound) {
+			h.auditOriginalNoEncontrado(r, id)
+		}
 		WriteError(w, err)
 		return
 	}
@@ -227,8 +306,15 @@ func (h DocumentHandler) Original(w http.ResponseWriter, r *http.Request) {
 // Preview serves a JPEG copy for display when the browser cannot show the
 // original format (HEIC/HEIF/AVIF/TIFF/BMP/GIF/WEBP/PDF). Original untouched.
 func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
-	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id)
 	if err != nil {
+		if errors.Is(err, shared.ErrNotFound) {
+			h.auditOriginalNoEncontrado(r, id)
+		}
 		WriteError(w, err)
 		return
 	}
@@ -264,46 +350,67 @@ func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
 
 // Approval: contador/admin aprueba o rechaza (nadie aprueba lo suyo).
 func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req dto.ApprovalRequest
 	if !Decode(w, r, &req) {
 		return
 	}
-	d, err := h.Service.ApproveDocument(r.Context(), middleware.ActorFrom(r.Context()), r.PathValue("id"), req.Decision, req.Reason)
+	// Lote cerrado = periodo cerrado: tampoco se aprueba/rechaza dentro.
+	if err := ensureBatchOpenForDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), id); err != nil {
+		WriteError(w, err)
+		return
+	}
+	d, err := h.Service.ApproveDocument(r.Context(), middleware.ActorFrom(r.Context()), id, req.Decision, req.Reason)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, d)
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
 func (h DocumentHandler) VerifySAT(w http.ResponseWriter, r *http.Request) {
-	d, err := h.Service.VerifySAT(r.Context(), middleware.ActorFrom(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	d, err := h.Service.VerifySAT(r.Context(), middleware.ActorFrom(r.Context()), id)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, d)
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
 // SpotCheck firma el veredicto de la muestra del 5% (quien revisa sale del token).
 func (h DocumentHandler) SpotCheck(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Verdict string `json:"verdict"`
 	}
 	if !Decode(w, r, &req) {
 		return
 	}
-	d, err := h.Service.SpotCheck(r.Context(), middleware.ActorFrom(r.Context()), r.PathValue("id"), req.Verdict)
+	d, err := h.Service.SpotCheck(r.Context(), middleware.ActorFrom(r.Context()), id, req.Verdict)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, d)
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
 // CustodyReport es el informe de cierre mensual con cadena de custodia.
 func (h DocumentHandler) CustodyReport(w http.ResponseWriter, r *http.Request) {
-	rep, err := h.Service.CustodyReport(r.Context(), middleware.ActorFrom(r.Context()), r.PathValue("id"))
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	rep, err := h.Service.CustodyReport(r.Context(), middleware.ActorFrom(r.Context()), id)
 	if err != nil {
 		WriteError(w, err)
 		return

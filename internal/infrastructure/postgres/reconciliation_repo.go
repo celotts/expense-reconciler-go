@@ -145,7 +145,8 @@ file_name,mime,size_bytes,sha256,storage_path,extraction_status,review_reason,du
 COALESCE(created_by::text,''),payment_form,payment_method,cfdi_use,cfdi_status,has_payment_complement,missing_complement,
 retention_isr_cents,retention_iva_cents,accounting_account,cost_center,deductible,deductible_reason,
 creditable_iva_cents,non_creditable_iva_cents,responsible_name,approval_status,requires_approval,
-COALESCE(approver_id::text,''),approver_name,approved_at,approval_reason,sat_checked_at,COALESCE(sat_message,''),origin,spot_check_required,COALESCE(spot_checked_by::text,''),spot_checked_by_name,spot_checked_at,spot_check_verdict,extemporaneous,accounting_period_year,accounting_period_month`
+COALESCE(approver_id::text,''),approver_name,approved_at,approval_reason,sat_checked_at,COALESCE(sat_message,''),origin,spot_check_required,COALESCE(spot_checked_by::text,''),spot_checked_by_name,spot_checked_at,spot_check_verdict,extemporaneous,accounting_period_year,accounting_period_month,
+(SELECT count(*) FROM documents dup WHERE dup.tenant_id=documents.tenant_id AND dup.duplicate_of=documents.id AND dup.status='duplicado')`
 
 func scanDoc(row pgx.Row) (*rec.Document, error) {
 	var d rec.Document
@@ -157,7 +158,7 @@ func scanDoc(row pgx.Row) (*rec.Document, error) {
 		&d.CreatedBy, &d.PaymentForm, &d.PaymentMethod, &d.CFDIUse, &d.CFDIStatus, &d.HasPaymentComplement, &d.MissingComplement,
 		&d.RetentionISRCents, &d.RetentionIVACents, &d.AccountingAccount, &d.CostCenter, &d.Deductible, &d.DeductibleReason,
 		&d.CreditableIVACents, &d.NonCreditableIVACents, &d.ResponsibleName, &d.ApprovalStatus, &d.RequiresApproval,
-		&d.ApproverID, &d.ApproverName, &d.ApprovedAt, &d.ApprovalReason, &d.SATCheckedAt, &d.SATMessage, &d.Origin, &d.SpotCheckRequired, &d.SpotCheckedBy, &d.SpotCheckedByName, &d.SpotCheckedAt, &d.SpotCheckVerdict, &d.Extemporaneous, &d.AccountingPeriodYear, &d.AccountingPeriodMonth)
+		&d.ApproverID, &d.ApproverName, &d.ApprovedAt, &d.ApprovalReason, &d.SATCheckedAt, &d.SATMessage, &d.Origin, &d.SpotCheckRequired, &d.SpotCheckedBy, &d.SpotCheckedByName, &d.SpotCheckedAt, &d.SpotCheckVerdict, &d.Extemporaneous, &d.AccountingPeriodYear, &d.AccountingPeriodMonth, &d.DuplicateCount)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, shared.ErrNotFound
 	}
@@ -243,14 +244,64 @@ func (r ReconciliationRepo) UpdateDocument(ctx context.Context, d *rec.Document)
 	}
 	return mapErr(err)
 }
+// FindDuplicateContent busca, dentro del mismo tenant, un comprobante ya
+// registrado que sea el mismo que d. El servicio lo marca duplicado (fuera
+// de totales, pero visible con su referencia).
+//
+// Orden de las reglas:
+//  1. UUID manda: mismo cfdi_uuid es el mismo CFDI aunque difieran total,
+//     fecha o RFC (una lectura distinta del mismo XML no es otro gasto).
+//     Con UUID presente no se cae a folio: otro UUID es otro CFDI.
+//  2. Folio: mismo emisor (RFC) + folio + total + fecha.
+//  3. Ticket sin folio ni UUID: mismo issuer_name normalizado + total +
+//     fecha, solo si el nombre no viene vacío y el total es > 0. Ojo: dos
+//     compras legítimas al mismo proveedor, mismo total y mismo día caen
+//     aquí; por eso queda visible como duplicado y no se borra nada, para
+//     que una persona lo revise contra el original.
 func (r ReconciliationRepo) FindDuplicateContent(ctx context.Context, d *rec.Document) (*rec.Document, error) {
-	if d.IssuerRFC == "" || d.TotalCents == 0 || d.IssuedAt == nil || *d.IssuedAt == "" || (d.UUID == "" && d.Folio == "") {
+	if strings.TrimSpace(d.UUID) != "" {
+		return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
+			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado'
+			AND cfdi_uuid<>'' AND lower(cfdi_uuid)=lower($3)
+			ORDER BY created_at, id LIMIT 1`,
+			d.TenantID, d.ID, strings.TrimSpace(d.UUID)))
+	}
+	if d.IssuedAt == nil || *d.IssuedAt == "" || d.TotalCents <= 0 {
+		return nil, shared.ErrNotFound
+	}
+	if strings.TrimSpace(d.Folio) != "" {
+		if d.IssuerRFC == "" {
+			return nil, shared.ErrNotFound
+		}
+		return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
+			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND issuer_rfc=$3
+			AND folio=$4 AND total_cents=$5 AND issued_at=$6
+			ORDER BY created_at, id LIMIT 1`,
+			d.TenantID, d.ID, d.IssuerRFC, d.Folio, d.TotalCents, *d.IssuedAt))
+	}
+	if strings.TrimSpace(d.IssuerName) == "" {
 		return nil, shared.ErrNotFound
 	}
 	return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
-		WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND issuer_rfc=$3 AND total_cents=$4 AND issued_at=$5
-		AND (($6<>'' AND cfdi_uuid=$6) OR ($7<>'' AND folio=$7)) ORDER BY created_at LIMIT 1`,
-		d.TenantID, d.ID, d.IssuerRFC, d.TotalCents, *d.IssuedAt, d.UUID, d.Folio))
+		WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado'
+		AND folio='' AND cfdi_uuid=''
+		AND lower(regexp_replace(trim(issuer_name), '\s+', ' ', 'g'))
+		  = lower(regexp_replace(trim($3), '\s+', ' ', 'g'))
+		AND total_cents=$4 AND issued_at=$5
+		AND (issuer_rfc='' OR $6='' OR issuer_rfc=$6)
+		ORDER BY created_at, id LIMIT 1`,
+		d.TenantID, d.ID, d.IssuerName, d.TotalCents, *d.IssuedAt, d.IssuerRFC))
+}
+
+// CreateFinding persiste un hallazgo en document_findings (migración
+// 000010). Queda preparado y acotado: hoy los hallazgos de la API se
+// calculan al responder (EvaluateFindings) y nadie llama esto todavía;
+// no se afirma persistencia hasta cablearlo en ingestion.
+func (r ReconciliationRepo) CreateFinding(ctx context.Context, tenantID, documentID, batchID string, f rec.Finding) error {
+	_, err := r.Pool.Exec(ctx, `INSERT INTO document_findings(id,tenant_id,document_id,batch_id,code,severity,status,detail)
+		VALUES($1,$2,$3,$4,$5,$6,'abierto',$7)`,
+		security.NewID(), tenantID, documentID, uuidArg(batchID), f.Code, f.Severity, f.Message)
+	return mapErr(err)
 }
 func (r ReconciliationRepo) FindBySHA256(ctx context.Context, tenantID, sha string) (*rec.Document, error) {
 	return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents WHERE tenant_id=$1 AND sha256=$2`, tenantID, sha))

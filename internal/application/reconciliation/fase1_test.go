@@ -55,7 +55,7 @@ func TestParseCFDIPPDYRetenciones(t *testing.T) {
 func TestFinalizeCFDIReceptorPPDDeducible(t *testing.T) {
 	svc := IngestionService{Tenants: fakeTenants{t: &tenant.Tenant{ID: "t1", RFC: "DEM010101AAA", ApprovalLimitCents: 500000}}}
 	d := &rec.Document{TenantID: "t1", Kind: "cfdi", IssuerRFC: "ABC010101AA1", ReceiverRFC: "DEM010101AAA",
-		UUID: "U1", PaymentMethod: "PPD", SubtotalCents: 100000, TaxCents: 16000, RetentionISRCents: 10000, TotalCents: 106000}
+		UUID: "U1", PaymentMethod: "PPD", IssuedAt: strptr("2026-12-01"), SubtotalCents: 100000, TaxCents: 16000, RetentionISRCents: 10000, TotalCents: 106000}
 	if err := svc.finalize(context.Background(), d, false, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +67,13 @@ func TestFinalizeCFDIReceptorPPDDeducible(t *testing.T) {
 	}
 	// Receptor distinto: revisión + no deducible
 	d2 := &rec.Document{TenantID: "t1", Kind: "cfdi", IssuerRFC: "ABC010101AA1", ReceiverRFC: "XAXX010101000",
-		UUID: "U2", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
+		UUID: "U2", IssuedAt: strptr("2026-12-01"), SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
 	_ = svc.finalize(context.Background(), d2, false, "")
 	if d2.Status != "requiere_revision" || d2.Deductible == nil || *d2.Deductible || !strings.Contains(d2.ReviewReason, "no es el de la empresa") {
 		t.Fatalf("receptor distinto: %+v", d2)
 	}
 	// Ticket sin CFDI: no deducible, IVA no acreditable
-	d3 := &rec.Document{TenantID: "t1", Kind: "ticket", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
+	d3 := &rec.Document{TenantID: "t1", Kind: "ticket", IssuedAt: strptr("2026-12-01"), SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
 	_ = svc.finalize(context.Background(), d3, false, "")
 	if d3.Deductible == nil || *d3.Deductible || d3.NonCreditableIVACents != 1600 || d3.CFDIStatus != "no_aplica" {
 		t.Fatalf("ticket sin CFDI: %+v", d3)

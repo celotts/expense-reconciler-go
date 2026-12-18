@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
 <title>Expense Reconciler · Go</title>
-<link rel="stylesheet" href="styles.css?v=20261216-pdf">
+<!-- Sin fuentes externas: pila del sistema en styles.css, CSP font-src 'self'. -->
+<link rel="stylesheet" href="styles.css?v=20261217-periodo-json">
 </head>
 <body>
 <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
@@ -31,7 +32,7 @@
         <label for="login-password">Contraseña</label>
         <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Tu contraseña">
       </div>
-      <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 dígitos"></div>
+      <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste; si no, déjalo vacío)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="Déjalo vacío si no tienes MFA"></div>
       <p class="form-error" id="login-error" role="alert" hidden></p>
       <button class="btn btn--primary btn--block" type="submit" id="login-submit">Entrar</button>
       <div class="demo-box" id="demo-box" hidden>
@@ -123,6 +124,6 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="app.js?v=20261216-pdf" defer></script>
+<script src="app.js?v=20261217-periodo-json" defer></script>
 </body>
 </html>

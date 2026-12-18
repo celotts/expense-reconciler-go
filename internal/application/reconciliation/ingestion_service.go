@@ -40,11 +40,72 @@ func (s IngestionService) audit(ctx context.Context, a Actor, action, summary st
 	}
 }
 
+// extemporaneousReason explica los dos periodos; ejercicioAnterior es
+// error (otro año fiscal), extemporáneo del mismo ejercicio es advertencia
+// que exige aprobación de contador o admin.
+func extemporaneousReason(d *rec.Document, batch *rec.Batch) (reason string, ejercicioAnterior bool) {
+	docY, docM, ok := rec.DocumentPeriod(*d)
+	if !ok || batch == nil {
+		return "", false
+	}
+	docLabel := rec.PeriodLabel(docY, docM)
+	batchLabel := rec.PeriodLabel(batch.PeriodYear, batch.PeriodMonth)
+	if docY < batch.PeriodYear {
+		return fmt.Sprintf("El comprobante es de %s, de un ejercicio anterior al lote de %s: requiere aprobación del contador antes de registrarlo en este lote.", docLabel, batchLabel), true
+	}
+	return fmt.Sprintf("El comprobante es de %s y se está procesando en el lote de %s: llegó extemporáneo y requiere aprobación de contador o administrador.", docLabel, batchLabel), false
+}
+
+// dateIssue: fecha futura, sin fecha (si no viene pendiente de lectura) o
+// fecha inválida dejan el comprobante en requiere_revision.
+func dateIssue(d *rec.Document, pending bool) string {
+	if d.IssuedAt == nil || strings.TrimSpace(*d.IssuedAt) == "" {
+		if pending {
+			return "" // ya queda pendiente por la lectura; no pisar ese motivo
+		}
+		return "Falta la fecha del comprobante: captúrala como está impresa para ubicarlo en su periodo."
+	}
+	issued, err := time.Parse("2006-01-02", strings.TrimSpace(*d.IssuedAt))
+	if err != nil {
+		return fmt.Sprintf("La fecha capturada (%s) no es válida: debe ser AAAA-MM-DD según lo impreso en el comprobante.", strings.TrimSpace(*d.IssuedAt))
+	}
+	now := time.Now()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	if issued.After(today) {
+		return fmt.Sprintf("La fecha del comprobante (%s) es futura: revisa la captura contra el original; un comprobante de fecha futura no debe entrar todavía.", issued.Format("2006-01-02"))
+	}
+	return ""
+}
+
+// findingNote resume el hallazgo grave para la auditoría ("" si no hay).
+func findingNote(d *rec.Document) string {
+	switch {
+	case d.Status == "duplicado":
+		return " Hallazgo: quedó marcado como duplicado y no cuenta en los totales."
+	case d.Extemporaneous && d.ApprovalStatus == "pendiente":
+		return " Hallazgo: extemporáneo, aprobación pendiente de contador o administrador."
+	case d.Extemporaneous:
+		return " Hallazgo: extemporáneo."
+	}
+	return ""
+}
+
 // finalize applies duplicate-content detection and the arithmetic gate.
+// Prioridad de motivos: duplicado > aritmética > RFC receptor > lectura
+// pendiente > total > fecha > extemporáneo sin aprobar > foto > validado.
+// La aprobación extemporánea se marca aunque haya un motivo más grave,
+// para que al corregirlo no entre sin aprobación; el estado y el motivo
+// de revisión conservan el motivo más grave.
 func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending bool, pendingReason string) error {
-	s.applyCustody(ctx, d)
+	batch := s.applyCustody(ctx, d)
 	d.IssuerRFC = rec.NormalizeRFC(d.IssuerRFC)
 	d.ReceiverRFC = rec.NormalizeRFC(d.ReceiverRFC)
+	// Si ya no es extemporáneo y la aprobación pendiente era solo por
+	// extemporáneo, se reevalúa la política (pudo corregirse la fecha).
+	if !d.Extemporaneous && d.ApprovalStatus == "pendiente" && d.ApproverID == "" &&
+		(strings.Contains(d.ApprovalReason, "extemporáneo") || strings.Contains(d.ApprovalReason, "ejercicio anterior")) {
+		d.ApprovalStatus, d.RequiresApproval, d.ApprovalReason = "", false, ""
+	}
 	receiverMismatch := s.applyAccounting(ctx, d)
 	if d.Currency == "" {
 		d.Currency = "MXN"
@@ -52,6 +113,22 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 	if d.SubtotalCents == 0 && d.TaxCents == 0 && d.DiscountCents == 0 && d.TotalCents != 0 && !pending {
 		d.SubtotalCents = d.TotalCents
 	}
+	// Extemporáneo: nunca auto-aprueba por política. Solo se conserva una
+	// aprobación ya dada por contador/admin (ApproverID presente); editar
+	// el comprobante no reabre esa aprobación.
+	extempReason := ""
+	if d.Extemporaneous {
+		extempReason, _ = extemporaneousReason(d, batch)
+		d.RequiresApproval = true
+		if !(d.ApprovalStatus == "aprobado" && d.ApproverID != "") {
+			d.ApprovalStatus = "pendiente"
+			d.ApproverID, d.ApproverName, d.ApprovedAt = "", "", nil
+			if extempReason != "" {
+				d.ApprovalReason = extempReason
+			}
+		}
+	}
+	defer func() { d.Findings = rec.EvaluateFindings(*d, batch, time.Now()) }()
 	if s.Repo != nil {
 		if dup, err := s.Repo.FindDuplicateContent(ctx, d); err == nil && dup != nil {
 			d.Status = "duplicado"
@@ -78,6 +155,16 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 	if d.TotalCents <= 0 {
 		d.Status = "requiere_revision"
 		d.ReviewReason = "Falta capturar el total del comprobante."
+		return nil
+	}
+	if reason := dateIssue(d, pending); reason != "" {
+		d.Status = "requiere_revision"
+		d.ReviewReason = reason
+		return nil
+	}
+	if d.Extemporaneous && d.ApprovalStatus == "pendiente" {
+		d.Status = "requiere_revision"
+		d.ReviewReason = extempReason
 		return nil
 	}
 	if d.Origin == "foto" && d.ExtractionStatus == "completada" {
@@ -172,8 +259,24 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
+		return nil, err
+	}
 	if d.CreatedBy != "" && d.CreatedBy == a.ID {
 		return nil, shared.Validation("no puedes aprobar un gasto que tú mismo capturaste; lo aprueba otra persona con rol contador o admin")
+	}
+	// Extemporáneo se recalcula contra el lote, no se confía solo en la
+	// bandera guardada.
+	batch, _ := s.Repo.GetBatch(ctx, a.TenantID, d.BatchID)
+	extemp := d.Extemporaneous || rec.IsExtemporaneous(*d, batch)
+	if extemp && a.Role == "aprobador" {
+		return nil, shared.Validation("un comprobante extemporáneo solo lo aprueba o rechaza contador o administrador, no el rol aprobador")
+	}
+	if extemp && decision == "aprobado" && strings.TrimSpace(reason) == "" {
+		return nil, shared.Validation("escribe el motivo para aprobar un comprobante extemporáneo: por qué se registra en este lote")
+	}
+	if decision == "rechazado" && d.Status == "conciliado" {
+		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de rechazarlo")
 	}
 	now := time.Now()
 	d.ApprovalStatus = decision
@@ -185,6 +288,18 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	} else if decision == "aprobado" {
 		d.ApprovalReason = "Aprobado por " + a.Name + "."
 	}
+	if decision == "aprobado" && extemp && d.Status == "requiere_revision" &&
+		(strings.Contains(d.ReviewReason, "extemporáneo") || strings.Contains(d.ReviewReason, "ejercicio anterior")) {
+		// El único motivo de revisión era el extemporáneo ya autorizado.
+		d.Status = "validado"
+		d.ReviewReason = ""
+	}
+	if decision == "rechazado" && d.Status != "duplicado" {
+		d.Status = "requiere_revision"
+		d.ReviewReason = "Rechazado por " + a.Name + ": " + strings.TrimSpace(reason)
+	}
+	d.Extemporaneous = extemp
+	d.Findings = rec.EvaluateFindings(*d, batch, time.Now())
 	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
 		return nil, err
 	}
@@ -229,7 +344,7 @@ func (s IngestionService) ensureBatchOpen(ctx context.Context, tenantID, batchID
 	if b.Status == "cerrado" {
 		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
 	}
-	return nil
+	return ensureAccountingPeriodOpen(ctx, s.Repo, tenantID, b.PeriodYear, b.PeriodMonth)
 }
 
 func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Document) (*rec.Document, error) {
@@ -258,7 +373,7 @@ func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Docu
 	if err := s.Repo.CreateDocument(ctx, d); err != nil {
 		return nil, err
 	}
-	s.audit(ctx, a, "comprobante_capturado", fmt.Sprintf("%s capturó un comprobante de %s (%s) con estado %s.", a.Name, shared.Cents(d.TotalCents), labelDoc(d), d.Status))
+	s.audit(ctx, a, "comprobante_capturado", fmt.Sprintf("%s capturó un comprobante de %s (%s) con estado %s.%s", a.Name, shared.Cents(d.TotalCents), labelDoc(d), d.Status, findingNote(d)))
 	return s.Repo.GetDocument(ctx, a.TenantID, d.ID)
 }
 
@@ -319,7 +434,7 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
 		return nil, err
 	}
-	s.audit(ctx, a, "comprobante_corregido", fmt.Sprintf("%s corrigió/clasificó el comprobante %s; estado %s, total %s, cuenta %s, centro de costo %s, deducible %v, IVA acreditable %s, no acreditable %s, CFDI %s.", a.Name, labelDoc(d), d.Status, shared.Cents(d.TotalCents), d.AccountingAccount, d.CostCenter, d.Deductible != nil && *d.Deductible, shared.Cents(d.CreditableIVACents), shared.Cents(d.NonCreditableIVACents), d.CFDIStatus))
+	s.audit(ctx, a, "comprobante_corregido", fmt.Sprintf("%s corrigió/clasificó el comprobante %s; estado %s, total %s, cuenta %s, centro de costo %s, deducible %v, IVA acreditable %s, no acreditable %s, CFDI %s.%s", a.Name, labelDoc(d), d.Status, shared.Cents(d.TotalCents), d.AccountingAccount, d.CostCenter, d.Deductible != nil && *d.Deductible, shared.Cents(d.CreditableIVACents), shared.Cents(d.NonCreditableIVACents), d.CFDIStatus, findingNote(d)))
 	return s.Repo.GetDocument(ctx, a.TenantID, d.ID)
 }
 
@@ -342,6 +457,9 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 	}
 	if existing.Status == "conciliado" {
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de volver a leerlo")
+	}
+	if err := s.ensureBatchOpen(ctx, a.TenantID, existing.BatchID); err != nil {
+		return nil, err
 	}
 	if existing.StoragePath == "" {
 		return nil, shared.Validation("este comprobante no tiene archivo original guardado; captura o corrige sus datos a mano")
@@ -462,7 +580,7 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 	if saved.ReviewReason != "" {
 		msg += " Motivo de revisión: " + saved.ReviewReason
 	}
-	s.audit(ctx, a, "comprobante_releido", fmt.Sprintf("%s volvió a leer el comprobante %s desde su original intacto; quedó con estado %s y total %s.", a.Name, labelDoc(saved), saved.Status, shared.Cents(saved.TotalCents)))
+	s.audit(ctx, a, "comprobante_releido", fmt.Sprintf("%s volvió a leer el comprobante %s desde su original intacto; quedó con estado %s y total %s.%s", a.Name, labelDoc(saved), saved.Status, shared.Cents(saved.TotalCents), findingNote(saved)))
 	return &ReprocessResult{Document: saved, Updated: true, Message: msg}, nil
 }
 
@@ -528,6 +646,21 @@ func (s IngestionService) Upload(ctx context.Context, a Actor, batchID string, f
 		doc, err := s.uploadOne(ctx, a, batchID, files[i])
 		return UploadResult{Document: doc, Err: err}
 	})
+	extemp, duplicados := 0, 0
+	for _, r := range results {
+		if r.Document == nil {
+			continue
+		}
+		if r.Document.Extemporaneous {
+			extemp++
+		}
+		if r.Document.Status == "duplicado" {
+			duplicados++
+		}
+	}
+	if extemp > 0 || duplicados > 0 {
+		s.audit(ctx, a, "comprobantes_hallazgos", fmt.Sprintf("%s subió %d archivo(s): %d extemporáneo(s) y %d duplicado(s) requieren atención.", a.Name, len(files), extemp, duplicados))
+	}
 	return results, nil
 }
 
@@ -603,7 +736,7 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID string
 	if s.SATEnabled && d.UUID != "" {
 		_, _ = s.VerifySAT(ctx, a, d.ID)
 	}
-	s.audit(ctx, a, "comprobante_subido", fmt.Sprintf("%s subió %s (%s) y quedó con estado %s. El original se guardó sin cambios.", a.Name, d.FileName, labelDoc(d), d.Status))
+	s.audit(ctx, a, "comprobante_subido", fmt.Sprintf("%s subió %s (%s) y quedó con estado %s. El original se guardó sin cambios.%s", a.Name, d.FileName, labelDoc(d), d.Status, findingNote(d)))
 	return s.Repo.GetDocument(ctx, a.TenantID, d.ID)
 }
 
@@ -1135,6 +1268,9 @@ func normalizePDFDate(s string) string {
 func (s IngestionService) VerifySAT(ctx context.Context, a Actor, id string) (*rec.Document, error) {
 	d, err := s.Repo.GetDocument(ctx, a.TenantID, id)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
 	if d.UUID == "" {

@@ -42,6 +42,7 @@ type App struct {
 	batchSvc apprec.BatchService
 	ingest   apprec.IngestionService
 	matching apprec.MatchingService
+	periodSvc apprec.PeriodService
 }
 
 func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
@@ -71,6 +72,7 @@ func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
 		return r.Status, r.Message, e
 	}}
 	app.matching = apprec.MatchingService{Repo: repo, Audit: auditFn}
+	app.periodSvc = apprec.PeriodService{Repo: repo, Audit: auditFn}
 	app.Handler = app.routes(jwt, store, auditFn)
 	return app
 }
@@ -105,6 +107,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		Audit: a.audit, AuditFn: auditFn,
 	}
 	actH := handlers.ActivationHandler{Config: a.Config, Auth: authH}
+	periodH := handlers.PeriodHandler{Service: a.periodSvc}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
 
 	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, jti string) bool {
@@ -132,7 +135,8 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	protect := func(roles []string, h http.HandlerFunc) http.Handler {
 		var handler http.Handler = h
 		if len(roles) > 0 {
-			handler = middleware.RequireRole(roles...)(handler)
+			// Cada 403 por rol queda en la auditoría de la empresa del actor.
+			handler = middleware.RequireRoleAudited(roles, auditFn)(handler)
 		}
 		return auth.Handler(handler)
 	}
@@ -208,6 +212,17 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
 	mux.Handle("GET /api/export", protect(contador, matchH.ExportFile))
 
+	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
+	mux.Handle("POST /api/accounting-periods", protect(contador, periodH.Open))
+	mux.Handle("POST /api/accounting-periods/annual-close", protect(contador, periodH.AnnualClose))
+	mux.Handle("GET /api/accounting-periods/{id}", protect(all, periodH.Report))
+	mux.Handle("POST /api/accounting-periods/{id}/review", protect(contador, periodH.Review))
+	mux.Handle("POST /api/accounting-periods/{id}/close", protect(contador, periodH.Close))
+	mux.Handle("POST /api/accounting-periods/{id}/reopen", protect(contador, periodH.Reopen))
+	mux.Handle("POST /api/documents/{id}/reversal", protect(contador, periodH.CreateReversal))
+	mux.Handle("GET /api/period-adjustments", protect(all, periodH.ListAdjustments))
+	mux.Handle("POST /api/period-adjustments/{id}/approval", protect(contador, periodH.DecideReversal))
+
 	// Static front (embedded web/static), SPA fallback to index.html.
 	staticFS, _ := fs.Sub(web.Static, "static")
 	fileServer := http.FileServer(http.FS(staticFS))
@@ -243,7 +258,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		}
 		general.Handler(mux).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
 	})
-	return middleware.SecurityHeaders(withIP, a.Config.TrustProxy)
+	return middleware.SecurityHeaders(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP)), a.Config.TrustProxy)
 }
 
 func (a *App) Server() *http.Server {

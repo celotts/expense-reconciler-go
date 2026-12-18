@@ -107,3 +107,20 @@ type CreateUserRequest struct {
 	Password string `json:"password"`
 	Role     string `json:"role"`
 }
+
+type PeriodRequest struct {
+	PeriodYear  int `json:"period_year"`
+	PeriodMonth int `json:"period_month"`
+}
+type AnnualCloseRequest struct {
+	Year   int    `json:"year"`
+	Reason string `json:"reason"`
+}
+type ReversalRequest struct {
+	TargetYear           int    `json:"target_year"`
+	TargetMonth          int    `json:"target_month"`
+	AmountCents          int64  `json:"amount_cents"`
+	IVACents             int64  `json:"iva_cents"`
+	Reason               string `json:"reason"`
+	OriginalAdjustmentID string `json:"original_adjustment_id"`
+}

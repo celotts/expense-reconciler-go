@@ -65,7 +65,14 @@ type Document struct {
 	Extemporaneous        bool       `json:"extemporaneous"`
 	AccountingPeriodYear  int        `json:"accounting_period_year"`
 	AccountingPeriodMonth int        `json:"accounting_period_month"`
-	CreatedAt             time.Time  `json:"created_at"`
+	// No persistidos: duplicate_count (duplicados ligados a este original,
+	// mismo tenant), hallazgos calculados al leer y datos del lote.
+	DuplicateCount   int       `json:"duplicate_count"`
+	Findings         []Finding `json:"findings,omitempty"`
+	BatchFolio       string    `json:"batch_folio,omitempty"`
+	BatchPeriodYear  int       `json:"batch_period_year,omitempty"`
+	BatchPeriodMonth int       `json:"batch_period_month,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
 }
 
 func ValidKind(k string) bool {

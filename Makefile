@@ -62,11 +62,13 @@ restore: .env
 	@test -n "$(FILE)" || (echo "Uso: make restore FILE=backups/gastos-AAAAMMDD-HHMMSS.sql" && exit 1)
 	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} < $(FILE)
 
-# Solo desarrollo: borra tickets, movimientos, conciliaciones y auditoría.
-# Conserva empresa, usuarios, contraseñas, fuentes y lotes.
+# Solo desarrollo: borra tickets/documentos y lo que solo existe por ellos:
+# conciliaciones, movimientos, hallazgos (000010) y reversos (000011).
+# Lista explícita sin CASCADE para no llevarse lotes, periodos ni saldos.
+# Conserva empresa, usuarios, contraseñas, fuentes, lotes, periodos y saldos.
 limpiar-tickets: .env
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE matches, bank_transactions, documents;"
-	@echo "Tickets limpios. Conservé usuarios, fuentes y lotes."
+	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE period_adjustments, document_findings, matches, bank_transactions, documents;"
+	@echo "Tickets limpios. Conservé empresa, usuarios, fuentes, lotes, periodos y saldos."
 
 # Solo desarrollo: deja la operación vacía para repetir el ejercicio.
 # Conserva empresa, usuarios y contraseñas.

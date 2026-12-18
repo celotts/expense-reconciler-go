@@ -21,7 +21,7 @@ const store = {
   clear() { ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k)); },
 };
 
-const docFilters = { status: "", q: "", sort: "escaneo", dir: 1 };
+const docFilters = { status: "", q: "", sort: "escaneo", dir: 1, dupView: false, dupOf: "" };
 const state = {
   view: "panel",
   batches: [],
@@ -89,6 +89,184 @@ function badge(status) {
   const [label, tone] = STATUS[status] || [String(status || "—").replace(/_/g, " "), "neutral"];
   return `<span class="badge badge--${tone}">${esc(label)}</span>`;
 }
+/* Hallazgos: la decisión es del backend (findings[]). El front solo los
+   pinta; nunca calcula extemporáneo comparando fechas. Si findings no
+   viene (backend viejo), se arma el aviso con los campos de siempre. */
+const HALLAZGO_LABEL = { EXTEMPORANEO: "Extemporáneo", EJERCICIO_ANTERIOR: "Ejercicio anterior", DUPLICADO: "Duplicado" };
+function hallazgosDe(d) {
+  if (!d) return [];
+  if (Array.isArray(d.findings)) return d.findings.filter(Boolean);
+  const out = [];
+  if (d.extemporaneous) out.push({ code: "EXTEMPORANEO", severity: "advertencia",
+    message: "Este comprobante es de otro periodo" + (d.accounting_period_year ? " (pertenece a " + periodo({ period_year: d.accounting_period_year, period_month: d.accounting_period_month }) + ")" : "") + ".",
+    action: "Queda esperando la aprobación del contador." });
+  if (d.status === "duplicado" || d.duplicate_of) out.push({ code: "DUPLICADO", severity: "error",
+    message: "Este comprobante ya estaba subido; es un duplicado y no suma en los totales.",
+    action: "Revisa el comprobante original antes de conciliar.", duplicate_of: d.duplicate_of || null });
+  return out;
+}
+const hallazgoCodigo = (f) => String((f && f.code) || "").toUpperCase();
+const tieneHallazgo = (d, codes) => hallazgosDe(d).some((f) => codes.includes(hallazgoCodigo(f)));
+const esExtemporaneo = (d) => tieneHallazgo(d, ["EXTEMPORANEO", "EJERCICIO_ANTERIOR"]);
+const esDuplicadoHallazgo = (d) => tieneHallazgo(d, ["DUPLICADO"]) || d.status === "duplicado";
+/* Duplicado definido por el backend: sale de la tabla principal y vive en
+   la vista "Ver duplicados". Un posible duplicado en revisión (hallazgo sin
+   status duplicado ni duplicate_of) se queda en la principal para decidir. */
+const esDuplicadoDefinido = (d) => d.status === "duplicado" || !!d.duplicate_of;
+function periodoHallazgo(v) {
+  if (v == null || v === "") return "";
+  if (typeof v === "object") return periodo({ period_year: v.year || v.period_year, period_month: v.month || v.period_month });
+  const m = String(v).match(/^(\d{4})-(\d{2})(?:-(\d{2}))?/);
+  if (m) return m[3] ? fmtDate(v) : periodo({ period_year: Number(m[1]), period_month: Number(m[2]) });
+  return String(v);
+}
+function hallazgoTono(f) {
+  const sev = String((f && f.severity) || "").toLowerCase();
+  return sev === "error" ? "bad" : (sev === "advertencia" || sev === "warning" || sev === "warn") ? "warn" : "info";
+}
+function hallazgoLabel(f) {
+  return HALLAZGO_LABEL[hallazgoCodigo(f)] || String((f && f.code) || "Aviso").replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase());
+}
+/* Hallazgos únicos y ordenados por prioridad de lectura: primero lo que
+   decide (duplicado no cuenta), después el periodo. El backend puede
+   mandar el mismo código en status y en findings[]; la presentación lo
+   muestra una sola vez. */
+const HALLAZGO_PRIORIDAD = { DUPLICADO: 0, CFDI_CANCELADO: 1, EJERCICIO_ANTERIOR: 2, EXTEMPORANEO: 3 };
+function hallazgosOrdenados(d) {
+  const vistos = new Set(), out = [];
+  for (const f of hallazgosDe(d)) {
+    const code = hallazgoCodigo(f) || hallazgoLabel(f);
+    if (vistos.has(code)) continue;
+    vistos.add(code); out.push(f);
+  }
+  return out.sort((a, b) => (HALLAZGO_PRIORIDAD[hallazgoCodigo(a)] ?? 9) - (HALLAZGO_PRIORIDAD[hallazgoCodigo(b)] ?? 9));
+}
+/* Bloque completo de avisos: solo para detalle y modal, nunca inline en
+   una fila de tabla (ocupaba la fila y competía con el total/acción). */
+function hallazgoHtml(d) {
+  const list = hallazgosOrdenados(d);
+  if (!list.length) return "";
+  return `<div class="hallazgos" role="status">${list.map((f) => {
+    const docP = periodoHallazgo(f.document_period), procP = periodoHallazgo(f.processing_period);
+    const dupP = periodoHallazgo(f.duplicate_period);
+    return `<div class="hallazgo hallazgo--${hallazgoTono(f)}">
+      <span class="badge badge--${hallazgoTono(f)}">${esc(hallazgoLabel(f))}</span>
+      ${f.message ? `<p>${esc(f.message)}</p>` : ""}
+      ${docP || procP ? `<p class="small">Periodo del ticket: <strong>${esc(docP || "—")}</strong> · Se está procesando en: <strong>${esc(procP || "—")}</strong></p>` : ""}
+      ${f.duplicate_batch_folio || dupP ? `<p class="small">El original está en el lote <strong>${esc(f.duplicate_batch_folio || "—")}</strong>${dupP ? ` (${esc(dupP)})` : ""}.</p>` : ""}
+      ${f.action ? `<p class="small"><strong>Qué hacer:</strong> ${esc(f.action)}</p>` : ""}
+    </div>`;
+  }).join("")}</div>`;
+}
+/* Badges cortos de fila: únicos y sin repetir el estado ya pintado.
+   Si el estado ya dice Duplicado, el hallazgo Duplicado no se repite;
+   Extemporáneo sí aporta como marca secundaria compacta. */
+function hallazgoBadgesHtml(d) {
+  const estado = String((d && d.status) || "").toUpperCase();
+  return hallazgosOrdenados(d)
+    .filter((f) => ["EXTEMPORANEO", "EJERCICIO_ANTERIOR", "DUPLICADO"].includes(hallazgoCodigo(f)))
+    .filter((f) => hallazgoCodigo(f) !== estado)
+    .map((f) => `<br><span class="badge badge--${hallazgoTono(f)}">${esc(hallazgoLabel(f))}</span>`).join("");
+}
+/* Estado compacto de fila: máximo dos marcas. Principal = estado (o
+   Posible duplicado si solo hay hallazgo sin definir); secundaria =
+   extemporáneo, o aprobación pendiente, o no deducible, en ese orden.
+   El resto (aprobación, deducible, motivo largo) vive en el modal/detalle,
+   no apilado en la tabla. */
+function estadoCompactoHtml(d) {
+  const posibleDup = tieneHallazgo(d, ["DUPLICADO"]) && !esDuplicadoDefinido(d);
+  const principal = posibleDup
+    ? `<span class="badge badge--warn">Posible duplicado</span>`
+    : badge(d.status);
+  let secundaria = "";
+  if (d.status !== "duplicado" && esExtemporaneo(d)) {
+    const f = hallazgosOrdenados(d).find((x) => ["EXTEMPORANEO","EJERCICIO_ANTERIOR"].includes(hallazgoCodigo(x)));
+    if (f) secundaria = `<br><span class="badge badge--${hallazgoTono(f)}">${esc(hallazgoLabel(f))}</span>`;
+  } else if (d.approval_status === "pendiente" && d.status !== "pendiente") {
+    secundaria = `<br>${badge("pendiente")}`;
+  } else if (d.deductible === false) {
+    secundaria = `<br><span class="badge badge--neutral">No deducible</span>`;
+  } else if (d.missing_complement) {
+    secundaria = `<br><span class="badge badge--warn">Falta complemento PPD</span>`;
+  }
+  return principal + secundaria;
+}
+/* Conciliar: espejo de presentación de la regla del API (matching_service):
+   duplicado, requiere_revision y extemporáneo con aprobación pendiente no
+   se concilian. El API sigue decidiendo y rechazando si algo cambia. */
+function bloqueadoParaConciliar(d) {
+  return d.status === "duplicado" || d.status === "requiere_revision" ||
+    (esExtemporaneo(d) && d.approval_status === "pendiente");
+}
+function motivoCortoRevision(d) {
+  const txt = String(d.review_reason || "").trim() ||
+    String((hallazgosOrdenados(d)[0] || {}).message || "").trim() ||
+    (d.approval_status === "pendiente" ? "Aprobación pendiente del contador." : "");
+  return txt.length > 140 ? txt.slice(0, 137).trimEnd() + "…" : txt;
+}
+/* Registro para el modal: la fila solo lleva el botón; el comentario
+   completo vive en el modal. Clave por id, se refresca en cada render. */
+const hallazgosRegistro = new Map();
+function hallazgosBotonHtml(d, originalNombre, etiqueta) {
+  const n = hallazgosOrdenados(d).length;
+  const extra = !!(d.review_reason || d.approval_status === "pendiente" || d.deductible === false);
+  if (!n && !extra) return "";
+  hallazgosRegistro.set(String(d.id), { doc: d, originalNombre: originalNombre || "" });
+  return `<button class="btn btn--ghost btn--sm hallazgos-btn" type="button" data-hallazgos="${esc(d.id)}" aria-haspopup="dialog" aria-label="Ver ${n} hallazgo(s) de ${esc(d.file_name || d.issuer_name || "este comprobante")}">${etiqueta ? esc(etiqueta) + (n ? ` (${n})` : "") : (n ? `Ver hallazgos (${n})` : "Ver qué revisar")}</button>`;
+}
+function abrirHallazgosModal(d, originalNombre, trigger) {
+  const list = hallazgosOrdenados(d);
+  if (!list.length && !d.review_reason && d.approval_status !== "pendiente" && d.deductible !== false) return;
+  const dup = esDuplicadoDefinido(d);
+  const dupOf = d.duplicate_of || (list.find((f) => f.duplicate_of) || {}).duplicate_of || null;
+  const dlg = document.createElement("dialog");
+  dlg.className = "hallazgos-dialog";
+  dlg.setAttribute("aria-labelledby", "hallazgos-titulo");
+  dlg.innerHTML = `<div class="dialog-box">
+    <h2 id="hallazgos-titulo">Hallazgos del comprobante</h2>
+    <p class="muted small"><strong>${esc(d.file_name || d.issuer_name || "Comprobante")}</strong>${d.issuer_name && d.file_name ? ` · ${esc(d.issuer_name)}` : ""}${d.total_cents != null ? ` · ${money(d.total_cents)}` : ""}</p>
+    ${dup ? `<p class="hallazgos-principal"><strong>Duplicado: no cuenta en los totales.</strong>${originalNombre ? ` Es duplicado de <strong>${esc(originalNombre)}</strong>.` : " Revisa el comprobante original."}</p>` : ""}
+    ${hallazgoHtml(d)}
+    <dl class="hallazgos-extra">
+      ${d.approval_status ? `<dt>Aprobación</dt><dd>${badge(d.approval_status)}</dd>` : ""}
+      <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
+      ${d.review_reason ? `<dt>Motivo</dt><dd>${esc(d.review_reason)}</dd>` : ""}
+      ${d.accounting_account ? `<dt>Cuenta</dt><dd>${esc(d.accounting_account)}${d.cost_center ? " · " + esc(d.cost_center) : ""}</dd>` : ""}
+    </dl>
+    <div class="dialog-actions">
+      ${dupOf ? `<button class="btn btn--ghost" type="button" data-hallazgos-original="${esc(dupOf)}">Ver original</button>` : ""}
+      <button class="btn btn--ghost" type="button" data-hallazgos-detalle="${esc(d.id)}">Ver y corregir</button>
+      <button class="btn btn--primary" type="button" data-hallazgos-cerrar>Cerrar</button>
+    </div>
+  </div>`;
+  document.body.appendChild(dlg);
+  const cerrar = () => { if (dlg.open) dlg.close(); };
+  dlg.querySelector("[data-hallazgos-cerrar]").addEventListener("click", cerrar);
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) cerrar(); });
+  dlg.addEventListener("close", () => { dlg.remove(); if (trigger && trigger.isConnected) trigger.focus(); });
+  const irADetalle = (docId) => {
+    cerrar();
+    if (document.querySelector("#doc-detalle")) { showDocument(docId); return; }
+    go("comprobantes");
+    let intentos = 0;
+    const t = setInterval(() => {
+      intentos++;
+      if (document.querySelector("#doc-detalle")) { clearInterval(t); showDocument(docId); }
+      else if (intentos > 40) clearInterval(t);
+    }, 150);
+  };
+  const btnOriginal = dlg.querySelector("[data-hallazgos-original]");
+  if (btnOriginal) btnOriginal.addEventListener("click", () => irADetalle(btnOriginal.dataset.hallazgosOriginal));
+  dlg.querySelector("[data-hallazgos-detalle]").addEventListener("click", () => irADetalle(d.id));
+  dlg.showModal();
+  dlg.querySelector("[data-hallazgos-cerrar]").focus();
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest ? e.target.closest("[data-hallazgos]") : null;
+  if (!b) return;
+  const item = hallazgosRegistro.get(String(b.dataset.hallazgos));
+  if (item) abrirHallazgosModal(item.doc, item.originalNombre, b);
+});
 function role() { return String((store.user || {}).role || "").toLowerCase(); }
 const isAdmin = () => role() === "admin" || role() === "administrador";
 const canCloseExport = () => isAdmin() || role() === "contador";
@@ -162,9 +340,12 @@ async function api(path, opts = {}, attempts = 0, refreshed = false) {
   const headers = Object.assign({}, opts.headers || {});
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
   let body = opts.body;
-  if (body && !(body instanceof FormData) && typeof body !== "string") {
-    headers["Content-Type"] = "application/json";
-    body = JSON.stringify(body);
+  if (body && !(body instanceof FormData)) {
+    /* Todo cuerpo de esta API es JSON (las subidas van por apiUpload).
+       Si el llamador ya trae el texto JSON, igual hay que declarar el
+       Content-Type: sin él fetch manda text/plain y el API responde 415. */
+    if (!headers["Content-Type"] && !headers["content-type"]) headers["Content-Type"] = "application/json";
+    if (typeof body !== "string") body = JSON.stringify(body);
   }
   lastServerActivity = Date.now();
   const res = await fetch(path, { method: opts.method || "GET", headers, body });
@@ -472,6 +653,7 @@ const NAV = [
     { id: "comprobantes", label: "Comprobantes", icon: "▤" },
     { id: "movimientos", label: "Movimientos", icon: "⇅" },
     { id: "conciliacion", label: "Conciliación", icon: "✓" },
+    { id: "cierres", label: "Cierre de conciliación", icon: "▣" },
   ] },
   { group: "Administración", items: [
     { id: "fuentes", label: "Fuentes de fondos", icon: "◎" },
@@ -486,6 +668,7 @@ const TITLES = {
   comprobantes: ["Comprobantes", "CFDI y tickets: el original se guarda intacto junto a sus datos."],
   movimientos: ["Movimientos", "Cargos y abonos del banco o la caja."],
   conciliacion: ["Conciliación", "Empareja comprobantes con movimientos y deja la diferencia explicada."],
+  cierres: ["Cierre de conciliación", "Cierra el proceso de conciliación del mes en orden, arrastra saldos de control y corrige errores con reverso trazable. No es contabilidad general: la entrega limpia va al contador o sistema contable externo."],
   fuentes: ["Fuentes de fondos", "Bancos, tarjetas y caja chica de donde sale el dinero."],
   usuarios: ["Usuarios", "Quién puede entrar y con qué rol."],
   sesiones: ["Sesiones", "Dispositivos con sesión abierta en tu cuenta."],
@@ -528,7 +711,7 @@ function go(view) {
   renderNav();
   if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
   ({ panel: viewDashboard, lotes: viewBatches, comprobantes: viewDocuments,
-     movimientos: viewTransactions, conciliacion: viewReconciliation, fuentes: viewSources,
+     movimientos: viewTransactions, conciliacion: viewReconciliation, cierres: viewPeriods, fuentes: viewSources,
      usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit }[view] || viewDashboard)();
 }
 
@@ -554,12 +737,13 @@ async function viewDashboard() {
         <article class="metric metric--click ${Number(d.requiere_revision) ? "metric--warn" : ""}" data-detail="comprobantes:requiere_revision" tabindex="0" role="button" aria-label="Ver comprobantes que requieren revisión"><p class="metric__label">Requiere revisión</p>
           <p class="metric__value">${esc(d.requiere_revision ?? 0)}</p><p class="metric__note">Datos por corregir antes de conciliar</p></article>
         <article class="metric metric--click ${Number(d.duplicados) ? "metric--bad" : ""}" data-detail="comprobantes:duplicado" tabindex="0" role="button" aria-label="Ver comprobantes duplicados"><p class="metric__label">Duplicados</p>
-          <p class="metric__value">${esc(d.duplicados ?? 0)}</p><p class="metric__note">Posibles comprobantes repetidos</p></article>
+          <p class="metric__value">${esc(d.duplicados ?? 0)}</p><p class="metric__note">Repetidos que no suman; míralos aparte</p></article>
         <article class="metric metric--click ${Number(d.aprobacion_pendiente) ? "metric--warn" : ""}" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver aprobaciones pendientes"><p class="metric__label">Aprobación pendiente</p>
           <p class="metric__value">${esc(d.aprobacion_pendiente ?? 0)}</p><p class="metric__note">${Number(d.falta_complemento) ? esc(d.falta_complemento) + " CFDI PPD sin complemento de pago" : "Sin complementos PPD faltantes"}</p></article>
         <article class="metric metric--click" data-detail="lotes" tabindex="0" role="button" aria-label="Ver lotes"><p class="metric__label">Lotes abiertos</p>
           <p class="metric__value">${esc(d.lotes_abiertos ?? 0)}</p><p class="metric__note">Periodos aún sin cerrar</p></article>
       </section>
+      <p class="muted small">Toca una tarjeta para ir directo a lo que falta: primero <strong>Requiere revisión</strong> y <strong>Aprobación pendiente</strong>, después conciliar.</p>
       <section class="card"><h2>Totales</h2>
         <div class="totales">
           <div class="total total--click" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver comprobantes"><p class="total__label">Total comprobantes</p><p class="total__value">${money(d.total_comprobantes_cents)}</p></div>
@@ -587,7 +771,7 @@ async function viewDashboard() {
     $$("[data-detail]").forEach((el) => {
       const open = () => {
         const [view, status] = el.dataset.detail.split(":");
-        if (view === "comprobantes") docFilters.status = status || "";
+        if (view === "comprobantes") { docFilters.dupView = status === "duplicado"; docFilters.dupOf = ""; docFilters.status = docFilters.dupView ? "" : (status || ""); }
         go(view);
       };
       el.addEventListener("click", open);
@@ -605,6 +789,7 @@ async function viewBatches() {
     const detail = state.batchDetailId ? batches.find((b) => String(b.id) === String(state.batchDetailId)) : null;
     vistaEl().innerHTML = `
       ${canCloseExport() ? `<section class="card"><h2>Crear lote</h2>
+        <p class="muted">Un lote agrupa los comprobantes y movimientos de <strong>un mes y una fuente</strong> (banco, tarjeta o caja chica). Primero crea el lote; después sube comprobantes e importa movimientos en ese lote.</p>
         <form id="form-lote"><div class="grid-3">
           <div class="field"><label for="lote-mes">Mes del periodo</label>
             <select id="lote-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
@@ -617,11 +802,11 @@ async function viewBatches() {
             </select>
             ${sources.length ? "" : `<span class="hint">Primero crea una fuente en «Fuentes de fondos».</span>`}</div>
           <div class="field"><label for="lote-esperado">Total esperado (MXN, opcional)</label>
-            <input id="lote-esperado" name="expected" inputmode="decimal" placeholder="0.00"></div>
+            <input id="lote-esperado" name="expected" inputmode="decimal" placeholder="0.00"><span class="hint">Opcional: cuánto esperas comprobar en el mes, para ver la diferencia.</span></div>
           <div class="field"><label for="lote-saldo-inicial">Saldo inicial del periodo (MXN, opcional)</label>
-            <input id="lote-saldo-inicial" name="opening" inputmode="decimal" placeholder="Si vacío, el de la fuente"></div>
+            <input id="lote-saldo-inicial" name="opening" inputmode="decimal" placeholder="Si vacío, el de la fuente"><span class="hint">Opcional: saldo con el que abre el mes en esa fuente.</span></div>
           <div class="field"><label for="lote-saldo-estado">Saldo final del estado de cuenta (MXN, opcional)</label>
-            <input id="lote-saldo-estado" name="statement" inputmode="decimal" placeholder="Para el cuadre formal"></div>
+            <input id="lote-saldo-estado" name="statement" inputmode="decimal" placeholder="Para el cuadre formal"><span class="hint">Opcional: saldo que dice el banco al fin de mes, para cuadrar contra el calculado.</span></div>
         </div>
         <p class="form-error" id="lote-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Crear lote</button></form></section>` : ""}
@@ -640,9 +825,9 @@ async function viewBatches() {
             <td data-label="Diferencia" class="num ${Number(b.difference_cents) ? "neg" : "pos"}">${money(b.difference_cents)}</td>
             <td data-label="Acciones" class="cell-actions">
               <button class="btn btn--ghost btn--sm" type="button" data-batch-detail="${esc(b.id)}">Ver detalle</button>
-              <button class="btn btn--ghost btn--sm" type="button" data-batch-use="${esc(b.id)}">Trabajar aquí</button>
+              <button class="btn btn--ghost btn--sm" type="button" data-batch-use="${esc(b.id)}">Trabajar en este lote</button>
             </td></tr>`).join("")}</tbody></table></div>`
-        : emptyState("Aún no hay lotes", "Crea el lote de este mes para agrupar comprobantes y movimientos.")}
+        : emptyState("Aún no hay lotes", canCloseExport() ? "Crea arriba el lote de este mes para agrupar comprobantes y movimientos." : "Pide al contador o administrador que cree el lote de este mes.")}
       </section>
       <div id="lote-detalle">${detail ? batchDetailHtml(detail) : ""}</div>`;
     const form = $("#form-lote");
@@ -675,7 +860,7 @@ async function viewBatches() {
       } catch (err) { toast(err.message, true); }
     }));
     $$("[data-batch-use]").forEach((b) => b.addEventListener("click", () => {
-      store.batchId = b.dataset.batchUse; toast("Lote de trabajo actualizado."); go("comprobantes");
+      store.batchId = b.dataset.batchUse; toast("Lote de trabajo actualizado. Sube comprobantes o importa movimientos de este lote."); go("comprobantes");
     }));
     if (detail) bindBatchDetail(detail);
   } catch (err) { errorBox(err, "lotes"); }
@@ -683,10 +868,20 @@ async function viewBatches() {
 function batchDetailHtml(b) {
   const diff = Number(b.difference_cents) || 0;
   const closed = b.status === "cerrado";
+  const docsLote = Array.isArray(b.documents) ? b.documents : (Array.isArray(b.docs) ? b.docs : null);
+  const hallazgosLote = docsLote ? {
+    ext: docsLote.filter((d) => esExtemporaneo(d) && !esDuplicadoHallazgo(d)).length,
+    dup: docsLote.filter((d) => esDuplicadoHallazgo(d)).length,
+    rev: docsLote.filter((d) => d.status === "requiere_revision").length,
+  } : null;
   return `<section class="card" aria-labelledby="lote-detalle-titulo">
     <h2 id="lote-detalle-titulo">${esc(b.folio || ("Lote " + b.id))} · ${esc(periodo(b))} ${badge(b.status)}
       ${b.is_complementary ? `<span class="badge badge--info">Complementario</span>` : ""}</h2>
     <p class="muted">Fuente: ${esc(b.funding_source_name || "—")}${b.close_reason ? ` · Motivo de cierre: ${esc(b.close_reason)}` : ""}</p>
+    ${hallazgosLote ? `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--info">
+      <span class="badge badge--info">Hallazgos del lote</span>
+      <p class="small">${hallazgosLote.ext} extemporáneo(s) · ${hallazgosLote.dup} duplicado(s) que no suman · ${hallazgosLote.rev} que requiere(n) revisión, de ${docsLote.length} comprobante(s) cargado(s).</p>
+    </div></div>` : ""}
     <div class="totales">
       <div class="total"><p class="total__label">Esperado</p><p class="total__value">${money(b.expected_total_cents)}</p></div>
       <div class="total"><p class="total__label">Comprobantes</p><p class="total__value">${money(b.documents_total_cents)}</p></div>
@@ -696,8 +891,9 @@ function batchDetailHtml(b) {
         <p class="total__value">${money(diff)}</p>
         <p class="small">${diff ? "Diferencia por explicar antes de cerrar." : "Cuadra: sin diferencia."}</p></div>
     </div>
+    <p class="muted small"><strong>Entrega para contabilidad:</strong> exporta la conciliación, los pendientes, las diferencias o la clasificación. Esto entrega información al contador; no es la contabilidad.</p>
     <div class="actions">
-      <button class="btn btn--primary" type="button" data-batch-work="${esc(b.id)}">Trabajar en este lote</button>
+      <button class="btn btn--primary" type="button" data-batch-work="${esc(b.id)}">Ir a conciliar este lote</button>
       ${canCloseExport() ? `
         <button class="btn btn--ghost" type="button" data-export="csv:reconciliation">Exportar conciliación CSV</button>
         <button class="btn btn--ghost" type="button" data-export="xlsx:reconciliation">Exportar conciliación Excel</button>
@@ -713,7 +909,7 @@ function batchDetailHtml(b) {
       <div class="field"><label for="cerrar-motivo">Motivo del cierre ${diff ? "(obligatorio si hay diferencia)" : "(opcional)"}</label>
         <textarea id="cerrar-motivo" name="reason" placeholder="Ej. Cierre de mes revisado con el contador."></textarea></div>
       ${diff ? `<label class="check"><input type="checkbox" name="override" id="cerrar-override">
-        Autorizo cerrar aunque exista diferencia (override)</label>` : ""}
+        Autorizo cerrar aunque exista diferencia, con el motivo escrito arriba</label>` : ""}
       <p class="form-error" id="cerrar-error" role="alert" hidden></p>
       <button class="btn btn--danger" type="submit">Cerrar lote</button></form>` : ""}
     ${canCloseExport() && closed ? `<form id="form-reabrir" style="margin-top:1.2rem">
@@ -724,6 +920,7 @@ function batchDetailHtml(b) {
       <div class="actions">
         <button class="btn btn--ghost" type="submit">Reabrir lote</button>
         <button class="btn btn--primary" type="button" id="btn-complementario">Crear lote complementario</button>
+        <span class="muted small">Complementario: lote extra del mismo mes cerrado para documentos tardíos, sin reabrir el original.</span>
       </div></form>` : ""}
   </section>`;
 }
@@ -740,7 +937,8 @@ function bankRecHtml(br) {
       <div class="total ${br.balance_difference_cents ? "total--diff-bad" : "total--diff-ok"}"><p class="total__label">Diferencia de saldo</p><p class="total__value">${br.balance_difference_cents == null ? "—" : money(br.balance_difference_cents)}</p></div>
     </div>
     ${br.funding_type === "caja_chica" ? `<p><strong>Caja chica:</strong> fondo fijo ${money(br.fixed_fund_cents)} − comprobado ${money(br.comprobado_cents)} = <strong>por reponer ${money(br.por_reponer_cents)}</strong>; por comprobar ${money(br.por_comprobar_cents)}.</p>` : ""}
-    <h4>Partidas en tránsito</h4>
+    <h4>Partidas en tránsito (sin emparejar todavía)</h4>
+    <p class="muted small">Movimientos del banco sin comprobante y comprobantes sin cargo. No se borran: se explican o se arrastran al siguiente mes.</p>
     <p class="muted small">Movimientos sin conciliar: ${transitT.length} · Comprobantes sin cargo: ${transitD.length}</p>
     ${transitT.length ? `<ul>${transitT.map((t) => `<li>${fmtDate(t.txn_date)} · ${esc(t.description || "Movimiento")} · ${money(t.amount_cents)}</li>`).join("")}</ul>` : ""}
     ${transitD.length ? `<ul>${transitD.map((d) => `<li>${fmtDate(d.issued_at)} · ${esc(d.issuer_name || "Comprobante")} · ${money(d.total_cents)} · ${esc(d.responsible_name || "")}</li>`).join("")}</ul>` : ""}
@@ -774,7 +972,7 @@ function bindBatchDetail(b) {
     const diff = Number(b.difference_cents) || 0;
     const override = !!$("#cerrar-override")?.checked;
     try {
-      if (diff && !override) throw new Error("Marca la autorización (override) para cerrar con diferencia.");
+      if (diff && !override) throw new Error("Marca la autorización para cerrar con diferencia y escribe el motivo.");
       if (diff && !f.reason.trim()) throw new Error("Escribe el motivo del cierre con diferencia.");
       if (!await confirmDialog("Cerrar lote", diff
         ? `Vas a cerrar ${b.folio || "el lote"} con una diferencia de ${money(diff)}. Quedará registrado en auditoría.`
@@ -812,21 +1010,32 @@ async function viewDocuments() {
   try {
     await loadBatches();
     if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
+    if (docFilters.status === "duplicado") { docFilters.dupView = true; docFilters.status = ""; }
     const params = new URLSearchParams({ batch_id: store.batchId });
-    if (docFilters.status) params.set("status", docFilters.status);
     if (docFilters.q) params.set("q", docFilters.q);
+    /* Se trae el lote completo (con búsqueda) y el estado se filtra en
+       presentación: así el conteo de duplicados y la marca en el original
+       no desaparecen al filtrar por estado. Quién es duplicado lo decide
+       el backend (status/duplicate_of/duplicate_count). */
     const docsRaw = asList(await api("/api/documents?" + params));
     const sortKey = { escaneo: (d) => d.created_at || "", emisor: (d) => (d.issuer_name || "").toLowerCase(), fecha: (d) => d.issued_at || "", folio: (d) => d.folio || d.uuid || "", estado: (d) => d.status || "", total: (d) => Number(d.total_cents || 0) }[docFilters.sort];
     if (sortKey && docFilters.sort !== "escaneo") docsRaw.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) * docFilters.dir);
     if (docFilters.sort === "escaneo" && docFilters.dir < 0) docsRaw.reverse();
     const sortHead = (key, label, cls = "") => `<th scope="col" class="${cls}"><button type="button" class="sort-btn" data-sort="${key}" aria-label="Ordenar por ${label}">${label}${docFilters.sort === key ? (docFilters.dir > 0 ? " ↑" : " ↓") : ""}</button></th>`;
-    const docs = [];
-    docsRaw.filter((d) => d.status !== "duplicado").forEach((d) => {
-      docs.push(d);
-      docsRaw.filter((x) => x.status === "duplicado" && String(x.duplicate_of || "") === String(d.id)).forEach((x) => docs.push(x));
-    });
-    docsRaw.filter((d) => !docs.includes(d)).forEach((d) => docs.push(d));
+    const duplicados = docsRaw.filter(esDuplicadoDefinido);
+    const originales = docsRaw.filter((d) => !esDuplicadoDefinido(d));
+    const docs = docFilters.status ? originales.filter((d) => d.status === docFilters.status) : originales;
+    const duplicadosVista = docFilters.dupOf
+      ? duplicados.filter((d) => String(d.duplicate_of || "") === String(docFilters.dupOf))
+      : duplicados;
     const docById = new Map(docsRaw.map((d) => [String(d.id), d]));
+    const conteoDup = duplicados.length;
+    const conteoExt = originales.filter((d) => esExtemporaneo(d)).length;
+    const conteoPeriodo = originales.length - conteoExt;
+    const totalSinDup = docs.reduce((sum, d) => sum + (Number(d.total_cents) || 0), 0);
+    const dupCountDe = (d) => Number(d.duplicate_count ?? duplicados.filter((x) => String(x.duplicate_of || "") === String(d.id)).length) || 0;
+    const originalDeDup = (d) => docById.get(String(d.duplicate_of || "")) || null;
+    const hallazgoDup = (d) => hallazgosDe(d).find((f) => hallazgoCodigo(f) === "DUPLICADO") || {};
     const today = new Date().toISOString().slice(0, 10);
     vistaEl().innerHTML = `
       <section class="card"><div class="toolbar">
@@ -839,10 +1048,11 @@ async function viewDocuments() {
           </select></div>
         <div class="field"><label for="docs-buscar">Buscar (emisor, folio, RFC, UUID)</label>
           <input id="docs-buscar" type="search" value="${esc(docFilters.q)}" placeholder="Escribe y pulsa Enter"></div>
-      </div></section>
+      </div>
+      <p class="muted small"><strong>Estados:</strong> Pendiente = falta validar o aprobar · Validado = listo para conciliar · Requiere revisión = abre «Ver hallazgos» en su fila para ver qué corregir · Conciliado = ya emparejado con un movimiento. Los duplicados viven en «Ver duplicados» y no suman.</p></section>
 
       ${canCapture() ? `<section class="card"><h2>Subir comprobantes</h2>
-        <p class="muted">Puedes subir varios a la vez: CFDI en XML, PDF o foto del ticket. El original se guarda intacto; si algo ya existe, se marcará como duplicado y lo verás en la lista.</p>
+        <p class="muted">Puedes subir varios a la vez: CFDI en XML, PDF o foto del ticket. El original se guarda intacto; si algo ya existe, se marcará como duplicado: no saldrá en la tabla principal, quedará en “Ver duplicados” y su original llevará una marca.</p>
         <form id="form-upload"><div class="toolbar">
           <div class="field"><label for="upload-files">Archivos (XML, PDF, JPG, PNG, HEIC, HEIF, AVIF, WEBP, TIFF, BMP, GIF)</label>
             <input id="upload-files" type="file" multiple required></div>
@@ -869,33 +1079,64 @@ async function viewDocuments() {
         <button class="btn btn--primary" type="submit">Guardar comprobante</button></form></details>
       </section>` : ""}
 
-      <section class="card"><h2>Comprobantes del lote (${docs.length})</h2>
+      <section class="card">
+        <div class="dup-toggle" role="group" aria-label="Ver originales o duplicados">
+          <button class="btn ${docFilters.dupView ? "btn--ghost" : "btn--primary"}" type="button" id="docs-ver-originales" aria-pressed="${!docFilters.dupView}">Originales (${originales.length})</button>
+          <button class="btn ${docFilters.dupView ? "btn--primary" : "btn--ghost"}" type="button" id="docs-ver-duplicados" aria-pressed="${docFilters.dupView}">Ver duplicados (${conteoDup})</button>
+        </div>
+        ${docFilters.dupView ? `<h2>Duplicados del lote (${duplicadosVista.length}${docFilters.dupOf ? " de un comprobante" : ""})</h2>
+        <p class="muted small">Estos comprobantes ya existían: <strong>no suman en los totales</strong> y no se borraron; quedan guardados con su original para auditoría y para la entrega al contador como excluidos. Ojo: dos compras legítimas iguales el mismo día, mismo proveedor y total, pueden caer aquí por parecido; revísalas contra el original y avisa al contador, porque hoy el sistema aún no permite marcarlas como “no duplicado”. ${docFilters.dupOf ? `Estás viendo solo los duplicados de <strong>${esc(originalDeDup(duplicadosVista[0] || {})?.issuer_name || originalDeDup(duplicadosVista[0] || {})?.file_name || "un comprobante")}</strong>. <button class="btn btn--ghost btn--sm" type="button" id="docs-dup-todos">Ver todos los duplicados</button>` : ""}</p>
+        ${duplicadosVista.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">#</th><th scope="col">Duplicado</th><th scope="col">Fecha</th><th scope="col">Folio / UUID</th><th scope="col">Original</th><th scope="col">Motivo</th><th scope="col" class="num">Total (no suma)</th><th scope="col">Acciones</th></tr></thead>
+          <tbody>${duplicadosVista.map((d, i) => { const o = originalDeDup(d); const f = hallazgoDup(d); return `<tr class="summary-duplicate"><td data-label="#">${i + 1}</td>
+            <td data-label="Duplicado"><strong>${esc(d.issuer_name || "Sin emisor")}</strong>${d.file_name ? `<br><span class="muted small">${esc(d.file_name)}</span>` : ""}${d.issuer_rfc ? `<br><span class="muted small">${esc(d.issuer_rfc)}</span>` : ""}<br><span class="badge badge--bad">Duplicado</span></td>
+            <td data-label="Fecha" class="nowrap">Ticket: ${fmtDate(d.issued_at)}${d.created_at ? `<br><span class="muted small">Subido: ${fmtDate(d.created_at)}</span>` : ""}</td>
+            <td data-label="Folio / UUID">${esc(d.folio || "—")}${d.uuid ? `<br><span class="muted small">${esc(d.uuid)}</span>` : ""}</td>
+            <td data-label="Original">${o ? `<strong>${esc(o.issuer_name || o.file_name || "Comprobante original")}</strong>${o.folio ? `<br><span class="muted small">Folio ${esc(o.folio)}</span>` : ""}` : `<span class="muted small">En otro lote${f.duplicate_batch_folio ? `: <strong>${esc(f.duplicate_batch_folio)}</strong>` : ""}${f.duplicate_period ? ` (${esc(periodoHallazgo(f.duplicate_period))})` : ""}</span>`}
+              ${d.duplicate_of ? `<br><button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.duplicate_of)}" aria-label="Ver comprobante original">Ver original</button>` : ""}</td>
+            <td data-label="Motivo">Ya estaba subido; no cuenta en los totales.${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "") ? `<br>${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "")}` : ""}</td>
+            <td data-label="Total (no suma)" class="num"><span class="dup-total">${money(d.total_cents)}</span><br><span class="muted small">no suma</span></td>
+            <td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver duplicado y su archivo">Ver</button></td></tr>`; }).join("")}</tbody></table></div>`
+        : emptyState(docFilters.dupOf ? "Este comprobante ya no tiene duplicados en el lote" : "Sin duplicados en este lote", "No hay comprobantes repetidos que mostrar. Los originales están en la tabla principal.", `<button class="btn btn--primary" type="button" id="docs-dup-volver">Volver a originales</button>`)}
+        ` : `<h2>Comprobantes del lote (${docs.length})</h2>
+        ${docsRaw.length ? `<p class="muted small">En esta tabla solo van originales: ${conteoPeriodo} del periodo · ${conteoExt} extemporáneo(s) · <strong>total en lista sin duplicados: ${money(totalSinDup)}</strong>.${conteoDup ? ` Hay ${conteoDup} duplicado(s) fuera de la tabla, que no suman.` : " Sin duplicados en este lote."}</p>` : ""}
         ${docs.length ? `<div class="table-wrap"><table>
           <thead><tr>${sortHead("escaneo", "#")}${sortHead("emisor", "Emisor")}${sortHead("fecha", "Fecha")}${sortHead("folio", "Folio / UUID")}${sortHead("estado", "Estado")}${sortHead("total", "Total", "num")}<th scope="col">Acciones</th></tr></thead>
-          <tbody>${docs.map((d, i) => `<tr class="${d.status === "duplicado" ? "summary-duplicate" : ""}"><td data-label="#">${i + 1}</td>
-            <td data-label="Emisor">${d.status === "duplicado" ? "↳ " : ""}<strong>${esc(d.issuer_name || "Sin emisor")}</strong>${d.file_name ? `<br><span class="muted small">${esc(d.file_name)}</span>` : ""}
+          <tbody>${docs.map((d, i) => { const nd = dupCountDe(d); return `<tr><td data-label="#">${i + 1}</td>
+            <td data-label="Emisor"><strong>${esc(d.issuer_name || "Sin emisor")}</strong>${d.file_name ? `<br><span class="muted small">${esc(d.file_name)}</span>` : ""}
               ${d.issuer_rfc ? `<br><span class="muted small">${esc(d.issuer_rfc)}</span>` : ""}
               ${d.category ? `<br><span class="muted small">${esc(d.category)}</span>` : ""}
-              ${d.status === "duplicado" ? `<br><span class="badge badge--bad">Duplicado de ${esc(docById.get(String(d.duplicate_of))?.file_name || "el comprobante anterior")}</span>` : ""}
-              ${d.review_reason ? `<br><span class="muted small">${esc(d.review_reason)}</span>` : ""}</td>
-            <td data-label="Fecha" class="nowrap">${fmtDate(d.issued_at)}</td>
+              ${nd ? `<br><button class="badge badge--bad dup-badge" type="button" data-dup-of="${esc(d.id)}" aria-label="Ver ${nd} duplicado(s) de este comprobante">Tiene ${nd} duplicado${nd === 1 ? "" : "s"} · Ver</button>` : ""}
+</td>
+            <td data-label="Fecha" class="nowrap">Ticket: ${fmtDate(d.issued_at)}${d.created_at ? `<br><span class="muted small">Subido: ${fmtDate(d.created_at)}</span>` : ""}</td>
             <td data-label="Folio / UUID">${esc(d.folio || "—")}${d.uuid ? `<br><span class="muted small">${esc(d.uuid)}</span>` : ""}</td>
-            <td data-label="Estado">${badge(d.status)}<br>${badge(d.approval_status || "aprobado")}${d.deductible ? `<br><span class="badge badge--ok">Deducible</span>` : `<br><span class="badge badge--neutral">No deducible</span>`}${d.missing_complement ? `<br><span class="badge badge--warn">Falta complemento PPD</span>` : ""}${d.accounting_account ? `<br><span class="muted small">Cta. ${esc(d.accounting_account)}${d.cost_center ? " · " + esc(d.cost_center) : ""}</span>` : ""}</td>
+            <td data-label="Estado">${estadoCompactoHtml(d)}</td>
             <td data-label="Total" class="num"><strong>${money(d.total_cents)}</strong></td>
             <td data-label="Acciones" class="cell-actions">
-              <button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver datos y original">Ver</button>
-            </td></tr>`).join("")}</tbody></table></div>`
-        : emptyState("Sin comprobantes con ese filtro", "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.")}
+              ${hallazgosBotonHtml(d)}<button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver datos y original">Ver</button>
+            </td></tr>`; }).join("")}</tbody></table></div>`
+        : emptyState("Sin comprobantes originales con ese filtro", conteoDup ? `No hay originales con ese filtro, pero sí ${conteoDup} duplicado(s) en el lote: míralos en “Ver duplicados”.` : "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.")}
+        `}
       </section>
       <div id="doc-detalle"></div>`;
 
-    bindBatchSelector("docs-lote", viewDocuments);
+    bindBatchSelector("docs-lote", () => { docFilters.dupOf = ""; viewDocuments(); });
     $$("[data-sort]").forEach((b) => b.addEventListener("click", () => {
       if (docFilters.sort === b.dataset.sort) docFilters.dir *= -1;
       else { docFilters.sort = b.dataset.sort; docFilters.dir = 1; }
       viewDocuments();
     }));
-    $("#docs-estado").addEventListener("change", (e) => { docFilters.status = e.target.value; viewDocuments(); });
+    $("#docs-estado").addEventListener("change", (e) => {
+      if (e.target.value === "duplicado") { docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; }
+      else { docFilters.dupView = false; docFilters.dupOf = ""; docFilters.status = e.target.value; }
+      viewDocuments();
+    });
+    const verOrig = $("#docs-ver-originales"), verDup = $("#docs-ver-duplicados");
+    if (verOrig) verOrig.addEventListener("click", () => { docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
+    if (verDup) verDup.addEventListener("click", () => { docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; viewDocuments(); });
+    $$("[data-dup-of]").forEach((b) => b.addEventListener("click", () => { docFilters.dupView = true; docFilters.dupOf = b.dataset.dupOf; docFilters.status = ""; viewDocuments(); }));
+    const dupTodos = $("#docs-dup-todos"); if (dupTodos) dupTodos.addEventListener("click", () => { docFilters.dupOf = ""; viewDocuments(); });
+    const dupVolver = $("#docs-dup-volver"); if (dupVolver) dupVolver.addEventListener("click", () => { docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
     $("#docs-buscar").addEventListener("keydown", (e) => {
       if (e.key === "Enter") { docFilters.q = e.target.value.trim(); viewDocuments(); }
     });
@@ -936,7 +1177,7 @@ async function viewDocuments() {
           : d.extraction_status === "error" ? ["Error de lectura", "badge--bad"]
           : esRfcDistinto(d) && !missing(d).length ? ["Completo · No deducible", "badge--warn"]
           : d.status === "requiere_revision" || missing(d).length ? ["Incompleto / revisar", "badge--warn"]
-          : ["Leído sin error", "badge--good"];
+          : ["Leído sin error", "badge--ok"];
         const counts = { ok: 0, review: 0, dup: 0 };
         docs.forEach((d) => { const c = classify(d)[0]; if (c.startsWith("Leído")) counts.ok++; else if (c === "Duplicado") counts.dup++; else counts.review++; });
         const byId = new Map(docs.map((d) => [String(d.id), d]));
@@ -950,14 +1191,15 @@ async function viewDocuments() {
         const dupErrors = errors.filter((e) => /ya se había subido|mismo contenido/i.test(e));
         const realErrors = errors.filter((e) => !/ya se había subido|mismo contenido/i.test(e));
         const totalLeido = docs.filter((d) => d.status !== "duplicado").reduce((sum, d) => sum + (Number(d.total_cents) || 0), 0);
-        okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
+        const conteoExtSubida = docs.filter((d) => esExtemporaneo(d)).length;
+        okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${conteoExtSubida} extemporáneo(s) · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
         okEl.hidden = false;
         $("#upload-summary").innerHTML = `<div class="table-wrap" style="margin-top:1rem"><table class="summary-table">
           <thead><tr><th scope="col">Archivo / emisor</th><th scope="col">Resultado</th><th scope="col">Qué falta o motivo</th><th scope="col" class="num">Total</th><th scope="col">Acción</th></tr></thead>
           <tbody>${ordered.map((d) => { const [label, cls] = classify(d); const falta = missing(d);
             return `<tr class="${d.status === "duplicado" ? "summary-duplicate" : ""}"><td data-label="Archivo">${d.status === "duplicado" ? "↳ " : ""}<strong>${esc(d.file_name || d.issuer_name || "Comprobante")}</strong>${d.issuer_name ? `<br><span class="muted small">${esc(d.issuer_name)}</span>` : ""}</td>
-            <td data-label="Resultado"><span class="badge ${cls}">${label}</span></td>
-            <td data-label="Motivo">${esc(d.status === "duplicado" && byId.get(String(d.duplicate_of)) ? "Duplicado de " + (byId.get(String(d.duplicate_of)).file_name || "un comprobante anterior") + ". No cuenta en los totales." : d.review_reason || (falta.length ? "Incompleto porque falta: " + falta.join(", ") + ". Captúralo en Ver y corregir." : "Datos completos"))}</td>
+            <td data-label="Resultado"><span class="badge ${cls}">${label}</span>${d.status === "duplicado" ? "" : hallazgoBadgesHtml(d)}</td>
+            <td data-label="Motivo">${esc(d.status === "duplicado" ? "No cuenta en los totales." : falta.length ? "Incompleto porque falta: " + falta.join(", ") + "." : d.review_reason ? "Requiere revisión: abre Ver hallazgos." : "Datos completos")}${hallazgosBotonHtml(d, byId.get(String(d.duplicate_of)) ? (byId.get(String(d.duplicate_of)).file_name || "") : "") ? `<br>${hallazgosBotonHtml(d, byId.get(String(d.duplicate_of)) ? (byId.get(String(d.duplicate_of)).file_name || "") : "")}` : ""}</td>
             <td data-label="Total" class="num"><strong>${money(d.total_cents)}</strong></td>
             <td data-label="Acción"><button class="btn btn--ghost btn--sm" type="button" data-summary-doc="${esc(d.id)}">Ver y corregir</button></td></tr>`; }).join("")}
           ${errors.map((e) => { const dup = /ya se había subido|mismo contenido/i.test(e); return `<tr class="${dup ? "summary-duplicate" : ""}"><td data-label="Archivo"><strong>${dup ? "Archivo duplicado" : "Archivo no guardado"}</strong></td><td data-label="Resultado"><span class="badge ${dup ? "badge--warn" : "badge--bad"}">${dup ? "Duplicado" : "Error"}</span></td><td data-label="Motivo" colspan="3">${esc(e)}</td></tr>`; }).join("")}
@@ -1003,11 +1245,18 @@ async function showDocument(id, keepScroll) {
   try {
     const d = await api("/api/documents/" + encodeURIComponent(id));
     const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
+    const hallazgos = hallazgosDe(d);
+    const hallazgoPeriodo = esExtemporaneo(d);
+    const dupOf = d.duplicate_of || (hallazgos.find((f) => f.duplicate_of) || {}).duplicate_of || null;
+    const motivoYaEnHallazgo = !!(d.review_reason && hallazgos.some((f) => f.message && (String(f.message).includes(d.review_reason) || d.review_reason.includes(String(f.message)))));
+    const lotePeriodoTxt = [d.batch_folio, (d.batch_period_year ? periodo({ period_year: d.batch_period_year, period_month: d.batch_period_month }) : "")].filter(Boolean).join(" · ") || "—";
     const rfcDistinto = d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || "");
     const motivoTxt = rfcDistinto ? "Lectura completa · No deducible por RFC receptor: " : "Motivo de revisión: ";
     box.innerHTML = `<section class="card" aria-labelledby="doc-titulo">
       <h2 id="doc-titulo">${esc(d.issuer_name || "Comprobante")} ${badge(d.status)}</h2>
-      ${d.review_reason ? `<p class="form-error">${motivoTxt}${esc(d.review_reason)}</p>` : ""}
+      ${hallazgoHtml(d)}
+      ${dupOf ? `<p><button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(dupOf)}">Ver el original</button></p>` : ""}
+      ${d.review_reason && !motivoYaEnHallazgo ? `<p class="form-error">${motivoTxt}${esc(d.review_reason)}</p>` : ""}
       ${canCapture() && d.has_original && (d.status === "requiere_revision" || d.status === "pendiente") ? `
         <p><button class="btn btn--primary" type="button" id="doc-reprocess">Volver a leer con IA</button>
         <span class="muted small">Lee el original ya guardado, sin volver a subirlo y sin alterarlo.</span></p>
@@ -1018,7 +1267,9 @@ async function showDocument(id, keepScroll) {
           <dl class="dl">
             <dt>Emisor</dt><dd>${esc(d.issuer_name || "—")} ${d.issuer_rfc ? "(" + esc(d.issuer_rfc) + ")" : ""}</dd>
             <dt>Receptor RFC</dt><dd>${esc(d.receiver_rfc || "—")}</dd>
-            <dt>Fecha</dt><dd>${fmtDate(d.issued_at)}</dd>
+            <dt>Fecha del ticket</dt><dd>${fmtDate(d.issued_at)}</dd>
+            <dt>Fecha de subida</dt><dd>${d.created_at ? fmtDateTime(d.created_at) : "—"}</dd>
+            <dt>Lote y periodo</dt><dd>${esc(lotePeriodoTxt)}</dd>
             <dt>Folio</dt><dd>${esc(d.folio || "—")}</dd>
             <dt>UUID</dt><dd>${esc(d.uuid || "—")}</dd>
             <dt>Tipo</dt><dd>${esc(d.kind || "—")}</dd>
@@ -1036,16 +1287,20 @@ async function showDocument(id, keepScroll) {
             <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
             <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
-            <dt>Aprobación</dt><dd>${badge(d.approval_status || "aprobado")}${d.approver_name ? ` por ${esc(d.approver_name)}` : ""}${d.approved_at ? ` · ${fmtDateTime(d.approved_at)}` : ""}${d.approval_reason ? `<br><span class="muted small">${esc(d.approval_reason)}</span>` : ""}</dd>
-            <dt>Cadena de custodia</dt><dd>Origen: ${esc(d.origin || "—")}${d.extemporaneous ? ` <span class="badge badge--warn">Extemporáneo · pertenece a ${esc(String(d.accounting_period_year))}-${esc(String(d.accounting_period_month).padStart(2,"0"))}</span>` : ""}${d.spot_check_required ? ` <span class="badge badge--info">En muestra 5%</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canApprove() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Muestra correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Muestra incorrecta</button>` : ""}</dd>
-            <dt>Extracción</dt><dd>${esc(d.extraction_status || "—")}</dd>
+            <dt>Aprobación</dt><dd>${d.approval_status ? badge(d.approval_status) : `<span class="badge badge--neutral">Sin dato de aprobación</span>`}${d.approver_name ? ` por ${esc(d.approver_name)}` : ""}${d.approved_at ? ` · ${fmtDateTime(d.approved_at)}` : ""}${d.approval_reason ? `<br><span class="muted small">${esc(d.approval_reason)}</span>` : ""}</dd>
+            <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canApprove() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Datos correctos</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Datos incorrectos</button>` : ""}</dd>
+            <dt>Lectura del documento</dt><dd>${esc(d.extraction_status || "—")}</dd>
             <dt>Archivo</dt><dd>${esc(d.file_name || "—")}</dd>
-            <dt>Huella SHA-256</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
+            <dt>Huella del archivo (SHA-256)</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
           </dl>
+          ${d.approval_status === "pendiente" && !canApprove() ? `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--warn">
+            <span class="badge badge--warn">Esperando aprobación</span>
+            <p>${hallazgoPeriodo ? "Este comprobante es de otro periodo y " : "Este comprobante "}queda esperando al contador para su aprobación. No tienes que hacer nada más por ahora.</p>
+          </div></div>` : ""}
           ${canApprove() && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
             <h3>Aprobación del gasto</h3>
-            <p class="muted small">Supera el límite de la empresa. No puedes aprobar un gasto que tú capturaste.</p>
-            <div class="field"><label for="ap-reason">Motivo (obligatorio si rechazas)</label><input id="ap-reason" name="reason" placeholder="Motivo de aprobación o rechazo"></div>
+            <p class="muted small">${hallazgoPeriodo ? "Este comprobante es de otro periodo (extemporáneo). Para aprobarlo o rechazarlo escribe el motivo: es obligatorio y quedará registrado." : "Supera el límite de la empresa. No puedes aprobar un gasto que tú capturaste."}</p>
+            <div class="field"><label for="ap-reason">Motivo (${hallazgoPeriodo ? "obligatorio al aprobar o rechazar" : "obligatorio si rechazas"})</label><input id="ap-reason" name="reason" placeholder="Motivo de aprobación o rechazo"></div>
             <p class="form-error" id="ap-error" role="alert" hidden></p>
             <div class="actions"><button class="btn btn--primary" type="submit" data-decision="aprobado">Aprobar</button>
             <button class="btn btn--danger" type="submit" data-decision="rechazado">Rechazar</button></div></form>` : ""}
@@ -1064,12 +1319,12 @@ async function showDocument(id, keepScroll) {
               <div class="field"><label for="de-descuento">Descuento (MXN)</label><input id="de-descuento" name="discount" inputmode="decimal" value="${centsToInput(d.discount_cents)}"></div>
               <div class="field"><label for="de-receptor">RFC receptor</label><input id="de-receptor" name="receiver_rfc" maxlength="13" value="${esc(d.receiver_rfc || "")}" style="text-transform:uppercase"></div>
               <div class="field"><label for="de-uuid">UUID CFDI</label><input id="de-uuid" name="uuid" value="${esc(d.uuid || "")}"></div>
-              <div class="field"><label for="de-forma">Forma de pago</label><input id="de-forma" name="payment_form" value="${esc(d.payment_form || "")}" placeholder="03 transferencia"></div>
+              <div class="field"><label for="de-forma">Forma de pago (clave SAT)</label><input id="de-forma" name="payment_form" value="${esc(d.payment_form || "")}" placeholder="03 transferencia"></div>
               <div class="field"><label for="de-metodo">Método de pago</label><select id="de-metodo" name="payment_method">
                 <option value="" ${!d.payment_method ? "selected" : ""}>Sin método</option>
-                <option value="PUE" ${d.payment_method === "PUE" ? "selected" : ""}>PUE</option>
+                <option value="PUE" ${d.payment_method === "PUE" ? "selected" : ""}>PUE (pago en una exhibición)</option>
                 <option value="PPD" ${d.payment_method === "PPD" ? "selected" : ""}>PPD (requiere complemento)</option></select></div>
-              <div class="field"><label for="de-uso">Uso CFDI</label><input id="de-uso" name="cfdi_use" value="${esc(d.cfdi_use || "")}" placeholder="G03"></div>
+              <div class="field"><label for="de-uso">Uso CFDI (clave SAT)</label><input id="de-uso" name="cfdi_use" value="${esc(d.cfdi_use || "")}" placeholder="G03"></div>
               <div class="field"><label for="de-estado-cfdi">Estado CFDI ${canReconcile() ? "" : "(solo contador/admin)"}</label><select id="de-estado-cfdi" name="cfdi_status" ${canReconcile() ? "" : "disabled"}>
                 ${["desconocido", "vigente", "cancelado", "no_aplica", "sin_verificar", "no_encontrado"].map((v) => `<option value="${v}" ${d.cfdi_status === v ? "selected" : ""}>${STATUS[v][0]}</option>`).join("")}</select></div>
               <label class="check"><input type="checkbox" name="has_payment_complement" ${d.has_payment_complement ? "checked" : ""}> Ya tiene complemento de pago</label>
@@ -1098,6 +1353,7 @@ async function showDocument(id, keepScroll) {
           </div>
         </div>
       </div></section>`;
+    box.querySelectorAll("[data-doc]").forEach((b) => b.addEventListener("click", () => showDocument(b.dataset.doc)));
     const reprocessBtn = $("#doc-reprocess");
     if (reprocessBtn) reprocessBtn.addEventListener("click", async () => {
       const ok = await confirmDialog("Volver a leer con IA",
@@ -1121,14 +1377,14 @@ async function showDocument(id, keepScroll) {
       const decision = ev.submitter?.dataset.decision || "aprobado";
       const f = formData(approvalForm), errEl = $("#ap-error"); errEl.hidden = true;
       try {
-        if (decision === "rechazado" && !f.reason.trim()) throw new Error("Escribe el motivo del rechazo.");
+        if ((decision === "rechazado" || hallazgoPeriodo) && !f.reason.trim()) throw new Error(hallazgoPeriodo && decision !== "rechazado" ? "Escribe el motivo: en un comprobante de otro periodo es obligatorio también al aprobar." : "Escribe el motivo del rechazo.");
         await api("/api/documents/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason: f.reason.trim() } });
         toast(decision === "aprobado" ? "Gasto aprobado." : "Gasto rechazado.");
         viewDocuments();
       } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
     });
     document.querySelectorAll("[data-spot]").forEach((b) => b.addEventListener("click", async () => {
-      try { await api("/api/documents/" + encodeURIComponent(id) + "/spot-check", { method: "POST", body: { verdict: b.dataset.spot } }); toast("Veredicto de muestra firmado."); viewDocuments(); }
+      try { await api("/api/documents/" + encodeURIComponent(id) + "/spot-check", { method: "POST", body: { verdict: b.dataset.spot } }); toast("Revisión de muestra guardada."); viewDocuments(); }
       catch (err) { toast(err.message); }
     }));
     const editForm = $("#form-doc-edit");
@@ -1228,7 +1484,7 @@ async function viewTransactions() {
           </select></div>
       </div></section>
       ${canCapture() ? `<section class="card"><h2>Importar movimientos (CSV o PDF del banco)</h2>
-        <p class="muted">Sube el CSV de tu banco para este lote. Te diremos cuántos entraron, cuántos eran duplicados y si hubo errores.</p>
+        <p class="muted">Sube el estado de cuenta en CSV o PDF de tu banco para este lote. Te diremos cuántos entraron, cuántos eran duplicados y si hubo errores. Sin movimientos no se puede conciliar: cada comprobante necesita su cargo.</p>
         <form id="form-import"><div class="toolbar">
           <div class="field"><label for="import-file">Archivo CSV o PDF</label>
             <input id="import-file" type="file" required></div>
@@ -1263,9 +1519,9 @@ async function viewTransactions() {
             <td data-label="Acciones" class="cell-actions">
               ${canCapture() && t.status !== "conciliado" ? (t.status === "ignorado"
                 ? `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:sin_conciliar">Dejar de ignorar</button>`
-                : `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:ignorado">Ignorar</button>`) : ""}
+                : `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:ignorado" title="Deja de contar para conciliar, sin borrarlo">Ignorar</button>`) : ""}
             </td></tr>`).join("")}</tbody></table></div>`
-        : emptyState("Sin movimientos con ese filtro", "Importa el CSV del banco o captura un movimiento manual.")}
+        : emptyState("Sin movimientos con ese filtro", "Importa arriba el estado de cuenta CSV o PDF del banco, captura un movimiento manual, o cambia el filtro de estado.")}
       </section>`;
     bindBatchSelector("txn-lote", viewTransactions);
     $("#txn-estado").addEventListener("change", (e) => { txnFilter.status = e.target.value; viewTransactions(); });
@@ -1274,13 +1530,13 @@ async function viewTransactions() {
       ev.preventDefault();
       const file = $("#import-file").files[0];
       const result = $("#import-result");
-      if (!file) { result.innerHTML = `<p class="form-error">Elige el archivo CSV.</p>`; return; }
+      if (!file) { result.innerHTML = `<p class="form-error">Elige el archivo CSV o PDF del estado de cuenta.</p>`; return; }
       const fd = new FormData();
       fd.append("batch_id", store.batchId);
       fd.append("file", file);
       const btn = $("#import-btn"); setBusy(btn, true, "Importando…");
       try {
-        showUploadProgress($("#import-progress"), 0, "Subiendo CSV…");
+        showUploadProgress($("#import-progress"), 0, "Subiendo estado de cuenta…");
         const r = await apiUpload("/api/transactions/import", fd, (pct) => showUploadProgress($("#import-progress"), pct, pct >= 100 ? "Importando movimientos…" : "Subiendo CSV…"));
         const errors = Array.isArray(r.errors) ? r.errors : [];
         const errorCount = Array.isArray(r.errors) ? errors.length : (Number(r.errors) || 0);
@@ -1339,19 +1595,22 @@ async function viewReconciliation() {
     const txnById = Object.fromEntries(txns.map((t) => [String(t.id), t]));
     const openDocs = docs.filter((d) => ["pendiente", "validado", "requiere_revision"].includes(d.status));
     const openTxns = txns.filter((t) => t.status === "sin_conciliar");
+    const docsBloqueados = openDocs.filter(bloqueadoParaConciliar);
+    const docsListos = openDocs.length - docsBloqueados.length;
     const docLabel = (d) => d ? `${d.issuer_name || "Comprobante"} · ${money(d.total_cents)} · ${fmtDate(d.issued_at)}` : "Comprobante";
     const txnLabel = (t) => t ? `${t.description || "Movimiento"} · ${money(t.amount_cents)} · ${fmtDate(t.txn_date)}` : "Movimiento";
 
     vistaEl().innerHTML = `
-      <section class="card"><div class="toolbar">${batchSelectorHtml("rec-lote")}
+      <section class="card"><p class="muted small"><strong>Orden de trabajo:</strong> 1) revisa o aprueba los comprobantes que lo pidan, 2) importa el estado de cuenta en <strong>Movimientos</strong>, 3) concilia aquí. Exportar y las pólizas son la entrega de información para el contador, al final.</p>
+      <div class="toolbar">${batchSelectorHtml("rec-lote")}
         ${canCloseExport() ? `<button class="btn btn--ghost" type="button" id="rec-export">Exportar conciliación CSV</button>
-        <button class="btn btn--ghost" type="button" data-poliza="poliza-contpaqi">Póliza CONTPAQi</button>
-        <button class="btn btn--ghost" type="button" data-poliza="poliza-aspel">Póliza Aspel COI</button>` : ""}
+        <button class="btn btn--ghost" type="button" data-poliza="poliza-contpaqi" title="Archivo de póliza para importar en CONTPAQi">Póliza CONTPAQi</button>
+        <button class="btn btn--ghost" type="button" data-poliza="poliza-aspel" title="Archivo de póliza para importar en Aspel COI">Póliza Aspel COI</button>` : ""}
       </div>
       ${canReconcile() ? `<form id="form-auto"><h2>Conciliación automática</h2>
-        <p class="muted">Empareja comprobantes con movimientos del mismo monto (con la tolerancia que elijas) y fecha cercana.</p>
+        <p class="muted">Empareja comprobantes con movimientos del mismo monto (con la tolerancia que elijas) y fecha cercana. No concilia comprobantes en revisión ni extemporáneos con aprobación pendiente: esos se resuelven primero.</p>
         <div class="toolbar">
-          <div class="field"><label for="auto-tol-monto">Tolerancia de monto (MXN)</label>
+          <div class="field"><label for="auto-tol-monto">Tolerancia de monto (MXN)</label><span class="hint">Diferencia máxima aceptada al emparejar. 0 = monto exacto.</span>
             <input id="auto-tol-monto" name="tolerance" inputmode="decimal" value="0.00"></div>
           <div class="field"><label for="auto-tol-dias">Tolerancia de días</label>
             <input id="auto-tol-dias" name="tolerance_days" type="number" min="0" max="60" value="3"></div>
@@ -1369,37 +1628,45 @@ async function viewReconciliation() {
           return `<article class="suggestion"><div class="suggestion__main">
             <p><strong>${esc(docLabel(d))}</strong><br>↔ ${esc(txnLabel(t))}</p>
             <p class="small">${pct ? `<span class="score">${esc(pct)}</span> · ` : ""}${esc(s.explanation || "")}</p></div>
-            ${canReconcile() ? `<button class="btn btn--primary btn--sm" type="button" data-accept="${i}">Aceptar sugerencia</button>` : ""}
+            <span>${d ? hallazgosBotonHtml(d, "", "Ver qué revisar") : ""} ${canReconcile() ? `<button class="btn btn--primary btn--sm" type="button" data-accept="${i}">Aceptar sugerencia</button>` : ""}</span>
           </article>`;
         }).join("")
-        : emptyState("Sin sugerencias por ahora", "Cuando haya comprobantes y movimientos parecidos, aparecerán aquí con su explicación.")}
+        : emptyState("Sin sugerencias por ahora", !openTxns.length ? "Primero importa el estado de cuenta en Movimientos; sin movimientos no hay contra qué emparejar." : docsBloqueados.length && !docsListos ? "Los comprobantes de este lote están en revisión o esperando aprobación: resuélvelos en Comprobantes y vuelve aquí." : "Cuando haya comprobantes listos y movimientos parecidos, aparecerán aquí con su explicación. También puedes conciliar a mano abajo.")}
       </section>
 
       ${canReconcile() ? `<section class="card"><h2>Conciliar a mano (uno o varios comprobantes contra un movimiento)</h2>
-        <p class="muted">Marca uno o más comprobantes —por ejemplo, varios tickets que se pagaron en un solo cargo— y elige el movimiento.</p>
+        <p class="muted">Marca uno o más comprobantes <strong>listos</strong> —por ejemplo, varios tickets que se pagaron en un solo cargo— y elige el movimiento. Los que dicen <strong>Requiere revisión</strong> o esperan aprobación no se pueden marcar todavía: abre <strong>«Ver qué revisar»</strong> en su tarjeta, corrige o aprueba, y vuelve aquí.</p>
+        ${docsBloqueados.length ? `<p class="form-error" role="status">${docsBloqueados.length} de ${openDocs.length} comprobante(s) no se pueden conciliar todavía por revisión o aprobación pendiente. ${docsListos ? `Hay ${docsListos} listo(s) para conciliar.` : "Primero resuélvelos en Comprobantes."}</p>` : ""}
         <div class="match-grid">
           <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Comprobantes por conciliar (${openDocs.length})</strong></legend>
             <div class="pick-list" id="pick-docs">
-            ${openDocs.length ? openDocs.map((d) => `<label class="pick">
-              <input type="checkbox" name="pick-doc" value="${esc(d.id)}" data-cents="${Math.trunc(Number(d.total_cents) || 0)}">
+            ${openDocs.length ? openDocs.map((d) => { const bloq = bloqueadoParaConciliar(d); const motivo = motivoCortoRevision(d);
+              return `<div class="pick${bloq ? " pick--bloqueado" : ""}">
+              <input type="checkbox" name="pick-doc" value="${esc(d.id)}" data-cents="${Math.trunc(Number(d.total_cents) || 0)}" ${bloq ? `disabled aria-label="No se puede conciliar todavía: ${esc(d.issuer_name || "comprobante")}"` : `aria-label="Seleccionar ${esc(d.issuer_name || "comprobante")} para conciliar"`}>
               <span class="pick__main"><span class="pick__title">${esc(d.issuer_name || "Comprobante")}</span><br>
-              <span class="muted small">${fmtDate(d.issued_at)} · ${esc(d.folio || "")}</span> ${badge(d.status)}</span>
-              <strong class="num">${money(d.total_cents)}</strong></label>`).join("")
-            : `<p class="muted">No hay comprobantes pendientes en este lote.</p>`}
+              <span class="muted small">${fmtDate(d.issued_at)}${d.folio ? " · " + esc(d.folio) : ""}</span> ${estadoCompactoHtml(d)}
+              ${motivo ? `<br><span class="small">${bloq ? "<strong>Qué revisar:</strong> " : ""}${esc(motivo)}</span>` : ""}
+              ${bloq ? `<br><span class="muted small">No se concilia hasta corregirlo o aprobarlo.</span>` : ""}
+              <br>${hallazgosBotonHtml(d, "", "Ver qué revisar") || `<button class="btn btn--ghost btn--sm hallazgos-btn" type="button" data-ver-doc="${esc(d.id)}">Ver comprobante</button>`}</span>
+              <strong class="num">${money(d.total_cents)}</strong></div>`; }).join("")
+            : `<p class="muted">No hay comprobantes pendientes en este lote. Sube comprobantes en la pantalla Comprobantes.</p>
+               <button class="btn btn--ghost" type="button" data-go="comprobantes">Ir a Comprobantes</button>`}
             </div></fieldset>
           <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Movimientos sin conciliar (${openTxns.length})</strong></legend>
             <div class="pick-list" id="pick-txns">
             ${openTxns.length ? openTxns.map((t) => `<label class="pick">
               <input type="radio" name="pick-txn" value="${esc(t.id)}" data-cents="${Math.trunc(Number(t.amount_cents) || 0)}">
               <span class="pick__main"><span class="pick__title">${esc(t.description || "Movimiento")}</span><br>
-              <span class="muted small">${fmtDate(t.txn_date)} · ${esc(t.reference || "")}</span></span>
+              <span class="muted small">${fmtDate(t.txn_date)}${t.reference ? " · " + esc(t.reference) : ""}</span></span>
               <strong class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</strong></label>`).join("")
-            : `<p class="muted">No hay movimientos sin conciliar en este lote.</p>`}
+            : `<div class="empty"><h3>Sin movimientos para conciliar</h3>
+               <p>Primero importa el estado de cuenta (CSV o PDF) en <strong>Movimientos</strong>. Mientras tanto, revisa y aprueba los comprobantes de la izquierda con «Ver qué revisar».</p>
+               <button class="btn btn--primary" type="button" data-go="movimientos">Ir a Movimientos a subir el estado de cuenta</button></div>`}
             </div></fieldset>
         </div>
-        <p id="match-summary" class="form-ok" role="status" style="margin-top:1rem">Elige comprobantes y un movimiento para ver la suma.</p>
+        <p id="match-summary" class="form-ok" role="status" style="margin-top:1rem">${!openTxns.length ? "Falta el estado de cuenta: impórtalo en Movimientos para poder conciliar." : !docsListos && openDocs.length ? "Ningún comprobante está listo todavía: abre «Ver qué revisar» en cada tarjeta." : "Elige comprobantes listos y un movimiento para ver la suma."}</p>
         <p class="form-error" id="match-error" role="alert" hidden></p>
-        <div class="actions"><button class="btn btn--primary" type="button" id="btn-match">Conciliar selección</button></div>
+        <div class="actions"><button class="btn btn--primary" type="button" id="btn-match" ${!openTxns.length || !docsListos ? "disabled" : ""}>Conciliar selección</button></div>
       </section>` : ""}
 
       <section class="card"><h2>Conciliaciones hechas (${matches.length})</h2>
@@ -1425,6 +1692,16 @@ async function viewReconciliation() {
       </section>`;
 
     bindBatchSelector("rec-lote", viewReconciliation);
+    bindGoButtons();
+    $$("[data-ver-doc]").forEach((b) => b.addEventListener("click", () => {
+      go("comprobantes");
+      let intentos = 0;
+      const t = setInterval(() => {
+        intentos++;
+        if (document.querySelector("#doc-detalle")) { clearInterval(t); showDocument(b.dataset.verDoc); }
+        else if (intentos > 40) clearInterval(t);
+      }, 150);
+    }));
     $$("[data-poliza]").forEach((b)=>b.addEventListener("click",()=>downloadExport(batchId,"csv",b.dataset.poliza)));
     loadBankRec(batchId, "bank-rec");
     const exp = $("#rec-export");
@@ -1518,6 +1795,7 @@ async function viewSources() {
     const editing = sources.find((s) => String(s.id) === String(state.editingSourceId));
     vistaEl().innerHTML = `
       ${isAdmin() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
+        <p class="muted">Una fuente es de dónde sale el dinero: una cuenta de banco, una tarjeta o la caja chica. Cada lote pertenece a una fuente.</p>
         <form id="form-source"><div class="grid-3">
           <div class="field"><label for="src-name">Nombre</label>
             <input id="src-name" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. BBVA nómina, Caja chica oficina"></div>
@@ -1536,7 +1814,7 @@ async function viewSources() {
             <input id="src-opening" name="opening" inputmode="decimal" value="${editing ? centsToInput(editing.opening_balance_cents) : "0.00"}"></div>
           <div class="field"><label for="src-fondo">Fondo fijo caja chica (MXN)</label>
             <input id="src-fondo" name="fixed_fund" inputmode="decimal" value="${editing ? centsToInput(editing.fixed_fund_cents) : "0.00"}">
-            <span class="hint">Solo caja chica: por reponer = fondo − comprobado.</span></div>
+            <span class="hint">Solo caja chica: el monto fijo que debe tener la caja. Por reponer = fondo − comprobado.</span></div>
           <label class="check"><input type="checkbox" name="active" ${!editing || editing.active !== false ? "checked" : ""}> Fuente activa</label>
         </div>
         <p class="form-error" id="src-error" role="alert" hidden></p>
@@ -1610,12 +1888,13 @@ async function viewUsers() {
             <span class="hint">Arriba de este monto, contador/admin aprueba. 0 = todo gasto exige aprobación.</span></div>
         </div><p class="form-error" id="co-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Guardar empresa</button></form></section>
-      <section class="card"><h2>Activación por cliente</h2><p class="muted">Todo apagado en desarrollo. Se enciende por configuración cuando se necesite, sin tocar código.</p>
-      ${(activation.items||[]).map((i)=>`<p><strong>${esc(i.name)}:</strong> <span class="badge ${i.enabled?"badge--ok":"badge--neutral"}">${i.enabled?"Encendido":"Apagado"}</span><br><span class="muted small">Interruptor: ${esc(i.switch)}. Falta: ${esc(i.missing)}</span></p>`).join("")}</section>
-      <section class="card"><h2>Mi MFA</h2><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
+      <section class="card"><h2>Activación por cliente</h2><p class="muted">Funciones opcionales por empresa (SAT, MFA obligatorio, HTTPS, respaldo). Aquí solo se consulta el estado: <strong>no hay botón para encenderlas en esta pantalla</strong>; las activa quien instala el sistema, por configuración, cuando el cliente las necesita. Todo apagado en desarrollo es lo esperado.</p>
+      ${(activation.items||[]).map((i)=>`<p><strong>${esc(i.name)}:</strong> <span class="badge ${i.enabled?"badge--ok":"badge--neutral"}">${i.enabled?"Encendido":"Apagado"}</span><br><span class="muted small">Configuración: ${esc(i.switch)}. Para activarla falta: ${esc(i.missing)}</span></p>`).join("")}</section>
+      <section class="card"><h2>Mi MFA (código extra al entrar)</h2>
+      <p class="muted small">MFA pide un código de 6 dígitos de una app autenticadora en tu teléfono, además de tu contraseña. Es opcional en uso local; actívalo solo si tienes la app lista y guarda los códigos de recuperación.</p><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
       ${me.user&&me.user.mfa_enabled?`<div class="grid-2"><div class="field"><label for="mfa-disable-password">Tu contraseña</label><input id="mfa-disable-password" type="password" autocomplete="current-password"></div><div class="field"><label for="mfa-disable-code">Código MFA vigente</label><input id="mfa-disable-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="actions"><button class="btn btn--ghost" type="button" id="mfa-disable">Desactivar MFA</button></div>`:`<div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div>`}<div id="mfa-box"></div></section>
       <section class="card"><h2>Invitar / crear usuario</h2>
-        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> aprueba y revisa muestra. <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta. <strong>Administrador:</strong> todo, incluidos usuarios.</p>
+        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> aprueba gastos y revisa la muestra de control. <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta. <strong>Administrador:</strong> todo, incluidos usuarios.</p>
         <form id="form-user"><div class="grid-2">
           <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
           <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
@@ -1642,7 +1921,7 @@ async function viewUsers() {
         : emptyState("Sin usuarios", "Crea el primer usuario de tu equipo.")}
       </section>`;
     const disBtn=$("#mfa-disable"); if(disBtn) disBtn.addEventListener("click",async()=>{try{await api("/api/auth/mfa/disable",{method:"POST",body:{password:$("#mfa-disable-password").value,code:$("#mfa-disable-code").value.trim()}});toast("MFA desactivado.");viewUsers();}catch(e){toast(e.message,true);}});
-    const meBtn=$("#mfa-enroll"); if(meBtn) meBtn.addEventListener("click",async()=>{try{const r=await api("/api/auth/mfa/enroll",{method:"POST",body:{}});$("#mfa-box").innerHTML=`<p>Secreto para tu app autenticadora:</p><p><code>${esc(r.secret)}</code></p><p class="muted small">${esc(r.otpauth_url)}</p><div class="field"><label for="mfa-code">Código de 6 dígitos</label><input id="mfa-code" inputmode="numeric"></div><button class="btn btn--primary" type="button" id="mfa-confirm">Confirmar MFA</button>`;$("#mfa-confirm").addEventListener("click",async()=>{try{const c=await api("/api/auth/mfa/confirm",{method:"POST",body:{code:$("#mfa-code").value.trim()}});$("#mfa-box").innerHTML=`<p><strong>MFA activado.</strong> Guarda estos códigos de recuperación fuera del sistema:</p><p><code>${esc((c.recovery_codes||[]).join(" · "))}</code></p>`;toast("MFA activado.");}catch(e){toast(e.message,true);}});}catch(e){toast(e.message,true);}});
+    const meBtn=$("#mfa-enroll"); if(meBtn) meBtn.addEventListener("click",async()=>{try{const r=await api("/api/auth/mfa/enroll",{method:"POST",body:{}});$("#mfa-box").innerHTML=`<p>1. Agrega esta clave en tu app autenticadora. 2. Escribe abajo el código de 6 dígitos que genere. 3. Confirma y guarda los códigos de recuperación:</p><p><code>${esc(r.secret)}</code></p><p class="muted small">${esc(r.otpauth_url)}</p><div class="field"><label for="mfa-code">Código de 6 dígitos</label><input id="mfa-code" inputmode="numeric"></div><button class="btn btn--primary" type="button" id="mfa-confirm">Confirmar MFA</button>`;$("#mfa-confirm").addEventListener("click",async()=>{try{const c=await api("/api/auth/mfa/confirm",{method:"POST",body:{code:$("#mfa-code").value.trim()}});$("#mfa-box").innerHTML=`<p><strong>MFA activado.</strong> Guarda estos códigos de recuperación fuera del sistema:</p><p><code>${esc((c.recovery_codes||[]).join(" · "))}</code></p>`;toast("MFA activado.");}catch(e){toast(e.message,true);}});}catch(e){toast(e.message,true);}});
     $("#form-company").addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const f = formData(ev.target), errEl = $("#co-error"); errEl.hidden = true;
@@ -1672,7 +1951,7 @@ async function viewSessions() {
   try {
     const sessions = asList(await api("/api/auth/sessions"));
     vistaEl().innerHTML = `<section class="card"><h2>Sesiones abiertas (${sessions.length})</h2>
-      <p class="muted">Si ves un dispositivo que no reconoces, revoca su sesión de inmediato.</p>
+      <p class="muted">Cada fila es un dispositivo con tu cuenta abierta. Si ves uno que no reconoces, revoca su sesión: ese dispositivo tendrá que iniciar sesión de nuevo. Revocar no borra datos.</p>
       ${sessions.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Dispositivo</th><th scope="col">Creada</th><th scope="col">Último uso</th>
         <th scope="col">Estado</th><th scope="col">Acciones</th></tr></thead>
@@ -1707,12 +1986,13 @@ async function viewAudit() {
   try {
     const rows = asList(await api("/api/audit"));
     vistaEl().innerHTML = `<section class="card"><h2>Qué ha pasado</h2>
+      <p class="muted">Registro de acciones importantes: quién hizo qué y cuándo. Sirve para explicar cierres, aprobaciones, reversos y conciliaciones. No se edita desde aquí.</p>
       ${rows.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Quién</th><th scope="col">Qué hizo</th><th scope="col">Cuándo</th></tr></thead>
         <tbody>${rows.map((r) => `<tr>
           <td data-label="Quién"><strong>${esc(r.actor_name || "Sistema")}</strong></td>
           <td data-label="Qué hizo">${esc(r.summary || r.action || "—")}
-            ${r.summary && r.action ? `<br><span class="muted small">${esc(r.action)}</span>` : ""}</td>
+            </td>
           <td data-label="Cuándo" class="nowrap">${fmtDateTime(r.created_at)}</td>
         </tr>`).join("")}</tbody></table></div>`
       : emptyState("Sin movimientos en auditoría", "Las acciones importantes (cierres, conciliaciones, sesiones) aparecerán aquí.")}
@@ -1734,3 +2014,165 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   showAuth();
 });
+
+/* ---------- Cierre mensual/anual, saldos y reversos ----------
+   El backend decide checklist, bloqueos y saldos. Aquí solo se muestra
+   y se capturan motivos; nunca se calcula un saldo en el navegador. */
+async function viewPeriods() {
+  loading("Cargando periodos de conciliación…");
+  try {
+    const periods = asList(await api("/api/accounting-periods"));
+    const now = new Date();
+    const last = periods[periods.length - 1];
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Cómo funciona</h2>
+        <p><strong>Esto es conciliación de gastos, no contabilidad general.</strong> El cierre ordena el proceso y deja entrega limpia al contador. Un mes cerrado no se modifica. Si en el mes abierto cae un comprobante de un mes anterior, primero se revisa duplicado; si no lo es, queda <strong>extemporáneo</strong> esperando al contador y, si se aprueba, entra como <strong>ajuste separado</strong> en el mes abierto. Al cerrar, se abre el siguiente con <strong>saldos iniciales = saldos finales</strong> (banco, caja, proveedores, IVA y tránsito). Un error ya aprobado o de mes cerrado se corrige con <strong>reverso</strong> en el mes abierto, nunca borrando el original.</p>
+        ${canCloseExport() ? `<form id="form-periodo"><div class="grid-3">
+          <div class="field"><label for="per-mes">Mes a abrir</label>
+            <select id="per-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
+          <div class="field"><label for="per-anio">Año</label>
+            <input id="per-anio" name="period_year" type="number" min="2000" max="2100" value="${now.getFullYear()}" required></div>
+        </div><p class="hint">Solo el primer periodo o el siguiente en secuencia; no se salta mes. Al cerrar un mes, el siguiente se abre solo.</p>
+        <p class="form-error" id="per-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Abrir periodo</button></form>` : `<p class="muted">Tu rol puede consultar; abrir/cerrar periodos es de contador o administrador.</p>`}
+      </section>
+      <section class="card"><h2>Periodos</h2>
+        ${periods.length ? `<div class="table-wrap"><table>
+          <thead><tr><th scope="col">Periodo</th><th scope="col">Estado</th><th scope="col">Cierres</th><th scope="col">Acciones</th></tr></thead>
+          <tbody>${periods.map((p) => `<tr>
+            <td data-label="Periodo"><strong>${esc(p.label || periodo(p))}</strong></td>
+            <td data-label="Estado">${badge(p.status)}</td>
+            <td data-label="Cierres">veces cerrado: ${esc(p.close_version || 0)}${p.reopen_count ? ` · reaperturas ${esc(p.reopen_count)}` : ""}</td>
+            <td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-period-report="${esc(p.id)}">Ver revisión de cierre y saldos</button></td>
+          </tr>`).join("")}</tbody></table></div>`
+        : emptyState("Sin periodos todavía", "Abre el primer mes de operación; de ahí los saldos se arrastran en cadena.", "")}
+        <div id="periodo-detalle"></div>
+      </section>
+      <section class="card"><h2>Reversos (corrección de errores)</h2>
+        <p class="muted">Reverso total o parcial en el periodo abierto; lo aprueba otra persona. Lo registra el contador o administrador con motivo obligatorio; aquí se aprueba o rechaza. Nunca se borra el documento original.</p>
+        <div id="reversos-lista"><p class="muted">Cargando reversos…</p></div>
+      </section>
+      ${last && last.period_month === 12 && last.status === "cerrado" && canCloseExport() ? `
+      <section class="card"><h2>Cierre anual de conciliación del ejercicio ${esc(last.period_year)}</h2>
+        <p>Diciembre ya cerró. El cierre anual de conciliación bloquea el ejercicio en este proceso, arrastra saldos de control a enero y reinicia el gasto acumulado. No sustituye el cierre contable del contador. Un documento del año cerrado entra después solo como ajuste extemporáneo de ejercicio anterior aprobado.</p>
+        <button class="btn btn--primary" type="button" id="btn-cierre-anual" data-year="${esc(last.period_year)}">Cerrar ejercicio ${esc(last.period_year)}</button>
+      </section>` : ""}`;
+    const form = $("#form-periodo");
+    if (form) form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      try {
+        await api("/api/accounting-periods", { method: "POST", body: { period_year: Number(fd.get("period_year")), period_month: Number(fd.get("period_month")) } });
+        toast("Periodo abierto.");
+        viewPeriods();
+      } catch (err) { const el = $("#per-error"); el.hidden = false; el.textContent = err.message || "No se pudo abrir el periodo."; }
+    });
+    $$("[data-period-report]").forEach((b) => b.addEventListener("click", () => showPeriodReport(b.dataset.periodReport)));
+    const annual = $("#btn-cierre-anual");
+    if (annual) annual.addEventListener("click", async () => {
+      const reason = prompt("Motivo del cierre anual del ejercicio " + annual.dataset.year + ":");
+      if (reason == null) return;
+      try {
+        const ac = await api("/api/accounting-periods/annual-close", { method: "POST", body: { year: Number(annual.dataset.year), reason } });
+        toast(ac.explanation || "Ejercicio cerrado.");
+        viewPeriods();
+      } catch (err) { toast(err.message || "No se pudo cerrar el ejercicio.", true); }
+    });
+    loadAdjustments();
+    if (last) showPeriodReport(last.id);
+  } catch (err) { errorBox(err, "cierres"); }
+}
+
+async function loadAdjustments() {
+  const el = $("#reversos-lista");
+  if (!el) return;
+  try {
+    const items = asList(await api("/api/period-adjustments"));
+    el.innerHTML = items.length ? `<div class="table-wrap"><table>
+      <thead><tr><th scope="col">Tipo</th><th scope="col">Origen → registro</th><th scope="col" class="num">Importe</th><th scope="col">Estado</th><th scope="col">Motivo y efecto</th><th scope="col">Acciones</th></tr></thead>
+      <tbody>${items.map((a) => `<tr>
+        <td data-label="Tipo">${esc(String(a.kind || "").replace(/_/g, " "))}</td>
+        <td data-label="Origen → registro">${esc(periodoHallazgo(a.origin_period))} → ${esc(periodoHallazgo(a.target_period))}</td>
+        <td data-label="Importe" class="num">${money(a.amount_cents)}</td>
+        <td data-label="Estado">${badge(a.status)}</td>
+        <td data-label="Motivo y efecto">${esc(a.reason)}<br><span class="muted small">${esc(a.effect || "")}</span></td>
+        <td data-label="Acciones" class="cell-actions">${a.status === "pendiente" && canCloseExport() ? `
+          <button class="btn btn--ghost btn--sm" type="button" data-reversal-ok="${esc(a.id)}">Aprobar</button>
+          <button class="btn btn--ghost btn--sm" type="button" data-reversal-no="${esc(a.id)}">Rechazar</button>` : ""}</td>
+      </tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">Sin reversos registrados.</p>`;
+    const decide = async (id, decision) => {
+      const reason = prompt("Motivo de la decisión del reverso:");
+      if (!reason) return;
+      try {
+        await api("/api/period-adjustments/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason } });
+        toast("Reverso " + decision + ".");
+        viewPeriods();
+      } catch (err) { toast(err.message || "No se pudo decidir el reverso.", true); }
+    };
+    $$("[data-reversal-ok]").forEach((b) => b.addEventListener("click", () => decide(b.dataset.reversalOk, "aprobado")));
+    $$("[data-reversal-no]").forEach((b) => b.addEventListener("click", () => decide(b.dataset.reversalNo, "rechazado")));
+  } catch (err) { el.innerHTML = `<p class="form-error">${esc(err.message || "No se pudieron cargar los reversos.")}</p>`; }
+}
+
+async function showPeriodReport(id) {
+  const el = $("#periodo-detalle");
+  if (!el) return;
+  el.innerHTML = `<p class="muted">Cargando revisión de cierre y saldos…</p>`;
+  try {
+    const r = await api("/api/accounting-periods/" + encodeURIComponent(id));
+    const p = r.period || {};
+    const balances = asList(r.balances);
+    const checklist = asList(r.checklist);
+    el.innerHTML = `
+      <h3>${esc(p.label || periodo(p))} ${badge(p.status)}</h3>
+      <p>${esc(r.explanation || "")}</p>
+      ${r.next_period ? `<p class="muted">Siguiente periodo: <strong>${esc(r.next_period.label || periodo(r.next_period))}</strong> (${esc(r.next_period.status)}), con saldos iniciales arrastrados.</p>` : ""}
+      <h4>Revisión antes de cerrar</h4><p class="muted small">Bloqueo = no se puede cerrar hasta resolverlo. Advertencia = se puede cerrar con motivo escrito y queda registrado. Correcto = sin problema.</p>
+      <ul>${checklist.map((c) => `<li><strong>${c.severity === "bloqueo" ? "Bloqueo" : c.severity === "advertencia" ? "Advertencia" : "Correcto"}:</strong> ${esc(c.message)} <span class="muted">${esc(c.action || "")}</span></li>`).join("")}</ul>
+      <h4>Saldos: inicial + movimientos normales + ajustes = final</h4>
+      ${balances.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Cuenta</th><th scope="col" class="num">Saldo inicial</th><th scope="col" class="num">Movimientos normales</th><th scope="col" class="num">Ajustes extemporáneos/reversos</th><th scope="col" class="num">Saldo final</th></tr></thead>
+        <tbody>${balances.map((b) => `<tr>
+          <td data-label="Cuenta">${esc(b.account_label || b.account_key)}${b.note ? `<br><span class="muted small">${esc(b.note)}</span>` : ""}</td>
+          <td data-label="Saldo inicial" class="num">${money(b.opening_cents)}</td>
+          <td data-label="Movimientos normales" class="num">${money(b.movements_cents)}</td>
+          <td data-label="Ajustes" class="num">${money(b.adjustments_cents)}</td>
+          <td data-label="Saldo final" class="num"><strong>${money(b.closing_cents)}</strong></td>
+        </tr>`).join("")}</tbody></table></div>` : `<p class="muted">Sin saldos todavía.</p>`}
+      ${canCloseExport() && p.status !== "cerrado" ? `<div class="actions">
+        <button class="btn btn--ghost" type="button" id="btn-period-review" title="Marca el mes como en revisión de cierre, antes de cerrarlo">Poner en revisión de cierre</button>
+        <button class="btn btn--primary" type="button" id="btn-period-close" ${asList(r.blockers).length ? "disabled" : ""}>Cerrar mes y abrir el siguiente</button>
+        ${asList(r.blockers).length ? `<span class="muted">Hay bloqueos: resuélvelos antes de cerrar.</span>` : ""}
+      </div>` : ""}
+      ${canCloseExport() && p.status === "cerrado" ? `<div class="actions">
+        <button class="btn btn--ghost" type="button" id="btn-period-reopen">Reabrir excepcionalmente (con motivo)</button>
+      </div>` : ""}`;
+    const review = $("#btn-period-review");
+    if (review) review.addEventListener("click", async () => {
+      try { await api("/api/accounting-periods/" + encodeURIComponent(id) + "/review", { method: "POST", body: {} }); toast("Periodo en revisión de cierre."); viewPeriods(); }
+      catch (err) { toast(err.message || "No se pudo poner en revisión.", true); }
+    });
+    const close = $("#btn-period-close");
+    if (close) close.addEventListener("click", async () => {
+      const warnings = asList(r.warnings);
+      let reason = "";
+      if (warnings.length) {
+        reason = prompt("El periodo tiene advertencias:\n- " + warnings.join("\n- ") + "\n\nEscribe el motivo para cerrar así (las partidas en tránsito se arrastran explicadas):") || "";
+        if (!reason) return;
+      }
+      try {
+        const out = await api("/api/accounting-periods/" + encodeURIComponent(id) + "/close", { method: "POST", body: { reason, override: warnings.length > 0 } });
+        toast("Mes cerrado. Siguiente periodo abierto con saldos arrastrados" + (out.next_period ? ": " + (out.next_period.label || "") : "") + ".");
+        viewPeriods();
+      } catch (err) { toast(err.message || "No se pudo cerrar el mes.", true); }
+    });
+    const reopen = $("#btn-period-reopen");
+    if (reopen) reopen.addEventListener("click", async () => {
+      const reason = prompt("Reabrir un mes cerrado es excepcional. Lo normal es un ajuste/reverso en el mes abierto.\nMotivo de la reapertura:");
+      if (!reason) return;
+      try { await api("/api/accounting-periods/" + encodeURIComponent(id) + "/reopen", { method: "POST", body: { reason } }); toast("Periodo reabierto en revisión."); viewPeriods(); }
+      catch (err) { toast(err.message || "No se pudo reabrir.", true); }
+    });
+  } catch (err) { el.innerHTML = `<p class="form-error">${esc(err.message || "No se pudo cargar el periodo.")}</p>`; }
+}

@@ -34,6 +34,9 @@ func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID stri
 	}
 	out := []rec.Suggestion{}
 	for _, d := range docs {
+		if !matchable(d) {
+			continue
+		}
 		for _, t := range txns {
 			// a transaction partially matched can still take more documents
 			remaining := t.AmountCents
@@ -68,26 +71,56 @@ func (s MatchingService) ensureOpen(ctx context.Context, tenantID, batchID strin
 	if b.Status == "cerrado" {
 		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo para cambiar la conciliación")
 	}
-	return nil
+	return ensureAccountingPeriodOpen(ctx, s.Repo, tenantID, b.PeriodYear, b.PeriodMonth)
+}
+
+// matchable: duplicado y requiere_revision no se concilian; un
+// extemporáneo con aprobación pendiente tampoco, hasta que contador o
+// admin lo apruebe con motivo.
+func matchable(d rec.Document) bool {
+	if d.Status == "duplicado" || d.Status == "requiere_revision" {
+		return false
+	}
+	if d.Extemporaneous && d.ApprovalStatus == "pendiente" {
+		return false
+	}
+	return true
+}
+
+func matchBlockReason(d *rec.Document) string {
+	switch {
+	case d.Status == "duplicado":
+		return "ese comprobante es duplicado y no se concilia; concilia el original"
+	case d.Extemporaneous && d.ApprovalStatus == "pendiente":
+		return "ese comprobante es extemporáneo y tiene la aprobación pendiente; lo aprueba contador o administrador con un motivo antes de conciliarlo"
+	case d.Status == "requiere_revision":
+		return "ese comprobante requiere revisión y no se concilia hasta corregirlo o aprobarlo: " + d.ReviewReason
+	}
+	return ""
 }
 
 func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, txnID string) ([]rec.Match, error) {
-	if txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID); err == nil {
-		if err := s.ensureOpen(ctx, a.TenantID, txn.BatchID); err != nil {
-			return nil, err
-		}
+	txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureOpen(ctx, a.TenantID, txn.BatchID); err != nil {
+		return nil, err
 	}
 	// score/explanation per document for the audit trail
 	scores := map[string]int{}
 	explanations := map[string]string{}
-	if txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID); err == nil {
-		for _, id := range docIDs {
-			if d, err := s.Repo.GetDocument(ctx, a.TenantID, id); err == nil {
-				if score, exp, ok := rec.ScoreMatch(*d, *txn, 1<<62, -1); ok {
-					scores[id] = score
-					explanations[id] = "Conciliación manual. " + exp
-				}
-			}
+	for _, id := range docIDs {
+		d, err := s.Repo.GetDocument(ctx, a.TenantID, id)
+		if err != nil {
+			return nil, err
+		}
+		if reason := matchBlockReason(d); reason != "" {
+			return nil, shared.Validation(reason)
+		}
+		if score, exp, ok := rec.ScoreMatch(*d, *txn, 1<<62, -1); ok {
+			scores[id] = score
+			explanations[id] = "Conciliación manual. " + exp
 		}
 	}
 	matches, err := s.Repo.CreateMatches(ctx, a.TenantID, a.ID, txnID, docIDs, "manual", scores, explanations)

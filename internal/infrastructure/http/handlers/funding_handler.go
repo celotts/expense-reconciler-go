@@ -89,12 +89,22 @@ func (h FundingHandler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h FundingHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req dto.FundingRequest
 	if !Decode(w, r, &req) {
 		return
 	}
 	actor := middleware.ActorFrom(r.Context())
-	f, err := fundingFrom(req, actor.TenantID, r.PathValue("id"))
+	// Primero que exista en mi empresa: una fuente de otra empresa es 404
+	// y no se actualiza ni se audita como si hubiera pasado.
+	if _, err := h.Repo.GetFunding(r.Context(), actor.TenantID, id); err != nil {
+		WriteError(w, err)
+		return
+	}
+	f, err := fundingFrom(req, actor.TenantID, id)
 	if err != nil {
 		WriteError(w, err)
 		return

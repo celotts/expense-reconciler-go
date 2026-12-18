@@ -42,6 +42,27 @@ func (s BatchService) CreateWithBalances(ctx context.Context, a Actor, fundingID
 	if err != nil {
 		return nil, err
 	}
+	if err := ensureAccountingPeriodOpen(ctx, s.Repo, a.TenantID, year, month); err != nil {
+		return nil, err
+	}
+	// Saldo inicial arrastrado: si el mes anterior cerró, el inicial de
+	// este lote es el final de esa fuente, no el saldo estático de la
+	// fuente. Solo se respeta un inicial capturado a mano si no hay cierre.
+	if opening == nil {
+		opening = carriedOpeningCents(ctx, s.Repo, a.TenantID, fundingID, year, month)
+	}
+	if !complementary {
+		batches, err := s.Repo.ListBatches(ctx, a.TenantID)
+		if err != nil {
+			return nil, err
+		}
+		for _, existing := range batches {
+			if existing.FundingSourceID == fundingID && existing.PeriodYear == year &&
+				existing.PeriodMonth == month && existing.Status == "cerrado" {
+				return nil, shared.Conflict(fmt.Sprintf("ya hay un lote cerrado de %s para el periodo %04d-%02d (%s); no se crea otro lote normal de ese periodo, usa un lote complementario o reabre el cerrado con un motivo", funding.Name, year, month, existing.Folio))
+			}
+		}
+	}
 	for attempt := 0; attempt < 20; attempt++ {
 		seq, err := s.Repo.NextFolioSeq(ctx, a.TenantID, year, month)
 		if err != nil {
@@ -80,9 +101,32 @@ func (s BatchService) Close(ctx context.Context, a Actor, id, reason string, ove
 	if b.Status == "cerrado" {
 		return nil, shared.Conflict("ese lote ya está cerrado")
 	}
+	if err := ensureAccountingPeriodOpen(ctx, s.Repo, a.TenantID, b.PeriodYear, b.PeriodMonth); err != nil {
+		return nil, err
+	}
 	pd, pt, rd, err := s.Repo.BatchPendingCounts(ctx, a.TenantID, id)
 	if err != nil {
 		return nil, err
+	}
+	// Aprobación pendiente (incluida la extemporánea) NO se salta con
+	// override: el override solo cubre diferencia/pendientes de
+	// conciliación con motivo, nunca una aprobación que falta.
+	docs, err := s.Repo.ListDocuments(ctx, a.TenantID, id, "", "")
+	if err != nil {
+		return nil, err
+	}
+	approvalPending, extempPending := 0, 0
+	for _, d := range docs {
+		if d.Status == "duplicado" || d.ApprovalStatus != "pendiente" {
+			continue
+		}
+		approvalPending++
+		if d.Extemporaneous || rec.IsExtemporaneous(d, b) {
+			extempPending++
+		}
+	}
+	if approvalPending > 0 {
+		return nil, shared.Validation(fmt.Sprintf("El lote no se puede cerrar todavía: hay %d comprobante(s) con aprobación pendiente (%d extemporáneo(s)); la aprobación pendiente no se salta con el cierre con autorización, primero aprueba o rechaza cada comprobante.", approvalPending, extempPending))
 	}
 	blockers := rec.CloseBlockers(*b, pd, pt, rd)
 	if len(blockers) > 0 && !override {
@@ -115,6 +159,9 @@ func (s BatchService) Reopen(ctx context.Context, a Actor, id, reason string) (*
 	}
 	if b.Status != "cerrado" {
 		return nil, shared.Conflict("ese lote no está cerrado")
+	}
+	if err := ensureAccountingPeriodOpen(ctx, s.Repo, a.TenantID, b.PeriodYear, b.PeriodMonth); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(reason) == "" {
 		return nil, shared.Validation("escribe el motivo de la reapertura")
