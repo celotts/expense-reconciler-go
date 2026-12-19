@@ -90,6 +90,72 @@ func findingNote(d *rec.Document) string {
 	return ""
 }
 
+// resolveFunding fija el origen del dinero: el elegido o, por defecto, el
+// del lote. La fuente debe existir en la misma empresa (tenant del JWT);
+// otra empresa se ve como no encontrada. Devuelve el motivo de fondos (""
+// si alcanza o si el tipo no bloquea: banco/efectivo).
+func (s IngestionService) resolveFunding(ctx context.Context, d *rec.Document, batch *rec.Batch) (string, error) {
+	if s.Repo == nil {
+		return "", nil
+	}
+	if d.FundingSourceID == "" && batch != nil {
+		d.FundingSourceID = batch.FundingSourceID
+	}
+	if d.FundingSourceID == "" {
+		return "Falta elegir el origen del dinero: banco, caja chica, tarjeta, efectivo empleado o anticipo.", nil
+	}
+	var src *rec.FundingSource
+	var err error
+	func() {
+		defer func() { _ = recover() }()
+		src, err = s.Repo.GetFunding(ctx, d.TenantID, d.FundingSourceID)
+	}()
+	if err != nil || src == nil {
+		return "", shared.Validation("el origen del dinero elegido no existe en esta empresa; elige una fuente válida")
+	}
+	d.FundingSourceName, d.FundingType, d.FundingResponsibleName = src.Name, src.Type, src.ResponsibleName
+	if (src.Type == "anticipo" || src.Type == "efectivo_empleado") && strings.TrimSpace(src.ResponsibleName) != "" {
+		d.ResponsibleName = src.ResponsibleName
+	}
+	var reserved int64
+	if d.ID != "" {
+		var existing *rec.Document
+		func() {
+			defer func() { _ = recover() }()
+			existing, _ = s.Repo.GetDocument(ctx, d.TenantID, d.ID)
+		}()
+		if existing != nil && existing.FundingSourceID == d.FundingSourceID &&
+			existing.ApprovalStatus != "rechazado" {
+			// Solo se suma de vuelta lo que los agregados vivos de la
+			// fuente ya descontaron por este mismo comprobante. Si el
+			// disponible actual todavía no lo incluye (p. ej. quedó en
+			// revisión sin fondos), no se inventa una reserva: aprobar
+			// revalida contra los fondos reales de ahora y se bloquea.
+			var counted int64
+			switch {
+			case existing.Status == "pendiente" || existing.Status == "requiere_revision":
+				counted = src.PorComprobarCents
+			case (existing.Status == "validado" || existing.Status == "conciliado") &&
+				!(existing.Extemporaneous && existing.ApprovalStatus == "pendiente"):
+				// Un extemporáneo pendiente aún no entra en comprobado:
+				// aprobarlo consume fondos de ahora, sin reserva previa.
+				if src.Type == "tarjeta" {
+					counted = src.MatchedCents + src.SinCargoCents
+				} else {
+					counted = src.ComprobadoCents
+				}
+			}
+			if counted > existing.TotalCents {
+				counted = existing.TotalCents
+			}
+			if counted > 0 {
+				reserved = counted
+			}
+		}
+	}
+	return rec.FundingIssue(*src, d.TotalCents, reserved, d.ResponsibleName, d.Currency), nil
+}
+
 // finalize applies duplicate-content detection and the arithmetic gate.
 // Prioridad de motivos: duplicado > aritmética > RFC receptor > lectura
 // pendiente > total > fecha > extemporáneo sin aprobar > foto > validado.
@@ -109,6 +175,19 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 	receiverMismatch := s.applyAccounting(ctx, d)
 	if d.Currency == "" {
 		d.Currency = "MXN"
+	}
+	fundingIssue, fundingErr := s.resolveFunding(ctx, d, batch)
+	if fundingErr != nil {
+		return fundingErr
+	}
+	// Sin fondos nunca hay autoaprobación por política (applyAccounting ya
+	// pudo marcar aprobado): queda pendiente aunque otro motivo más grave
+	// (duplicado/aritmética) decida el estado final.
+	if fundingIssue != "" && d.ApprovalStatus != "rechazado" {
+		d.RequiresApproval = true
+		d.ApprovalStatus = "pendiente"
+		d.ApproverID, d.ApproverName, d.ApprovedAt = "", "", nil
+		d.ApprovalReason = fundingIssue
 	}
 	if d.SubtotalCents == 0 && d.TaxCents == 0 && d.DiscountCents == 0 && d.TotalCents != 0 && !pending {
 		d.SubtotalCents = d.TotalCents
@@ -144,6 +223,14 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 			d.ReviewReason = "Parece el mismo comprobante que uno ya registrado (mismo emisor, folio/UUID, total y fecha). No cuenta en los totales."
 			return nil
 		}
+	}
+	// Fondos antes que aritmética/fecha: el hallazgo SIN_FONDOS_FUENTE
+	// debe verse y el gasto no entra validado ni aprobado en silencio.
+	// (El duplicado ya salió arriba: sigue duplicado y no suma.)
+	if fundingIssue != "" {
+		d.Status = "requiere_revision"
+		d.ReviewReason = fundingIssue
+		return nil
 	}
 	if reason := rec.ArithmeticGateWithRetentions(d.SubtotalCents, d.TaxCents, d.DiscountCents, d.RetentionISRCents, d.RetentionIVACents, d.TotalCents); reason != "" {
 		d.Status = "requiere_revision"
@@ -286,6 +373,13 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	if decision == "rechazado" && d.Status == "conciliado" {
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de rechazarlo")
 	}
+	if decision == "aprobado" {
+		if issue, ferr := s.resolveFunding(ctx, d, batch); ferr != nil {
+			return nil, ferr
+		} else if issue != "" {
+			return nil, shared.Validation(issue + " No se puede aprobar hasta resolverlo.")
+		}
+	}
 	now := time.Now()
 	d.ApprovalStatus = decision
 	d.ApproverID = a.ID
@@ -411,6 +505,9 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	}
 	d.TenantID = a.TenantID
 	d.BatchID = existing.BatchID
+	if d.FundingSourceID == "" {
+		d.FundingSourceID = existing.FundingSourceID
+	}
 	d.CreatedBy = existing.CreatedBy
 	if d.ResponsibleName == "" {
 		d.ResponsibleName = existing.ResponsibleName
@@ -641,6 +738,10 @@ func magicMatches(ext string, data []byte) bool {
 }
 
 func (s IngestionService) Upload(ctx context.Context, a Actor, batchID string, files []UploadFile) ([]UploadResult, error) {
+	return s.UploadWithFunding(ctx, a, batchID, "", files)
+}
+
+func (s IngestionService) UploadWithFunding(ctx context.Context, a Actor, batchID, fundingSourceID string, files []UploadFile) ([]UploadResult, error) {
 	if err := s.ensureBatchOpen(ctx, a.TenantID, batchID); err != nil {
 		return nil, err
 	}
@@ -651,7 +752,7 @@ func (s IngestionService) Upload(ctx context.Context, a Actor, batchID string, f
 		return nil, shared.Validation("no llegó ningún archivo")
 	}
 	results := RunOrdered(WorkerPool{Workers: 1}, len(files), func(i int) UploadResult {
-		doc, err := s.uploadOne(ctx, a, batchID, files[i])
+		doc, err := s.uploadOne(ctx, a, batchID, fundingSourceID, files[i])
 		return UploadResult{Document: doc, Err: err}
 	})
 	extemp, duplicados := 0, 0
@@ -672,7 +773,7 @@ func (s IngestionService) Upload(ctx context.Context, a Actor, batchID string, f
 	return results, nil
 }
 
-func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID string, f UploadFile) (*rec.Document, error) {
+func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundingSourceID string, f UploadFile) (*rec.Document, error) {
 	ext := strings.ToLower(filepath.Ext(f.Name))
 	mime, ok := allowedExt[ext]
 	if !ok {
@@ -693,7 +794,7 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID string
 		return nil, shared.Conflict(fmt.Sprintf("el archivo %s ya se había subido antes (mismo contenido); no se guardó otra copia", f.Name))
 	}
 	d := &rec.Document{
-		ID: security.NewID(), TenantID: a.TenantID, BatchID: batchID, CreatedBy: a.ID, ResponsibleName: a.Name,
+		ID: security.NewID(), TenantID: a.TenantID, BatchID: batchID, FundingSourceID: fundingSourceID, CreatedBy: a.ID, ResponsibleName: a.Name,
 		FileName: filepath.Base(f.Name), Mime: mime, SizeBytes: int64(len(f.Data)), SHA256: sha,
 		Currency: "MXN",
 	}

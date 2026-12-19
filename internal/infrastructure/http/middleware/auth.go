@@ -51,6 +51,11 @@ func (a Authenticator) Handler(next http.Handler) http.Handler {
 			unauthorized(w)
 			return
 		}
+		if h := holderFrom(r.Context()); h != nil {
+			// Para que el detector atribuya el evento a la empresa del
+			// JWT ya verificado, nunca a datos que mande el cliente.
+			h.tenantID, h.actorID, h.actorName, h.role = claims.TenantID, claims.Subject, claims.Name, claims.Role
+		}
 		if a.SessionActive != nil && !a.SessionActive(r.Context(), claims) {
 			unauthorized(w)
 			return

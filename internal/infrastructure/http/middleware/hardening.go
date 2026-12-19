@@ -1,11 +1,81 @@
 package middleware
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"log"
 	"net/http"
 	"runtime/debug"
+	"strings"
+	"time"
 )
+
+const (
+	// MaxJSONBodyBytes es el límite de los cuerpos JSON de la API.
+	MaxJSONBodyBytes = 1 << 20
+	// Drenar un poco más que el límite permite entregar el 413 sin que el
+	// servidor cierre el socket mientras el cliente todavía sube el cuerpo
+	// (eso convertía la respuesta en un URLError/reset para el cliente).
+	// El tope evita convertir el drenado en una vía de DoS sin límite.
+	maxJSONDrainBytes = 2 << 20
+)
+
+// JSONBodyLimit rechaza cuerpos no-multipart mayores a 1 MiB antes de auth:
+// si auth rechazaba primero sin leer el cuerpo, Go cerraba la conexión con
+// ~1 MiB sin drenar y el cliente no recibía ni el 401 ni el 413. Las subidas
+// multipart (tickets/estados) conservan sus límites propios en handlers.
+func JSONBodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || !strings.HasPrefix(r.URL.Path, "/api/") ||
+			(r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		media := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
+		if media == "multipart/form-data" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength > MaxJSONBodyBytes {
+			drainRequestBody(w, r, maxJSONDrainBytes)
+			if r.ContentLength > maxJSONDrainBytes {
+				w.Header().Set("Connection", "close")
+			}
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "el cuerpo de la petición supera el límite de 1 MB")
+			return
+		}
+		if r.ContentLength < 0 {
+			// Chunked: sin longitud declarada hay que leer con tope antes de
+			// auth para no cerrar con el cuerpo sin drenar.
+			body, err := io.ReadAll(io.LimitReader(r.Body, MaxJSONBodyBytes+1))
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, "no se pudo leer el cuerpo de la petición")
+				return
+			}
+			if len(body) > MaxJSONBodyBytes {
+				drainRequestBody(w, r, maxJSONDrainBytes-MaxJSONBodyBytes)
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "el cuerpo de la petición supera el límite de 1 MB")
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func drainRequestBody(w http.ResponseWriter, r *http.Request, max int64) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, max))
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
 
 // trackingWriter recuerda si ya se escribió la respuesta y puede suprimir
 // el cuerpo cuando MethodNotAllowedJSON ya respondió en JSON.

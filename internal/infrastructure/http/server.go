@@ -34,14 +34,14 @@ type App struct {
 	Pool    *pgxpool.Pool
 	Handler http.Handler
 
-	tenants  tenant.Repository
-	users    domauth.Repository
-	repo     rec.Repository
-	audit    audit.Repository
-	authSvc  appauth.Service
-	batchSvc apprec.BatchService
-	ingest   apprec.IngestionService
-	matching apprec.MatchingService
+	tenants   tenant.Repository
+	users     domauth.Repository
+	repo      rec.Repository
+	audit     audit.Repository
+	authSvc   appauth.Service
+	batchSvc  apprec.BatchService
+	ingest    apprec.IngestionService
+	matching  apprec.MatchingService
 	periodSvc apprec.PeriodService
 }
 
@@ -107,6 +107,8 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		Audit: a.audit, AuditFn: auditFn,
 	}
 	actH := handlers.ActivationHandler{Config: a.Config, Auth: authH}
+	detector := middleware.NewSecurityDetector(auditFn)
+	secH := handlers.SecurityHandler{Detector: detector}
 	periodH := handlers.PeriodHandler{Service: a.periodSvc}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
 
@@ -153,6 +155,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	admin := []string{domauth.RoleAdmin}
 
 	loginLimit := middleware.NewRateLimiter(30, time.Minute)
+	failedLoginLimit := middleware.NewFailedLoginLimiter()
 	mux.Handle("GET /health", healthH)
 	// Config pública mínima para el login: solo dice si la demo está
 	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
@@ -181,7 +184,9 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		}
 		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": false})
 	}))
-	mux.Handle("POST /api/auth/login", loginLimit.Handler(http.HandlerFunc(authH.Login)))
+	// Solo fallos: un límite global por IP bloquearía el login legítimo
+	// después de un ataque contra otra cuenta desde la misma red.
+	mux.Handle("POST /api/auth/login", failedLoginLimit.Handler(http.HandlerFunc(authH.Login)))
 	if a.Config.AllowPublicRegister {
 		mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
 	} else {
@@ -249,6 +254,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/documents/{id}/spot-check", protect(aprueba, docH.SpotCheck))
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
+	mux.Handle("GET /api/security-events", protect(contador, secH.List))
 	mux.Handle("GET /api/export", protect(contador, matchH.ExportFile))
 
 	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
@@ -295,9 +301,11 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 			return
 		}
-		general.Handler(mux).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
+		general.Handler(middleware.JSONBodyLimit(mux)).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
 	})
-	return middleware.SecurityHeaders(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP)), a.Config.TrustProxy)
+	// Detector fuera de Recovery/rate-limit para ver también 429 y 500;
+	// solo observa y registra, no bloquea peticiones legítimas.
+	return middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy)
 }
 
 func (a *App) Server() *http.Server {

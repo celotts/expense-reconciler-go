@@ -27,7 +27,7 @@ type DocumentHandler struct {
 
 func docFrom(req dto.DocumentRequest) *rec.Document {
 	return &rec.Document{
-		BatchID: req.BatchID, Kind: req.Kind, IssuerRFC: req.IssuerRFC, IssuerName: req.IssuerName,
+		BatchID: req.BatchID, FundingSourceID: req.FundingSourceID, Kind: req.Kind, IssuerRFC: req.IssuerRFC, IssuerName: req.IssuerName,
 		ReceiverRFC: req.ReceiverRFC, Folio: req.Folio, UUID: req.UUID, IssuedAt: req.IssuedAt,
 		SubtotalCents: req.SubtotalCents, TaxCents: req.TaxCents, DiscountCents: req.DiscountCents,
 		TotalCents: req.TotalCents, Currency: req.Currency, Category: req.Category, Description: req.Description,
@@ -70,7 +70,7 @@ func (h DocumentHandler) Manual(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
-	if !queryIDValido(w, req.BatchID, "batch_id") {
+	if !queryIDValido(w, req.BatchID, "batch_id") || !queryIDValido(w, req.FundingSourceID, "funding_source_id") {
 		return
 	}
 	d, err := h.Service.CreateManual(r.Context(), middleware.ActorFrom(r.Context()), docFrom(req))
@@ -96,11 +96,12 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	// Los temporales del multipart son copias de originales: no quedan en disco.
 	defer func() { _ = r.MultipartForm.RemoveAll() }()
 	batchID := r.FormValue("batch_id")
+	fundingSourceID := r.FormValue("funding_source_id")
 	if batchID == "" {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "falta el lote (batch_id) para subir comprobantes"})
 		return
 	}
-	if !queryIDValido(w, batchID, "batch_id") {
+	if !queryIDValido(w, batchID, "batch_id") || !queryIDValido(w, fundingSourceID, "funding_source_id") {
 		return
 	}
 	totalFiles := 0
@@ -136,7 +137,7 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 			files = append(files, apprec.UploadFile{Name: fh.Filename, Mime: fh.Header.Get("Content-Type"), Data: data})
 		}
 	}
-	results, err := h.Service.Upload(r.Context(), middleware.ActorFrom(r.Context()), batchID, files)
+	results, err := h.Service.UploadWithFunding(r.Context(), middleware.ActorFrom(r.Context()), batchID, fundingSourceID, files)
 	if err != nil {
 		WriteError(w, err)
 		return
@@ -220,7 +221,7 @@ func (h DocumentHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
-	if !queryIDValido(w, req.BatchID, "batch_id") {
+	if !queryIDValido(w, req.BatchID, "batch_id") || !queryIDValido(w, req.FundingSourceID, "funding_source_id") {
 		return
 	}
 	d := docFrom(req)

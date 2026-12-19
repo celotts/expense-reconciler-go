@@ -247,6 +247,17 @@ func EvaluateFindings(d Document, batch *Batch, now time.Time) []Finding {
 		})
 	}
 
+	// Origen del dinero / fondos: el motivo lo decidió el backend al
+	// guardar; aquí solo se estructura para el modal.
+	if strings.Contains(d.ReviewReason, "Sin fondos suficientes") || strings.Contains(d.ReviewReason, "origen del dinero") || strings.Contains(d.ReviewReason, "El origen «") {
+		add(Finding{
+			Code:     "SIN_FONDOS_FUENTE",
+			Severity: "error",
+			Message:  d.ReviewReason,
+			Action:   "No se aprueba en silencio: repone la caja, autoriza el excedente, paga la tarjeta o cambia el origen del dinero y vuelve a guardar.",
+		})
+	}
+
 	// PPD sin complemento de pago.
 	if d.MissingComplement || (strings.EqualFold(strings.TrimSpace(d.PaymentMethod), "PPD") && !d.HasPaymentComplement) {
 		add(Finding{

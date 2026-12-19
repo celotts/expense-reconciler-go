@@ -13,12 +13,16 @@ const store = {
   get batchId() { return localStorage.getItem("gr_batch_id") || ""; },
   set batchId(v) { if (v) localStorage.setItem("gr_batch_id", String(v)); else localStorage.removeItem("gr_batch_id"); },
   saveSession(d) {
+    const tenantAntes = this.tenant;
+    const tenantNuevo = d.tenant || tenantAntes;
+    const clave = (t) => t ? String(t.id ?? t.rfc ?? t.name ?? "") : "";
+    if (tenantAntes && tenantNuevo && clave(tenantAntes) !== clave(tenantNuevo)) resetDocumentContext();
     if (d.access_token) localStorage.setItem("gr_access", d.access_token);
     if (d.refresh_token) localStorage.setItem("gr_refresh", d.refresh_token);
     if (d.user) localStorage.setItem("gr_user", JSON.stringify(d.user));
     if (d.tenant) localStorage.setItem("gr_tenant", JSON.stringify(d.tenant));
   },
-  clear() { ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k)); },
+  clear() { ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k)); resetDocumentContext(); },
 };
 
 const docFilters = { status: "", q: "", sort: "escaneo", dir: 1, dupView: false, dupOf: "" };
@@ -27,10 +31,35 @@ const state = {
   batches: [],
   sources: [],
   docDetailId: null,
+  docDetailBatchId: "",
+  docDetailDocBatchId: "",
+  docDetailTenantKey: "",
   originalUrl: null,
   editingSourceId: null,
   batchDetailId: null,
 };
+
+function tenantKey() {
+  const t = store.tenant;
+  return t ? String(t.id ?? t.rfc ?? t.name ?? "") : "";
+}
+function clearDocumentDetail() {
+  state.docDetailId = null;
+  state.docDetailBatchId = "";
+  state.docDetailDocBatchId = "";
+  state.docDetailTenantKey = "";
+  if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
+  const box = document.querySelector("#doc-detalle");
+  if (box) box.innerHTML = "";
+}
+function resetDocumentFilters() {
+  Object.assign(docFilters, { status: "", q: "", sort: "escaneo", dir: 1, dupView: false, dupOf: "" });
+}
+function resetDocumentContext() {
+  clearDocumentDetail();
+  resetDocumentFilters();
+  state.batchDetailId = null;
+}
 
 /* ---------- Utilidades ---------- */
 function esc(v) {
@@ -81,7 +110,7 @@ const STATUS = {
   validado: ["Validado", "ok"], requiere_revision: ["Requiere revisión", "warn"],
   duplicado: ["Duplicado", "bad"], conciliado: ["Conciliado", "ok"], pendiente: ["Pendiente", "info"],
   sin_conciliar: ["Sin conciliar", "warn"], ignorado: ["Ignorado", "neutral"],
-  banco: ["Banco", "info"], caja_chica: ["Caja chica", "warn"], tarjeta: ["Tarjeta", "info"],
+  banco: ["Banco", "info"], caja_chica: ["Caja chica", "warn"], tarjeta: ["Tarjeta", "info"], efectivo_empleado: ["Efectivo empleado", "warn"], anticipo: ["Anticipo / préstamo interno", "info"],
   aprobado: ["Aprobado", "ok"], rechazado: ["Rechazado", "bad"],
   vigente: ["CFDI vigente", "ok"], cancelado: ["CFDI cancelado", "bad"], desconocido: ["CFDI por verificar", "warn"], no_aplica: ["Sin CFDI", "neutral"], sin_verificar: ["SAT sin verificar", "warn"], no_encontrado: ["SAT no encontrado", "bad"],
 };
@@ -92,7 +121,7 @@ function badge(status) {
 /* Hallazgos: la decisión es del backend (findings[]). El front solo los
    pinta; nunca calcula extemporáneo comparando fechas. Si findings no
    viene (backend viejo), se arma el aviso con los campos de siempre. */
-const HALLAZGO_LABEL = { EXTEMPORANEO: "Extemporáneo", EJERCICIO_ANTERIOR: "Ejercicio anterior", DUPLICADO: "Duplicado" };
+const HALLAZGO_LABEL = { EXTEMPORANEO: "Extemporáneo", EJERCICIO_ANTERIOR: "Ejercicio anterior", DUPLICADO: "Duplicado", SIN_FONDOS_FUENTE: "Sin fondos en la fuente" };
 function hallazgosDe(d) {
   if (!d) return [];
   if (Array.isArray(d.findings)) return d.findings.filter(Boolean);
@@ -513,7 +542,7 @@ async function api(path, opts = {}, attempts = 0, refreshed = false) {
     if (!refreshed && store.refresh && await doRefresh()) return api(path, opts, attempts + 1, true);
     throw sessionExpired();
   }
-  if (!res.ok) throw new Error(await errorMessage(res, path));
+  if (!res.ok) { const err = new Error(await errorMessage(res, path)); err.status = res.status; throw err; }
   if (res.status === 204) return null;
   const ct = res.headers.get("content-type") || "";
   return ct.includes("json") ? res.json() : res.text();
@@ -588,7 +617,7 @@ async function fetchBlob(path, attempts = 0, refreshed = false) {
     if (!refreshed && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1, true);
     throw sessionExpired();
   }
-  if (!res.ok) throw new Error(await errorMessage(res, path));
+  if (!res.ok) { const err = new Error(await errorMessage(res, path)); err.status = res.status; throw err; }
   return res;
 }
 async function downloadExport(batchId, format, type) {
@@ -633,6 +662,21 @@ async function loadSources(force) {
   if (!state.sources.length || force) state.sources = asList(await api("/api/funding-sources"));
   return state.sources;
 }
+/* Origen del dinero: el front solo pinta el saldo vivo que manda el
+   backend (disponible_cents); nunca calcula fondos. */
+function fuenteDisponibleTxt(src) {
+  if (src.type === "tarjeta" && !(Number(src.credit_limit_cents) > 0)) return "sin límite capturado";
+  if (src.type === "efectivo_empleado") return "por reembolsar " + money(src.por_reembolsar_cents);
+  return "disponible " + money(src.disponible_cents);
+}
+function fundingSelectorHtml(id, selectedId, label) {
+  const activas = (state.sources || []).filter((src) => src.active !== false);
+  const opts = activas.map((src) =>
+    `<option value="${esc(src.id)}" ${String(src.id) === String(selectedId || "") ? "selected" : ""}>${esc(src.name)} · ${(STATUS[src.type] || [src.type])[0]}${src.responsible_name ? " · " + esc(src.responsible_name) : ""} · ${esc(fuenteDisponibleTxt(src))}</option>`).join("");
+  return `<div class="field"><label for="${id}">${esc(label || "Origen del dinero (¿de dónde salió?)")}</label>
+    <select id="${id}" name="funding_source_id" required>${opts || `<option value="">Primero crea una fuente en Fuentes de fondos</option>`}</select>
+    <span class="hint">Si no alcanza en caja, anticipo o tarjeta con límite, quedará en revisión con motivo. Banco exige movimiento; efectivo crea por reembolsar.</span></div>`;
+}
 function batchSelectorHtml(id) {
   if (!state.batches.length) return "";
   const opts = state.batches.map((b) =>
@@ -641,14 +685,14 @@ function batchSelectorHtml(id) {
 }
 function bindBatchSelector(id, rerender) {
   const sel = document.getElementById(id);
-  if (sel) sel.addEventListener("change", () => { store.batchId = sel.value; rerender(); });
+  if (sel) sel.addEventListener("change", () => { store.batchId = sel.value; clearDocumentDetail(); rerender(); });
 }
 function noBatchHtml() {
   return emptyState("Todavía no hay lotes", "Crea primero un lote (por ejemplo, el de este mes) para poder subir comprobantes e importar movimientos.",
     `<button class="btn btn--primary" type="button" data-go="lotes">Ir a crear un lote</button>`);
 }
 function bindGoButtons(root) {
-  $$("[data-go]", root || document).forEach((b) => b.addEventListener("click", () => go(b.dataset.go)));
+  $$("[data-go]", root || document).forEach((b) => b.addEventListener("click", () => go(b.dataset.go, { resetDocuments: b.dataset.go === "comprobantes" })));
 }
 function setBusy(btn, busy, label) {
   if (!btn) return;
@@ -872,7 +916,7 @@ function renderNav() {
   const rest = all.filter((i) => !primary.includes(i.id));
   $("#more-menu").innerHTML = rest.map((i) =>
     `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("");
-  $$("[data-view]").forEach((b) => b.addEventListener("click", () => { $("#more-menu").hidden = true; go(b.dataset.view); }));
+  $$("[data-view]").forEach((b) => b.addEventListener("click", () => { $("#more-menu").hidden = true; go(b.dataset.view, { resetDocuments: b.dataset.view === "comprobantes" }); }));
   const mas = $("#btn-mas");
   if (mas) mas.addEventListener("click", () => {
     const menu = $("#more-menu");
@@ -880,8 +924,10 @@ function renderNav() {
     mas.setAttribute("aria-expanded", String(!menu.hidden));
   });
 }
-function go(view) {
+function go(view, opts = {}) {
   if ((view === "usuarios" && !isAdmin()) || (view === "auditoria" && !canCloseExport())) view = "panel";
+  if (opts.resetDocuments) resetDocumentContext();
+  else if (view !== "comprobantes") clearDocumentDetail();
   state.view = view;
   const [title, sub] = TITLES[view] || [view, ""];
   $("#vista-titulo").textContent = title;
@@ -935,21 +981,22 @@ async function viewDashboard() {
       </section>
       <section class="card"><h2>Saldos por fuente</h2>
         ${saldos.length ? `<div class="table-wrap"><table><caption class="muted small">Saldo actual de cada fuente de fondos</caption>
-          <thead><tr><th scope="col">Fuente</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Fondo fijo</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Por reponer</th></tr></thead>
-          <tbody>${saldos.map((s) => `<tr><td data-label="Fuente">${esc(s.name)}${s.type === "caja_chica" ? ` <span class="badge badge--warn">Caja chica</span>` : ""}</td>
+          <thead><tr><th scope="col">Fuente</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Fondo fijo</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Disponible</th><th scope="col" class="num">Por reponer / reembolsar</th></tr></thead>
+          <tbody>${saldos.map((s) => `<tr><td data-label="Fuente">${esc(s.name)} ${badge(s.type)}${s.responsible_name ? `<br><span class="muted small">${esc(s.responsible_name)}</span>` : ""}</td>
             <td data-label="Saldo" class="num ${Number(s.balance_cents) < 0 ? "neg" : ""}">${money(s.balance_cents)}</td>
             <td data-label="Fondo fijo" class="num">${s.type === "caja_chica" ? money(s.fixed_fund_cents) : "—"}</td>
             <td data-label="Comprobado" class="num">${money(s.comprobado_cents)}</td>
             <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
-            <td data-label="Por reponer" class="num"><strong>${s.type === "caja_chica" ? money(s.por_reponer_cents) : "—"}</strong></td></tr>`).join("")}</tbody></table>
-          <p class="muted small">Caja chica: fondo fijo − comprobado = por reponer. Por comprobar es gasto aún en revisión o sin validar.</p></div>`
+            <td data-label="Disponible" class="num"><strong>${s.type === "tarjeta" && !(Number(s.credit_limit_cents) > 0) ? "sin límite" : money(s.disponible_cents)}</strong></td>
+            <td data-label="Por reponer / reembolsar" class="num"><strong>${money(Number(s.por_reponer_cents || 0) + Number(s.por_reembolsar_cents || 0))}</strong></td></tr>`).join("")}</tbody></table>
+          <p class="muted small">Saldos vivos del backend por origen del dinero. Por comprobar es gasto aún en revisión o sin validar.</p></div>`
         : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica para empezar.", `<button class="btn btn--primary" type="button" data-go="fuentes">Crear fuente</button>`)}
       </section>`;
     bindGoButtons();
     $$("[data-detail]").forEach((el) => {
       const open = () => {
         const [view, status] = el.dataset.detail.split(":");
-        if (view === "comprobantes") { docFilters.dupView = status === "duplicado"; docFilters.dupOf = ""; docFilters.status = docFilters.dupView ? "" : (status || ""); }
+        if (view === "comprobantes") { clearDocumentDetail(); docFilters.q = ""; docFilters.dupView = status === "duplicado"; docFilters.dupOf = ""; docFilters.status = docFilters.dupView ? "" : (status || ""); }
         go(view);
       };
       el.addEventListener("click", open);
@@ -1001,10 +1048,18 @@ async function viewTablero() {
         <p class="metric__note">Saldo actual${banco ? " · " + esc(banco) : ""}${last4 ? " · ••" + esc(last4) : ""}</p>
         ${bloqueada ? `<p class="form-error">Bloqueada: ${esc(motivo || "sin motivo registrado; revísala con tu contador/admin.")}</p>` : ""}
         <dl class="dl">
+          <dt>Inicial</dt><dd>${money(cents(s, "opening_balance_cents"))}</dd>
+          <dt>Entradas</dt><dd>${money(cents(s, "entradas_cents"))}</dd>
           ${esCaja(s) ? `<dt>Fondo fijo</dt><dd>${money(fondoFijo)}</dd>` : ""}
+          ${tipo(s) === "tarjeta" ? `<dt>Límite</dt><dd>${Number(s.credit_limit_cents) > 0 ? money(s.credit_limit_cents) : "sin capturar"}</dd>` : ""}
           <dt>Comprobado</dt><dd>${money(comprobado)}</dd>
-          <dt>${esCaja(s) ? "Por comprobar" : "Cargos sin comprobante"}</dt><dd>${money(porComprobar)}</dd>
+          <dt>Sin comprobante</dt><dd>${money(cents(s, "sin_comprobante_cents"))}</dd>
+          <dt>Por comprobar / tránsito</dt><dd>${money(cents(s, "por_comprobar_cents"))} / ${money(cents(s, "transito_cents"))}</dd>
+          <dt>Disponible</dt><dd><strong>${tipo(s) === "tarjeta" && !(Number(s.credit_limit_cents) > 0) ? "sin límite" : money(cents(s, "disponible_cents"))}</strong></dd>
+          <dt>Diferencia</dt><dd>${money(cents(s, "diferencia_cents"))}</dd>
           ${esCaja(s) ? `<dt>Por reponer</dt><dd><strong>${money(porReponer)}</strong></dd>` : ""}
+          ${Number(s.por_reembolsar_cents) ? `<dt>Por reembolsar</dt><dd><strong>${money(s.por_reembolsar_cents)}</strong></dd>` : ""}
+          ${s.responsible_name ? `<dt>Responsable</dt><dd>${esc(s.responsible_name)}</dd>` : ""}
         </dl>
         ${s.explanation ? `<p class="muted small">${esc(s.explanation)}</p>` : ""}
       </article>`;
@@ -1015,16 +1070,18 @@ async function viewTablero() {
           : emptyState(vacioTitulo, vacioTexto, `<button class="btn btn--primary" type="button" data-go="fuentes">Ir a Fuentes de fondos</button>`)}
       </section>`;
     vistaEl().innerHTML = `
-      ${seccion("Bancos y tarjetas", fuentes.filter((s) => !esCaja(s)), "Sin bancos todavía",
+      ${seccion("Bancos y tarjetas", fuentes.filter((s) => ["banco", "tarjeta"].includes(tipo(s))), "Sin bancos todavía",
         "Crea tu primer banco o tarjeta en Fuentes de fondos para ver aquí su saldo.")}
       ${seccion("Caja chica", fuentes.filter(esCaja), "Sin caja chica todavía",
         "Si manejas efectivo con fondo fijo, crea la caja chica en Fuentes de fondos y aquí verás cuánto falta por reponer.")}
+      ${seccion("Efectivo empleado y anticipos", fuentes.filter((s) => ["efectivo_empleado", "anticipo"].includes(tipo(s))), "Sin efectivo ni anticipos",
+        "Crea una fuente por persona: efectivo crea por reembolsar; anticipo/préstamo interno lleva saldo por comprobar.")}
       <section class="card"><h2>Qué significan estos números</h2>
-        <p class="muted">En banco, el saldo es inicial + abonos − cargos del periodo y
-        cargos sin comprobante es lo que falta respaldar. En caja chica: fondo fijo
-        − comprobado − vales por comprobar = efectivo esperado, y por reponer es el
-        comprobado aprobado. Este tablero solo muestra; para mover dinero
-        usa Movimientos y Comprobantes.</p>
+        <p class="muted">Cada comprobante dice de dónde salió el dinero. Banco: inicial + entradas − cargos,
+        sin restar el comprobante otra vez. Caja: fondo − comprobado − por comprobar = disponible.
+        Tarjeta: disponible solo con límite capturado. Efectivo empleado crea por reembolsar y
+        anticipo lleva saldo por comprobar de su responsable. Sin fondos en caja/anticipo/tarjeta,
+        el comprobante queda en revisión con motivo, no se aprueba en silencio.</p>
         <div class="actions">
           <button class="btn btn--ghost" type="button" data-go="movimientos">Ver movimientos</button>
           <button class="btn btn--ghost" type="button" data-go="comprobantes">Ver comprobantes</button>
@@ -1264,7 +1321,9 @@ async function viewDocuments() {
   loading("Cargando comprobantes…");
   try {
     await loadBatches();
+    await loadSources(true);
     if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
+    const loteActual = state.batches.find((b) => String(b.id) === String(store.batchId)) || {};
     if (docFilters.status === "duplicado") { docFilters.dupView = true; docFilters.status = ""; }
     const params = new URLSearchParams({ batch_id: store.batchId, include_summary: "1" });
     if (docFilters.q) params.set("q", docFilters.q);
@@ -1275,6 +1334,12 @@ async function viewDocuments() {
     const docsResp = await api("/api/documents?" + params);
     const docsRaw = asList(docsResp.documents || docsResp);
     const docsSummary = docsResp.summary || {};
+    if (state.docDetailId && (
+      (state.docDetailTenantKey && state.docDetailTenantKey !== tenantKey()) ||
+      (state.docDetailBatchId && String(state.docDetailBatchId) !== String(store.batchId)) ||
+      (!docsRaw.some((d) => String(d.id) === String(state.docDetailId)) &&
+        (!state.docDetailDocBatchId || String(state.docDetailDocBatchId) === String(store.batchId)))
+    )) clearDocumentDetail();
     const sortKey = { escaneo: (d) => d.created_at || "", emisor: (d) => (d.issuer_name || "").toLowerCase(), fecha: (d) => d.issued_at || "", folio: (d) => d.folio || d.uuid || "", estado: (d) => d.status || "", total: (d) => Number(d.total_cents || 0) }[docFilters.sort];
     if (sortKey && docFilters.sort !== "escaneo") docsRaw.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) * docFilters.dir);
     if (docFilters.sort === "escaneo" && docFilters.dir < 0) docsRaw.reverse();
@@ -1315,12 +1380,14 @@ async function viewDocuments() {
         <form id="form-upload"><div class="toolbar">
           <div class="field"><label for="upload-files">Archivos (XML, PDF, JPG, PNG, HEIC, HEIF, AVIF, WEBP, TIFF, BMP, GIF)</label>
             <input id="upload-files" type="file" multiple required></div>
+          ${fundingSelectorHtml("upload-fuente", loteActual.funding_source_id, "Origen del dinero para los archivos que subas")}
           <button class="btn btn--primary" type="submit" id="upload-btn">Subir al lote</button>
         </div><div id="upload-progress" hidden></div><p class="form-error" id="upload-error" role="alert" hidden></p>
         <p class="form-ok" id="upload-ok" role="status" hidden></p><div id="upload-summary"></div></form>
         <details style="margin-top:1rem"><summary><strong>Captura manual</strong> (ticket sin archivo)</summary>
         <form id="form-doc-manual" style="margin-top:1rem"><div class="grid-3">
           <div class="field"><label for="dm-emisor">Emisor</label><input id="dm-emisor" name="issuer_name" required placeholder="Nombre del negocio"></div>
+          ${fundingSelectorHtml("dm-fuente", loteActual.funding_source_id, "Origen del dinero de esta captura manual")}
           <div class="field"><label for="dm-rfc">RFC del emisor</label><input id="dm-rfc" name="issuer_rfc" maxlength="13" placeholder="XAXX010101000" style="text-transform:uppercase"></div>
           <div class="field"><label for="dm-fecha">Fecha de emisión</label><input id="dm-fecha" name="issued_at" type="date" value="${today}" required></div>
           <div class="field"><label for="dm-folio">Folio</label><input id="dm-folio" name="folio" placeholder="Folio del ticket"></div>
@@ -1374,30 +1441,33 @@ async function viewDocuments() {
             <td data-label="Acciones" class="cell-actions">
               ${hallazgosBotonHtml(d)}<button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver datos y original">Ver</button>
             </td></tr>`; }).join("")}</tbody></table></div>`
-        : emptyState("Sin comprobantes originales con ese filtro", conteoDup ? `No hay originales con ese filtro, pero sí ${conteoDup} duplicado(s) en el lote: míralos en “Ver duplicados”.` : "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.")}
+        : emptyState("Sin comprobantes originales con ese filtro", conteoDup ? `No hay originales con ese filtro, pero sí ${conteoDup} duplicado(s) en el lote: míralos en “Ver duplicados”.` : "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.", (docFilters.status || docFilters.q) ? `<button class="btn btn--primary" type="button" id="docs-quitar-filtro">Quitar filtro y ver todos</button>` : "")}
         `}
       </section>
       <div id="doc-detalle"></div>`;
 
     bindBatchSelector("docs-lote", () => { docFilters.dupOf = ""; viewDocuments(); });
+    const quitarFiltro = $("#docs-quitar-filtro");
+    if (quitarFiltro) quitarFiltro.addEventListener("click", () => { clearDocumentDetail(); docFilters.status = ""; docFilters.q = ""; docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
     $$("[data-sort]").forEach((b) => b.addEventListener("click", () => {
       if (docFilters.sort === b.dataset.sort) docFilters.dir *= -1;
       else { docFilters.sort = b.dataset.sort; docFilters.dir = 1; }
       viewDocuments();
     }));
     $("#docs-estado").addEventListener("change", (e) => {
+      clearDocumentDetail();
       if (e.target.value === "duplicado") { docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; }
       else { docFilters.dupView = false; docFilters.dupOf = ""; docFilters.status = e.target.value; }
       viewDocuments();
     });
     const verOrig = $("#docs-ver-originales"), verDup = $("#docs-ver-duplicados");
-    if (verOrig) verOrig.addEventListener("click", () => { docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
-    if (verDup) verDup.addEventListener("click", () => { docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; viewDocuments(); });
-    $$("[data-dup-of]").forEach((b) => b.addEventListener("click", () => { docFilters.dupView = true; docFilters.dupOf = b.dataset.dupOf; docFilters.status = ""; viewDocuments(); }));
-    const dupTodos = $("#docs-dup-todos"); if (dupTodos) dupTodos.addEventListener("click", () => { docFilters.dupOf = ""; viewDocuments(); });
-    const dupVolver = $("#docs-dup-volver"); if (dupVolver) dupVolver.addEventListener("click", () => { docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
+    if (verOrig) verOrig.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
+    if (verDup) verDup.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; viewDocuments(); });
+    $$("[data-dup-of]").forEach((b) => b.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = b.dataset.dupOf; docFilters.status = ""; viewDocuments(); }));
+    const dupTodos = $("#docs-dup-todos"); if (dupTodos) dupTodos.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupOf = ""; viewDocuments(); });
+    const dupVolver = $("#docs-dup-volver"); if (dupVolver) dupVolver.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
     $("#docs-buscar").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { docFilters.q = e.target.value.trim(); viewDocuments(); }
+      if (e.key === "Enter") { clearDocumentDetail(); docFilters.q = e.target.value.trim(); viewDocuments(); }
     });
     const upload = $("#form-upload");
     if (upload) upload.addEventListener("submit", async (ev) => {
@@ -1415,6 +1485,7 @@ async function viewDocuments() {
         for (let i = 0; i < list.length; i++) {
           const fd = new FormData();
           fd.append("batch_id", store.batchId);
+          fd.append("funding_source_id", ($("#upload-fuente") || {}).value || "");
           fd.append("files", list[i]);
           const base = Math.round(i * 100 / list.length);
           showUploadProgress($("#upload-progress"), base, `Procesando ticket ${i + 1} de ${list.length}: ${list[i].name}… Tiempo: ${elapsed()}`);
@@ -1478,6 +1549,7 @@ async function viewDocuments() {
         const opt = (v, label) => v.trim() ? requireCents({ v }, "v", label, true) : 0;
         await api("/api/documents/manual", { method: "POST", body: {
           batch_id: isNaN(Number(store.batchId)) ? store.batchId : Number(store.batchId),
+          funding_source_id: ($("#dm-fuente") || {}).value || f.funding_source_id || "",
           kind: "ticket", issuer_name: f.issuer_name.trim(), issuer_rfc: f.issuer_rfc.trim().toUpperCase(),
           folio: f.folio.trim(), issued_at: f.issued_at, category: f.category.trim(),
           description: f.description.trim(), currency: "MXN",
@@ -1496,13 +1568,18 @@ async function viewDocuments() {
 }
 
 async function showDocument(id, keepScroll) {
+  if (String(state.docDetailId || "") !== String(id)) state.docDetailDocBatchId = "";
   state.docDetailId = id;
+  state.docDetailBatchId = String(store.batchId || "");
+  state.docDetailTenantKey = tenantKey();
   const box = $("#doc-detalle");
   if (!box) return;
   box.innerHTML = `<div class="loading-box" role="status"><div class="spinner" aria-hidden="true"></div><p>Cargando comprobante y su original…</p></div>`;
   if (!keepScroll) box.scrollIntoView({ behavior: "smooth", block: "start" });
   try {
+    await loadSources(true);
     const d = await api("/api/documents/" + encodeURIComponent(id));
+    state.docDetailDocBatchId = String(d.batch_id || store.batchId || "");
     const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
     const hallazgos = hallazgosDe(d);
     const hallazgoPeriodo = esExtemporaneo(d);
@@ -1529,6 +1606,7 @@ async function showDocument(id, keepScroll) {
             <dt>Fecha del ticket</dt><dd>${fmtDate(d.issued_at)}</dd>
             <dt>Fecha de subida</dt><dd>${d.created_at ? fmtDateTime(d.created_at) : "—"}</dd>
             <dt>Lote y periodo</dt><dd>${esc(lotePeriodoTxt)}</dd>
+            <dt>Origen del dinero</dt><dd>${d.funding_source_name ? `${esc(d.funding_source_name)} ${badge(d.funding_type || "")}${d.funding_responsible_name ? " · " + esc(d.funding_responsible_name) : ""}` : "Sin origen registrado (manda la fuente del lote)"}</dd>
             <dt>Folio</dt><dd>${esc(d.folio || "—")}</dd>
             <dt>Categoría</dt><dd>${esc(d.category || "—")}</dd>
             <dt>Descripción</dt><dd>${esc(d.description || "—")}</dd>
@@ -1575,6 +1653,7 @@ async function showDocument(id, keepScroll) {
             <p class="muted small">Corregir los datos no altera el documento original.</p>
             <div class="grid-2">
               <div class="field"><label for="de-emisor">Emisor</label><input id="de-emisor" name="issuer_name" value="${esc(d.issuer_name || "")}"></div>
+              ${fundingSelectorHtml("de-fuente", d.funding_source_id, "Origen del dinero de este comprobante")}
               <div class="field"><label for="de-rfc">RFC del emisor</label><input id="de-rfc" name="issuer_rfc" maxlength="13" value="${esc(d.issuer_rfc || "")}" style="text-transform:uppercase"></div>
               <div class="field"><label for="de-fecha">Fecha</label><input id="de-fecha" name="issued_at" type="date" value="${esc(String(d.issued_at || "").slice(0, 10))}"></div>
               <div class="field"><label for="de-folio">Folio</label><input id="de-folio" name="folio" value="${esc(d.folio || "")}"></div>
@@ -1667,7 +1746,7 @@ async function showDocument(id, keepScroll) {
       const f = formData(editForm), errEl = $("#de-error"); errEl.hidden = true;
       try {
         await api("/api/documents/" + encodeURIComponent(id), { method: "PUT", body: {
-          kind: d.kind, issuer_name: f.issuer_name.trim(), issuer_rfc: f.issuer_rfc.trim().toUpperCase(),
+          kind: d.kind, funding_source_id: ($("#de-fuente") || {}).value || f.funding_source_id || d.funding_source_id || "", issuer_name: f.issuer_name.trim(), issuer_rfc: f.issuer_rfc.trim().toUpperCase(),
           receiver_rfc: f.receiver_rfc.trim().toUpperCase(), uuid: f.uuid.trim(),
           issued_at: f.issued_at, folio: f.folio.trim(), category: f.category.trim(),
           description: f.description.trim(), currency: d.currency || "MXN",
@@ -1692,6 +1771,12 @@ async function showDocument(id, keepScroll) {
     });
     if (d.has_original) loadOriginal(id, d);
   } catch (err) {
+    if (err.status === 404 || /no se encontró/i.test(err.message || "")) {
+      clearDocumentDetail();
+      box.innerHTML = "";
+      toast("Ese comprobante ya no está en este lote o empresa. Elige uno de la lista.", true);
+      return;
+    }
     box.innerHTML = `<div class="error-box" role="alert"><h2>No se pudo abrir el comprobante</h2><p>${esc(err.message)}</p></div>`;
   }
 }
@@ -2069,13 +2154,13 @@ async function viewSources() {
     const editing = sources.find((s) => String(s.id) === String(state.editingSourceId));
     vistaEl().innerHTML = `
       ${isAdmin() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
-        <p class="muted">Una fuente es de dónde sale el dinero: una cuenta de banco, una tarjeta o la caja chica. Cada lote pertenece a una fuente.</p>
+        <p class="muted">Una fuente es de dónde sale el dinero: banco, caja chica, tarjeta, efectivo de un empleado o anticipo/préstamo interno. Cada comprobante elige su origen; el saldo vivo lo deriva el sistema.</p>
         <form id="form-source"><div class="grid-3">
           <div class="field"><label for="src-name">Nombre</label>
             <input id="src-name" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. BBVA nómina, Caja chica oficina"></div>
           <div class="field"><label for="src-type">Tipo</label>
             <select id="src-type" name="type">
-              ${["banco", "caja_chica", "tarjeta"].map((t) =>
+              ${["banco", "caja_chica", "tarjeta", "efectivo_empleado", "anticipo"].map((t) =>
                 `<option value="${t}" ${editing?.type === t ? "selected" : ""}>${STATUS[t][0]}</option>`).join("")}
             </select></div>
           <div class="field"><label for="src-bank">Banco</label>
@@ -2084,11 +2169,18 @@ async function viewSources() {
             <input id="src-last4" name="last4" maxlength="4" inputmode="numeric" value="${esc(editing?.last4 || "")}" placeholder="1234"></div>
           <div class="field"><label for="src-currency">Moneda</label>
             <input id="src-currency" name="currency" maxlength="3" value="${esc(editing?.currency || "MXN")}" style="text-transform:uppercase"></div>
-          <div class="field"><label for="src-opening">Saldo inicial (MXN)</label>
-            <input id="src-opening" name="opening" inputmode="decimal" value="${editing ? centsToInput(editing.opening_balance_cents) : "0.00"}"></div>
+          <div class="field"><label for="src-responsible">Responsable (anticipo / efectivo)</label>
+            <input id="src-responsible" name="responsible_name" value="${esc(editing?.responsible_name || "")}" placeholder="Nombre de la persona">
+            <span class="hint">Obligatorio en anticipo y efectivo empleado: es dinero de esa persona.</span></div>
+          <div class="field"><label for="src-opening">Saldo inicial / anticipo entregado (MXN)</label>
+            <input id="src-opening" name="opening" inputmode="decimal" value="${editing ? centsToInput(editing.opening_balance_cents) : "0.00"}">
+            <span class="hint">En anticipo es lo entregado; en efectivo empleado normalmente 0.</span></div>
+          <div class="field"><label for="src-limit">Límite de tarjeta (MXN)</label>
+            <input id="src-limit" name="credit_limit" inputmode="decimal" value="${editing ? centsToInput(editing.credit_limit_cents) : "0.00"}">
+            <span class="hint">Solo tarjeta. Sin límite no se valida crédito disponible.</span></div>
           <div class="field"><label for="src-fondo">Fondo fijo caja chica (MXN)</label>
             <input id="src-fondo" name="fixed_fund" inputmode="decimal" value="${editing ? centsToInput(editing.fixed_fund_cents) : "0.00"}">
-            <span class="hint">Solo caja chica: el monto fijo que debe tener la caja. Por reponer = fondo − comprobado.</span></div>
+            <span class="hint">Solo caja chica: monto fijo de la caja. Disponible = fondo − comprobado − por comprobar.</span></div>
           <label class="check"><input type="checkbox" name="active" ${!editing || editing.active !== false ? "checked" : ""}> Fuente activa</label>
         </div>
         <p class="form-error" id="src-error" role="alert" hidden></p>
@@ -2099,18 +2191,22 @@ async function viewSources() {
       <section class="card"><h2>Fuentes (${sources.length})</h2>
         ${sources.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Nombre</th><th scope="col">Tipo</th><th scope="col">Banco / terminación</th>
-          <th scope="col">Estado</th><th scope="col" class="num">Saldo inicial</th><th scope="col" class="num">Saldo actual</th><th scope="col" class="num">Fondo fijo</th><th scope="col" class="num">Por comprobar</th><th scope="col" class="num">Por reponer</th>
+          <th scope="col">Estado</th><th scope="col" class="num">Inicial</th><th scope="col" class="num">Entradas</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Sin comprobante</th><th scope="col" class="num">Tránsito</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Disponible</th><th scope="col" class="num">Diferencia</th><th scope="col" class="num">Por reponer / reembolsar</th>
           <th scope="col">Acciones</th></tr></thead>
           <tbody>${sources.map((s) => `<tr>
-            <td data-label="Nombre"><strong>${esc(s.name)}</strong></td>
+            <td data-label="Nombre"><strong>${esc(s.name)}</strong>${s.responsible_name ? `<br><span class="muted small">${esc(s.responsible_name)}</span>` : ""}</td>
             <td data-label="Tipo">${badge(s.type)}</td>
             <td data-label="Banco / terminación">${esc(s.bank || "—")}${s.last4 ? " · ••" + esc(s.last4) : ""} · ${esc(s.currency || "MXN")}</td>
             <td data-label="Estado">${s.active === false ? `<span class="badge badge--neutral">Inactiva</span>` : `<span class="badge badge--ok">Activa</span>`}</td>
-            <td data-label="Saldo inicial" class="num">${money(s.opening_balance_cents)}</td>
-            <td data-label="Saldo actual" class="num"><strong>${money(s.balance_cents)}</strong></td>
-            <td data-label="Fondo fijo" class="num">${s.type === "caja_chica" ? money(s.fixed_fund_cents) : "—"}</td>
-            <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
-            <td data-label="Por reponer" class="num"><strong>${s.type === "caja_chica" ? money(s.por_reponer_cents) : "—"}</strong></td>
+            <td data-label="Inicial" class="num">${money(s.opening_balance_cents)}</td>
+            <td data-label="Entradas" class="num">${money(s.entradas_cents)}</td>
+            <td data-label="Comprobado" class="num">${money(s.comprobado_cents)}</td>
+            <td data-label="Sin comprobante" class="num">${money(s.sin_comprobante_cents)}</td>
+            <td data-label="Tránsito" class="num">${money(s.transito_cents)}</td>
+            <td data-label="Saldo" class="num"><strong>${money(s.balance_cents)}</strong></td>
+            <td data-label="Disponible" class="num"><strong>${s.type === "tarjeta" && !(Number(s.credit_limit_cents) > 0) ? "sin límite" : money(s.disponible_cents)}</strong></td>
+            <td data-label="Diferencia" class="num">${money(s.diferencia_cents)}</td>
+            <td data-label="Por reponer / reembolsar" class="num"><strong>${money(Number(s.por_reponer_cents || 0) + Number(s.por_reembolsar_cents || 0))}</strong></td>
             <td data-label="Acciones" class="cell-actions">
               ${isAdmin() ? `<button class="btn btn--ghost btn--sm" type="button" data-source-edit="${esc(s.id)}">Editar</button>` : ""}
             </td></tr>`).join("")}</tbody></table></div>`
@@ -2127,6 +2223,8 @@ async function viewSources() {
           currency: (f.currency.trim() || "MXN").toUpperCase(),
           opening_balance_cents: requireCents(f, "opening", "Saldo inicial", true),
           fixed_fund_cents: requireCents(f, "fixed_fund", "Fondo fijo", true),
+          credit_limit_cents: requireCents(f, "credit_limit", "Límite de tarjeta", true),
+          responsible_name: (f.responsible_name || "").trim(),
           active: !!form.querySelector("[name=active]").checked,
         };
         if (editing) await api("/api/funding-sources/" + encodeURIComponent(editing.id), { method: "PUT", body });
@@ -2259,7 +2357,27 @@ async function viewAudit() {
   loading("Cargando auditoría…");
   try {
     const rows = asList(await api("/api/audit"));
-    vistaEl().innerHTML = `<section class="card"><h2>Qué ha pasado</h2>
+    let secEvents = [], secResumen = {};
+    try {
+      const sec = await api("/api/security-events");
+      secEvents = asList(sec.events || sec);
+      secResumen = sec.resumen || {};
+    } catch { /* la auditoría se muestra aunque falle el detector */ }
+    const sevLabel = { alta: "Alta", media: "Media", baja: "Baja" };
+    const secHtml = `<section class="card"><h2>Eventos de seguridad detectados</h2>
+      <p class="muted">Intentos rechazados o patrones sospechosos: login fallido, token alterado, otra empresa, rol sin permiso, payload mal formado o enorme, inyección, XSS, archivo rechazado y límite de peticiones. No trae contraseñas ni tokens. Total reciente: ${esc(secResumen.total ?? secEvents.length)} (alta ${esc(secResumen.alta ?? 0)}, media ${esc(secResumen.media ?? 0)}, baja ${esc(secResumen.baja ?? 0)}).</p>
+      ${secEvents.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Severidad</th><th scope="col">Qué se detectó</th><th scope="col">Ruta</th><th scope="col">Veces</th><th scope="col">Cuándo</th></tr></thead>
+        <tbody>${secEvents.map((e) => `<tr>
+          <td data-label="Severidad"><strong>${esc(sevLabel[e.severity] || e.severity || "—")}</strong></td>
+          <td data-label="Qué se detectó">${esc(e.message || e.type || "—")}${e.actor_name ? `<br><span class="muted small">${esc(e.actor_name)}</span>` : ""}</td>
+          <td data-label="Ruta">${esc(e.method || "")} ${esc(e.path || "")} · HTTP ${esc(e.status ?? "")}${e.ip ? `<br><span class="muted small">IP ${esc(e.ip)}</span>` : ""}</td>
+          <td data-label="Veces">${esc(e.count ?? 1)}</td>
+          <td data-label="Cuándo" class="nowrap">${fmtDateTime(e.last_at || e.created_at)}</td>
+        </tr>`).join("")}</tbody></table></div>`
+      : emptyState("Sin eventos de seguridad recientes", "Si alguien intenta entrar sin permiso o mandar datos maliciosos, aparecerá aquí con su severidad.")}
+    </section>`;
+    vistaEl().innerHTML = secHtml + `<section class="card"><h2>Qué ha pasado</h2>
       <p class="muted">Registro de acciones importantes: quién hizo qué y cuándo. Sirve para explicar cierres, aprobaciones, reversos y conciliaciones. No se edita desde aquí.</p>
       ${rows.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Quién</th><th scope="col">Qué hizo</th><th scope="col">Cuándo</th></tr></thead>

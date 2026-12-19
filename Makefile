@@ -1,4 +1,4 @@
-.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test vet fmt backup restore limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
+.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup restore limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
 
 COMPOSE = docker compose --env-file .env -f deployments/docker-compose.yml
 COMPOSE_IA = docker compose --env-file .env -f deployments/docker-compose.yml -f deployments/docker-compose.ia.yml
@@ -44,8 +44,12 @@ ps:
 ps-ia:
 	$(COMPOSE_IA) ps
 
+# Las pruebas viven en test/ (espejo del proyecto, ver test/README.md).
 test:
 	go test ./...
+
+test-cover:
+	go test -coverpkg=./... ./test/...
 
 vet:
 	go vet ./...

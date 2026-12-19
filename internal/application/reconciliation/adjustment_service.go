@@ -12,12 +12,12 @@ import (
 )
 
 // Reverso: cómo se corrige un error sin romper saldos.
-// - Mismo mes abierto y sin aprobar/conciliar: se corrige la captura.
-// - Ya aprobado/conciliado, mes cerrado o ejercicio cerrado: reverso
-//   trazable en el periodo abierto donde se detecta. El original y el mes
-//   cerrado no se tocan; el efecto entra en ajustes de ese periodo y se
-//   arrastra corregido al siguiente. IVA ya acreditado se revierte en el
-//   periodo abierto y el contador evalúa complementaria si ya declaró.
+//   - Mismo mes abierto y sin aprobar/conciliar: se corrige la captura.
+//   - Ya aprobado/conciliado, mes cerrado o ejercicio cerrado: reverso
+//     trazable en el periodo abierto donde se detecta. El original y el mes
+//     cerrado no se tocan; el efecto entra en ajustes de ese periodo y se
+//     arrastra corregido al siguiente. IVA ya acreditado se revierte en el
+//     periodo abierto y el contador evalúa complementaria si ya declaró.
 func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID string, targetYear, targetMonth int, amountCents, ivaCents int64, reason, originalAdjustmentID string) (*rec.PeriodAdjustment, error) {
 	if err := requireContador(a, "crear un reverso"); err != nil {
 		return nil, err

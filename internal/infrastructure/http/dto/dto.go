@@ -24,6 +24,8 @@ type FundingRequest struct {
 	Currency            string `json:"currency"`
 	OpeningBalanceCents int64  `json:"opening_balance_cents"`
 	FixedFundCents      int64  `json:"fixed_fund_cents"`
+	CreditLimitCents    int64  `json:"credit_limit_cents"`
+	ResponsibleName     string `json:"responsible_name"`
 	Active              *bool  `json:"active"`
 }
 type BatchRequest struct {
@@ -43,6 +45,7 @@ type ReasonRequest struct {
 }
 type DocumentRequest struct {
 	BatchID               string  `json:"batch_id"`
+	FundingSourceID       string  `json:"funding_source_id"`
 	Kind                  string  `json:"kind"`
 	IssuerRFC             string  `json:"issuer_rfc"`
 	IssuerName            string  `json:"issuer_name"`

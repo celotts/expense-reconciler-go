@@ -17,14 +17,22 @@ type Dashboard struct {
 	TotalBanco           int64            `json:"total_banco_cents"`
 }
 type FundingBalance struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Type              string `json:"type"`
-	BalanceCents      int64  `json:"balance_cents"`
-	FixedFundCents    int64  `json:"fixed_fund_cents"`
-	ComprobadoCents   int64  `json:"comprobado_cents"`
-	PorComprobarCents int64  `json:"por_comprobar_cents"`
-	PorReponerCents   int64  `json:"por_reponer_cents"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Type                string `json:"type"`
+	BalanceCents        int64  `json:"balance_cents"`
+	FixedFundCents      int64  `json:"fixed_fund_cents"`
+	ComprobadoCents     int64  `json:"comprobado_cents"`
+	PorComprobarCents   int64  `json:"por_comprobar_cents"`
+	PorReponerCents     int64  `json:"por_reponer_cents"`
+	ResponsibleName     string `json:"responsible_name,omitempty"`
+	CreditLimitCents    int64  `json:"credit_limit_cents"`
+	EntradasCents       int64  `json:"entradas_cents"`
+	SinComprobanteCents int64  `json:"sin_comprobante_cents"`
+	TransitoCents       int64  `json:"transito_cents"`
+	DisponibleCents     int64  `json:"disponible_cents"`
+	DiferenciaCents     int64  `json:"diferencia_cents"`
+	PorReembolsarCents  int64  `json:"por_reembolsar_cents"`
 }
 
 type Repository interface {

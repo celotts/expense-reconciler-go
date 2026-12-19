@@ -8,11 +8,11 @@ import "time"
 // efecto entra en saldos de ese periodo y se arrastra al siguiente.
 // Reverso total o parcial; reverso de reverso enlaza al ajuste original.
 const (
-	AdjustmentReversal          = "reverso"
+	AdjustmentReversal           = "reverso"
 	AdjustmentReversalOfReversal = "reverso_de_reverso"
-	AdjustmentPending           = "pendiente"
-	AdjustmentApproved          = "aprobado"
-	AdjustmentRejected          = "rechazado"
+	AdjustmentPending            = "pendiente"
+	AdjustmentApproved           = "aprobado"
+	AdjustmentRejected           = "rechazado"
 )
 
 type PeriodAdjustment struct {
@@ -53,16 +53,16 @@ func (a PeriodAdjustment) SignedEffectCents() int64 {
 }
 
 type AnnualClose struct {
-	ID         string     `json:"id"`
-	TenantID   string     `json:"tenant_id"`
-	Year       int        `json:"year"`
-	Status     string     `json:"status"`
-	Reason     string     `json:"reason"`
-	ClosedBy   string     `json:"closed_by,omitempty"`
-	ClosedByName string   `json:"closed_by_name"`
-	ClosedAt   *time.Time `json:"closed_at"`
-	CreatedAt  time.Time  `json:"created_at"`
-	NextPeriod *AccountingPeriod `json:"next_period,omitempty"`
-	Balances   []PeriodBalance   `json:"balances,omitempty"`
-	Explanation string            `json:"explanation,omitempty"`
+	ID           string            `json:"id"`
+	TenantID     string            `json:"tenant_id"`
+	Year         int               `json:"year"`
+	Status       string            `json:"status"`
+	Reason       string            `json:"reason"`
+	ClosedBy     string            `json:"closed_by,omitempty"`
+	ClosedByName string            `json:"closed_by_name"`
+	ClosedAt     *time.Time        `json:"closed_at"`
+	CreatedAt    time.Time         `json:"created_at"`
+	NextPeriod   *AccountingPeriod `json:"next_period,omitempty"`
+	Balances     []PeriodBalance   `json:"balances,omitempty"`
+	Explanation  string            `json:"explanation,omitempty"`
 }

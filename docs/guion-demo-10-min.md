@@ -47,3 +47,16 @@ http://localhost:8083, cerrar sesión de la empresa real y entrar con
   por cliente en configuración, no con un botón en pantalla.
 - Anticipos/préstamos internos y tarjetas: control por fuente y
   tránsito hoy; módulo propio de viáticos todavía no.
+
+
+## Origen del dinero (añadido)
+
+Al subir, capturar o corregir un comprobante se elige de dónde salió el
+dinero: banco, caja chica, tarjeta, efectivo empleado/reembolso o
+anticipo/préstamo interno. El selector muestra el saldo disponible vivo
+del backend. Caja, anticipo y tarjeta con límite no aprueban en silencio
+si no alcanza: queda en revisión con motivo. Banco no inventa bloqueo:
+exige movimiento y conciliación. Efectivo empleado crea por reembolsar.
+En la demo, banco sigue en $66,591.00 y caja en $4,330.00 / por reponer
+$470.00; tarjeta, efectivo de Ana y anticipo de Luis aparecen en
+Fuentes/Tablero para mostrar el selector.

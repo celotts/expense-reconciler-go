@@ -21,7 +21,8 @@ func (s MatchingService) audit(ctx context.Context, a Actor, action, summary str
 }
 
 func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID string, toleranceCents int64, toleranceDays int) ([]rec.Suggestion, error) {
-	if _, err := s.Repo.GetBatch(ctx, tenantID, batchID); err != nil {
+	batch, err := s.Repo.GetBatch(ctx, tenantID, batchID)
+	if err != nil {
 		return nil, err
 	}
 	docs, err := s.Repo.UnmatchedDocuments(ctx, tenantID, batchID)
@@ -34,7 +35,7 @@ func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID stri
 	}
 	out := []rec.Suggestion{}
 	for _, d := range docs {
-		if !matchable(d) {
+		if !matchable(d) || !fundingMatchable(d, batch) {
 			continue
 		}
 		for _, t := range txns {
@@ -99,6 +100,26 @@ func matchBlockReason(d *rec.Document) string {
 	return ""
 }
 
+// fundingMatchable: solo se concilia contra movimiento el gasto cuyo
+// origen es esa misma fuente banco/tarjeta del lote. Caja, efectivo y
+// anticipo se controlan por saldo, no contra el estado bancario.
+func fundingMatchable(d rec.Document, batch *rec.Batch) bool {
+	if batch == nil || d.FundingSourceID == "" {
+		return true // datos viejos sin origen: manda el lote
+	}
+	if d.FundingSourceID != batch.FundingSourceID {
+		return false
+	}
+	return d.FundingType == "" || d.FundingType == "banco" || d.FundingType == "tarjeta"
+}
+
+func fundingMatchBlockReason(d *rec.Document, batch *rec.Batch) string {
+	if fundingMatchable(*d, batch) {
+		return ""
+	}
+	return "ese comprobante no salió de esta cuenta/tarjeta (origen: " + d.FundingSourceName + "); no se concilia contra este movimiento. Su control es el saldo de su fuente en el Tablero."
+}
+
 func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, txnID string) ([]rec.Match, error) {
 	txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID)
 	if err != nil {
@@ -107,6 +128,7 @@ func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, t
 	if err := s.ensureOpen(ctx, a.TenantID, txn.BatchID); err != nil {
 		return nil, err
 	}
+	batch, _ := s.Repo.GetBatch(ctx, a.TenantID, txn.BatchID)
 	// score/explanation per document for the audit trail
 	scores := map[string]int{}
 	explanations := map[string]string{}
@@ -116,6 +138,9 @@ func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, t
 			return nil, err
 		}
 		if reason := matchBlockReason(d); reason != "" {
+			return nil, shared.Validation(reason)
+		}
+		if reason := fundingMatchBlockReason(d, batch); reason != "" {
 			return nil, shared.Validation(reason)
 		}
 		if score, exp, ok := rec.ScoreMatch(*d, *txn, 1<<62, -1); ok {

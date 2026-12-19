@@ -26,12 +26,18 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 		req.Type = "banco"
 	}
 	if !rec.ValidFundingType(req.Type) {
-		return nil, shared.Validation("el tipo debe ser banco, caja_chica o tarjeta")
+		return nil, shared.Validation("el tipo debe ser banco, caja_chica, tarjeta, efectivo_empleado o anticipo")
 	}
 	if req.Last4 != "" && (len(req.Last4) != 4 || strings.Trim(req.Last4, "0123456789") != "") {
 		return nil, shared.Validation("los últimos 4 dígitos deben ser exactamente 4 números")
 	}
-	if len(req.Name) > 200 || len(req.Bank) > 100 {
+	if req.OpeningBalanceCents < 0 || req.FixedFundCents < 0 || req.CreditLimitCents < 0 {
+		return nil, shared.Validation("saldo inicial, fondo fijo y límite no pueden ser negativos")
+	}
+	if (req.Type == "anticipo" || req.Type == "efectivo_empleado") && strings.TrimSpace(req.ResponsibleName) == "" {
+		return nil, shared.Validation("escribe el responsable: el anticipo o efectivo es de una persona")
+	}
+	if len(req.Name) > 200 || len(req.Bank) > 100 || len(req.ResponsibleName) > 200 {
 		return nil, shared.Validation("el nombre o el banco es demasiado largo")
 	}
 	cur := strings.ToUpper(strings.TrimSpace(req.Currency))
@@ -48,7 +54,7 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 	return &rec.FundingSource{
 		ID: id, TenantID: tenantID, Name: strings.TrimSpace(req.Name), Type: req.Type,
 		Bank: req.Bank, Last4: req.Last4, Currency: cur,
-		OpeningBalanceCents: req.OpeningBalanceCents, FixedFundCents: req.FixedFundCents, Active: active,
+		OpeningBalanceCents: req.OpeningBalanceCents, FixedFundCents: req.FixedFundCents, CreditLimitCents: req.CreditLimitCents, ResponsibleName: strings.TrimSpace(req.ResponsibleName), Active: active,
 	}, nil
 }
 
