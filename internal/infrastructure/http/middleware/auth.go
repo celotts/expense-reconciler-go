@@ -29,7 +29,7 @@ type Authenticator struct {
 	JWT security.JWTManager
 	// SessionActive reports whether the access token's session is still
 	// alive (not revoked by logout). Nil means signature-only.
-	SessionActive func(ctx context.Context, jti string) bool
+	SessionActive func(ctx context.Context, claims *security.Claims) bool
 }
 
 func (a Authenticator) Handler(next http.Handler) http.Handler {
@@ -51,7 +51,7 @@ func (a Authenticator) Handler(next http.Handler) http.Handler {
 			unauthorized(w)
 			return
 		}
-		if a.SessionActive != nil && !a.SessionActive(r.Context(), claims.JTI) {
+		if a.SessionActive != nil && !a.SessionActive(r.Context(), claims) {
 			unauthorized(w)
 			return
 		}

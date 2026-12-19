@@ -102,27 +102,28 @@ SELECT
  COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.extemporaneous AND d.approval_status='aprobado' AND d.status IN ('validado','conciliado')),0),
  (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status='requiere_revision'),
  (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status='duplicado'),
- (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','pendiente')),
- COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','pendiente')),0),
+ (SELECT count(*) FROM duplicate_reviews dr JOIN documents d ON d.id=dr.document_id JOIN batches b ON b.id=d.batch_id WHERE dr.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND dr.status='pendiente'),
+ (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status='validado' AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),
+ COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status='validado' AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
  (SELECT count(*) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE t.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND t.status='sin_conciliar'),
  COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE t.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND t.status='sin_conciliar'),0),
- COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND NOT d.extemporaneous AND d.status IN ('validado','conciliado')),0),
+ COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND NOT d.extemporaneous AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
  COALESCE((SELECT sum(-t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE t.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND t.amount_cents<0 AND t.status<>'ignorado'),0),
  COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE t.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND t.amount_cents>0 AND t.status<>'ignorado'),0),
- COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id JOIN batches b ON b.id=m.batch_id WHERE m.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3),0),
+ COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id JOIN batches b ON b.id=m.batch_id WHERE m.tenant_id=$1 AND d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
  (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status<>'duplicado' AND d.missing_complement),
  (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado') AND d.cfdi_status='cancelado'),
  (SELECT count(*) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status<>'duplicado' AND (d.issued_at IS NULL OR d.issued_at > CURRENT_DATE)),
- COALESCE((SELECT sum(d.creditable_iva_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado')),0),
- COALESCE((SELECT sum(d.non_creditable_iva_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado')),0),
- COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status<>'duplicado' AND d.missing_complement),0),
+ COALESCE((SELECT sum(d.creditable_iva_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
+ COALESCE((SELECT sum(d.non_creditable_iva_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
+ COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE d.tenant_id=$1 AND b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND d.missing_complement AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
  (SELECT count(*) FROM period_adjustments WHERE tenant_id=$1 AND target_year=$2 AND target_month=$3 AND status='pendiente'),
  COALESCE((SELECT sum(CASE WHEN kind='reverso_de_reverso' THEN amount_cents ELSE -amount_cents END) FROM period_adjustments WHERE tenant_id=$1 AND target_year=$2 AND target_month=$3 AND status='aprobado'),0),
  COALESCE((SELECT sum(CASE WHEN kind='reverso_de_reverso' THEN iva_cents ELSE -iva_cents END) FROM period_adjustments WHERE tenant_id=$1 AND target_year=$2 AND target_month=$3 AND status='aprobado'),0)
 `, tenantID, year, month).Scan(
 		&s.BatchesTotal, &s.BatchesOpen, &s.BatchesClosed, &s.DocumentsTotal,
 		&s.ApprovalPending, &s.ExtemporaneousPending, &s.ExtemporaneousApproved, &s.ExtemporaneousCents,
-		&s.ReviewDocs, &s.Duplicates, &s.UnmatchedDocs, &s.UnmatchedDocsCents,
+		&s.ReviewDocs, &s.Duplicates, &s.DuplicateReviewPending, &s.UnmatchedDocs, &s.UnmatchedDocsCents,
 		&s.UnmatchedTxns, &s.UnmatchedTxnsCents, &s.NormalDocsCents,
 		&s.BankChargesCents, &s.BankCreditsCents, &s.MatchedCents,
 		&s.PPDMissingComplement, &s.CFDICancelled, &s.NoDateOrFuture,
@@ -136,7 +137,7 @@ SELECT
 	err = r.Pool.QueryRow(ctx, `
 SELECT sum(x.diff) FROM (
   SELECT (b.opening_balance_cents
-    + COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t WHERE t.batch_id=b.id AND t.status<>'ignorado'),0)
+    + COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t WHERE t.batch_id=b.id AND t.tenant_id=b.tenant_id AND t.status<>'ignorado'),0)
     - b.statement_balance_cents) AS diff
   FROM batches b
   WHERE b.tenant_id=$1 AND b.period_year=$2 AND b.period_month=$3 AND b.statement_balance_cents IS NOT NULL

@@ -163,3 +163,19 @@ Rutas reales usadas (server.go): `POST /api/auth/login`, `GET /api/me`, `GET|POS
 - **Duplicado legítimo**: mismo proveedor/total/fecha con folio distinto es compra distinta (DUP-07/08); marcarlo duplicado sería falso positivo que frena la operación.
 - **Concurrencia**: Postman no garantiza simultaneidad perfecta; repetir CON-01/02 varias veces con folio nuevo y revisar que el lote cuente una sola vez. Un 500 ahí es hallazgo grave.
 - **Upload sin archivo (ARC-08)** y **complementario de lote abierto (LOT-09)** son casos donde el código leído no garantiza el rechazo: si dan 201, reportarlo como hallazgo.
+
+## 10 No es duplicado (falso positivo)
+
+Variable nueva: `duplicateDocumentId` (documento duplicado de DUP-02/DUP-06). Flujo: solicitar con motivo (captura/aprobador/contador/admin) → decide otra persona contador/admin, nunca quien solicitó. Pendiente/rechazado sigue duplicado fuera de totales; aprobado regresa a la tabla principal sumando (validado o requiere_revision según las demás reglas) y el `duplicate_count` del original baja. Solicitud pendiente bloquea el cierre del periodo (checklist `NO_DUPLICADO_PENDIENTE`).
+
+| Caso | Petición | Esperado (HTTP + mensaje/hallazgo) | Real |
+|---|---|---|---|
+| NODUP-01 Solicitar sin motivo | `POST /api/documents/{{duplicateDocumentId}}/not-duplicate` · Bearer {{tokenDigitalizador}} · body `{"reason":""}` | 422 motivo obligatorio | pendiente de correr en vivo; test backend escrito |
+| NODUP-02 Lectura solicita | idem · Bearer {{tokenLectura}} | 403 por rol | pendiente de correr en vivo |
+| NODUP-03 Solicitar con motivo | idem · Bearer {{tokenDigitalizador}} · body `{"reason":"Dos compras iguales el mismo dia, cargos distintos"}` | 201 `duplicate_review.status=pendiente`; documento sigue `duplicado` sin sumar | pendiente de correr en vivo |
+| NODUP-04 Segunda solicitud | idem NODUP-03 | 409 ya hay pendiente | pendiente de correr en vivo |
+| NODUP-05 Digitalizador decide | `POST /api/documents/{{duplicateDocumentId}}/not-duplicate/approval` · Bearer {{tokenDigitalizador}} · body `{"decision":"aprobado","reason":"revisé"}` | 403 decide contador/admin | pendiente de correr en vivo |
+| NODUP-06 Autoaprobación (solicitó contador) | solicitar con {{tokenContador}} y decidir con el mismo token | 422 nadie aprueba lo suyo; decide otro contador/admin | test backend escrito |
+| NODUP-07 Contador aprueba (otro) | approval · Bearer {{tokenContador}} (distinto del solicitante) · body `{"decision":"aprobado","reason":"Comparé contra el original"}` | 200 `duplicate_of=null`, status según demás reglas, suma en principal/totales/exportación, conciliable si validado | pendiente de correr en vivo |
+| NODUP-08 Contador rechaza (otro duplicado) | approval · body `{"decision":"rechazado","reason":"mismo folio y cargo"}` | 200 sigue `duplicado` fuera de totales | test backend escrito |
+| NODUP-09 Tenant cruzado | `POST /api/documents/{{otherTenantDocumentId}}/not-duplicate` · Bearer {{tokenContador}} | 404 | test backend escrito |

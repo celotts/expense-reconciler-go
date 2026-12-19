@@ -68,6 +68,11 @@ type Document struct {
 	// No persistidos: duplicate_count (duplicados ligados a este original,
 	// mismo tenant), hallazgos calculados al leer y datos del lote.
 	DuplicateCount   int       `json:"duplicate_count"`
+	// Última solicitud "no es duplicado" (pendiente/aprobada/rechazada).
+	DuplicateReview *DuplicateReview `json:"duplicate_review,omitempty"`
+	// DuplicateExempt: ya se aprobó que no es duplicado; finalize no lo
+	// vuelve a marcar contra el mismo original. No se persiste.
+	DuplicateExempt bool `json:"-"`
 	Findings         []Finding `json:"findings,omitempty"`
 	BatchFolio       string    `json:"batch_folio,omitempty"`
 	BatchPeriodYear  int       `json:"batch_period_year,omitempty"`

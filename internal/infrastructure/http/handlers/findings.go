@@ -33,13 +33,10 @@ func enrichDocuments(ctx context.Context, repo rec.Repository, tenantID string, 
 		}
 		return docs
 	}
+	// Solo se consultan los lotes que traen los documentos (normalmente
+	// uno), con caché por lote: antes se precargaban TODOS los lotes de
+	// la empresa, con sus subconsultas de totales, en cada lista.
 	batches := map[string]*rec.Batch{}
-	if items, err := repo.ListBatches(ctx, tenantID); err == nil {
-		for i := range items {
-			b := items[i]
-			batches[b.ID] = &b
-		}
-	}
 	batchOf := func(batchID string) *rec.Batch {
 		if batchID == "" {
 			return nil
@@ -55,6 +52,23 @@ func enrichDocuments(ctx context.Context, repo rec.Repository, tenantID string, 
 		batches[batchID] = b
 		return b
 	}
+	// Última solicitud "no es duplicado" de cada comprobante, en una
+	// consulta: el front muestra pendiente/rechazada/aprobada sin repetir
+	// el badge Duplicado. Si el repo no la soporta, se omite.
+	if repo2, ok := repo.(interface {
+		LatestDuplicateReviews(ctx context.Context, tenantID string, documentIDs []string) (map[string]*rec.DuplicateReview, error)
+	}); ok {
+		ids := make([]string, 0, len(docs))
+		for i := range docs {
+			ids = append(ids, docs[i].ID)
+		}
+		if reviews, err := repo2.LatestDuplicateReviews(ctx, tenantID, ids); err == nil {
+			for i := range docs {
+				docs[i].DuplicateReview = reviews[docs[i].ID]
+			}
+		}
+	}
+	originals := map[string]*rec.Document{}
 	now := time.Now()
 	for i := range docs {
 		d := &docs[i]
@@ -71,8 +85,16 @@ func enrichDocuments(ctx context.Context, repo rec.Repository, tenantID string, 
 		if d.DuplicateOf == nil || *d.DuplicateOf == "" {
 			continue
 		}
-		original, err := repo.GetDocument(ctx, tenantID, *d.DuplicateOf)
-		if err != nil || original == nil {
+		original, cached := originals[*d.DuplicateOf]
+		if !cached {
+			var err error
+			original, err = repo.GetDocument(ctx, tenantID, *d.DuplicateOf)
+			if err != nil {
+				original = nil
+			}
+			originals[*d.DuplicateOf] = original
+		}
+		if original == nil {
 			// No resoluble en este tenant: no se expone la referencia.
 			d.DuplicateOf = nil
 			for j := range d.Findings {

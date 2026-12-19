@@ -26,18 +26,15 @@ func (r ReconciliationRepo) CreateFunding(ctx context.Context, f *rec.FundingSou
 }
 
 const fundingCols = `id,tenant_id,name,type,bank,last4,currency,opening_balance_cents,fixed_fund_cents,active,created_at,
-opening_balance_cents+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE b.funding_source_id=funding_sources.id AND t.status<>'ignorado'),0),
-COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=funding_sources.id AND d.status IN ('validado','conciliado')),0),
-COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=funding_sources.id AND d.status IN ('pendiente','requiere_revision')),0)`
+opening_balance_cents+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE b.funding_source_id=funding_sources.id AND t.tenant_id=funding_sources.tenant_id AND b.tenant_id=funding_sources.tenant_id AND t.status<>'ignorado'),0),
+COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=funding_sources.id AND d.tenant_id=funding_sources.tenant_id AND b.tenant_id=funding_sources.tenant_id AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
+COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=funding_sources.id AND d.tenant_id=funding_sources.tenant_id AND b.tenant_id=funding_sources.tenant_id AND d.status IN ('pendiente','requiere_revision') AND d.approval_status<>'rechazado'),0)`
 
 func scanFunding(row pgx.Row) (*rec.FundingSource, error) {
 	var f rec.FundingSource
 	err := row.Scan(&f.ID, &f.TenantID, &f.Name, &f.Type, &f.Bank, &f.Last4, &f.Currency, &f.OpeningBalanceCents, &f.FixedFundCents, &f.Active, &f.CreatedAt, &f.BalanceCents, &f.ComprobadoCents, &f.PorComprobarCents)
 	if err == nil && f.Type == "caja_chica" {
-		f.PorReponerCents = f.FixedFundCents - f.ComprobadoCents
-		if f.PorReponerCents < 0 {
-			f.PorReponerCents = 0
-		}
+		f.PorReponerCents = f.ComprobadoCents // restaura el fondo; no fondo-comprobado
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, shared.ErrNotFound
@@ -75,11 +72,11 @@ func (r ReconciliationRepo) UpdateFunding(ctx context.Context, f *rec.FundingSou
 // ---- Batches ----
 const batchSelect = `SELECT b.id,b.tenant_id,b.folio,b.period_year,b.period_month,b.status,b.funding_source_id,
 COALESCE(f.name,''),b.expected_total_cents,
-COALESCE((SELECT sum(total_cents) FROM documents d WHERE d.batch_id=b.id AND d.status<>'duplicado'),0),
-COALESCE((SELECT sum(-amount_cents) FROM bank_transactions t WHERE t.batch_id=b.id AND t.amount_cents<0 AND t.status<>'ignorado'),0),
-COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.batch_id=b.id),0),
+COALESCE((SELECT sum(d.total_cents) FROM documents d WHERE d.batch_id=b.id AND d.tenant_id=b.tenant_id AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
+COALESCE((SELECT sum(-t.amount_cents) FROM bank_transactions t WHERE t.batch_id=b.id AND t.tenant_id=b.tenant_id AND t.amount_cents<0 AND t.status<>'ignorado'),0),
+COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.batch_id=b.id AND m.tenant_id=b.tenant_id AND d.tenant_id=b.tenant_id AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
 b.parent_batch_id,b.is_complementary,b.close_reason,b.opening_balance_cents,b.statement_balance_cents,b.created_at
-FROM batches b LEFT JOIN funding_sources f ON f.id=b.funding_source_id`
+FROM batches b LEFT JOIN funding_sources f ON f.id=b.funding_source_id AND f.tenant_id=b.tenant_id`
 
 func scanBatch(row pgx.Row) (*rec.Batch, error) {
 	var b rec.Batch
@@ -131,7 +128,7 @@ func (r ReconciliationRepo) NextFolioSeq(ctx context.Context, tenantID string, y
 func (r ReconciliationRepo) BatchPendingCounts(ctx context.Context, tenantID, batchID string) (int, int, int, error) {
 	var pd, pt, rd int
 	err := r.Pool.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND batch_id=$2 AND status IN ('validado','pendiente')),
+		(SELECT count(*) FROM documents d WHERE d.tenant_id=$1 AND d.batch_id=$2 AND d.status='validado' AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),
 		(SELECT count(*) FROM bank_transactions WHERE tenant_id=$1 AND batch_id=$2 AND status='sin_conciliar'),
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND batch_id=$2 AND status='requiere_revision')`,
 		tenantID, batchID).Scan(&pd, &pt, &rd)
@@ -258,10 +255,12 @@ func (r ReconciliationRepo) UpdateDocument(ctx context.Context, d *rec.Document)
 //     compras legítimas al mismo proveedor, mismo total y mismo día caen
 //     aquí; por eso queda visible como duplicado y no se borra nada, para
 //     que una persona lo revise contra el original.
+// Un comprobante ya aprobado como no duplicado contra ese original no se
+// vuelve a marcar (duplicate_reviews aprobada); contra otro original sí.
 func (r ReconciliationRepo) FindDuplicateContent(ctx context.Context, d *rec.Document) (*rec.Document, error) {
 	if strings.TrimSpace(d.UUID) != "" {
 		return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
-			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado'
+			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND NOT EXISTS (SELECT 1 FROM duplicate_reviews dr WHERE dr.tenant_id=$1 AND dr.document_id=$2 AND dr.original_document_id=documents.id AND dr.status='aprobado')
 			AND cfdi_uuid<>'' AND lower(cfdi_uuid)=lower($3)
 			ORDER BY created_at, id LIMIT 1`,
 			d.TenantID, d.ID, strings.TrimSpace(d.UUID)))
@@ -274,7 +273,7 @@ func (r ReconciliationRepo) FindDuplicateContent(ctx context.Context, d *rec.Doc
 			return nil, shared.ErrNotFound
 		}
 		return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
-			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND issuer_rfc=$3
+			WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND NOT EXISTS (SELECT 1 FROM duplicate_reviews dr WHERE dr.tenant_id=$1 AND dr.document_id=$2 AND dr.original_document_id=documents.id AND dr.status='aprobado') AND issuer_rfc=$3
 			AND folio=$4 AND total_cents=$5 AND issued_at=$6
 			ORDER BY created_at, id LIMIT 1`,
 			d.TenantID, d.ID, d.IssuerRFC, d.Folio, d.TotalCents, *d.IssuedAt))
@@ -283,7 +282,7 @@ func (r ReconciliationRepo) FindDuplicateContent(ctx context.Context, d *rec.Doc
 		return nil, shared.ErrNotFound
 	}
 	return scanDoc(r.Pool.QueryRow(ctx, `SELECT `+docCols+` FROM documents
-		WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado'
+		WHERE tenant_id=$1 AND id<>$2 AND status<>'duplicado' AND NOT EXISTS (SELECT 1 FROM duplicate_reviews dr WHERE dr.tenant_id=$1 AND dr.document_id=$2 AND dr.original_document_id=documents.id AND dr.status='aprobado')
 		AND folio='' AND cfdi_uuid=''
 		AND lower(regexp_replace(trim(issuer_name), '\s+', ' ', 'g'))
 		  = lower(regexp_replace(trim($3), '\s+', ' ', 'g'))
@@ -309,7 +308,7 @@ func (r ReconciliationRepo) FindBySHA256(ctx context.Context, tenantID, sha stri
 
 // ---- Transactions ----
 const txnSelect = `SELECT t.id,t.tenant_id,t.batch_id,t.txn_date,t.description,t.reference,t.amount_cents,t.balance_cents,t.status,
-COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=t.id),0),t.row_hash,t.created_at FROM bank_transactions t`
+COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=t.id AND m.tenant_id=t.tenant_id AND d.tenant_id=t.tenant_id),0),t.row_hash,t.created_at FROM bank_transactions t`
 
 func scanTxn(row pgx.Row) (*rec.BankTransaction, error) {
 	var t rec.BankTransaction
@@ -340,7 +339,7 @@ func (r ReconciliationRepo) ListTransactions(ctx context.Context, tenantID, batc
 		args = append(args, status)
 		q += fmt.Sprintf(` AND t.status=$%d`, len(args))
 	}
-	q += ` ORDER BY t.txn_date, t.created_at LIMIT 2000`
+	q += ` ORDER BY t.txn_date, t.seq LIMIT 2000`
 	rows, err := r.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -371,7 +370,7 @@ func (r ReconciliationRepo) TransactionRowExists(ctx context.Context, tenantID, 
 
 // ---- Matches ----
 const matchSelect = `SELECT m.id,m.tenant_id,m.batch_id,m.document_id,m.bank_transaction_id,m.kind,m.score,m.explanation,d.total_cents,t.description,m.created_at
-FROM matches m JOIN documents d ON d.id=m.document_id JOIN bank_transactions t ON t.id=m.bank_transaction_id`
+FROM matches m JOIN documents d ON d.id=m.document_id AND d.tenant_id=m.tenant_id JOIN bank_transactions t ON t.id=m.bank_transaction_id AND t.tenant_id=m.tenant_id`
 
 func scanMatch(row pgx.Row) (*rec.Match, error) {
 	var m rec.Match
@@ -422,13 +421,13 @@ func (r ReconciliationRepo) DeleteMatch(ctx context.Context, tenantID, id string
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `DELETE FROM matches WHERE id=$1`, id); err != nil {
+	if _, err := tx.Exec(ctx, `DELETE FROM matches WHERE tenant_id=$1 AND id=$2`, tenantID, id); err != nil {
 		return nil, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE documents SET status='validado' WHERE id=$1 AND status='conciliado'`, m.DocumentID); err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE documents SET status='validado' WHERE tenant_id=$1 AND id=$2 AND status='conciliado'`, tenantID, m.DocumentID); err != nil {
 		return nil, err
 	}
-	if err := recalcTxnStatus(ctx, tx, m.BankTransactionID); err != nil {
+	if err := recalcTxnStatus(ctx, tx, tenantID, m.BankTransactionID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -437,17 +436,17 @@ func (r ReconciliationRepo) DeleteMatch(ctx context.Context, tenantID, id string
 	return &m, nil
 }
 
-func recalcTxnStatus(ctx context.Context, tx pgx.Tx, txnID string) error {
+func recalcTxnStatus(ctx context.Context, tx pgx.Tx, tenantID, txnID string) error {
 	var amount, matched int64
 	var status string
-	err := tx.QueryRow(ctx, `SELECT amount_cents,status FROM bank_transactions WHERE id=$1`, txnID).Scan(&amount, &status)
+	err := tx.QueryRow(ctx, `SELECT amount_cents,status FROM bank_transactions WHERE tenant_id=$1 AND id=$2`, tenantID, txnID).Scan(&amount, &status)
 	if err != nil {
 		return err
 	}
 	if status == "ignorado" {
 		return nil
 	}
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(d.total_cents),0) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=$1`, txnID).Scan(&matched); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(d.total_cents),0) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.tenant_id=$1 AND d.tenant_id=$1 AND m.bank_transaction_id=$2`, tenantID, txnID).Scan(&matched); err != nil {
 		return err
 	}
 	abs := amount
@@ -458,7 +457,7 @@ func recalcTxnStatus(ctx context.Context, tx pgx.Tx, txnID string) error {
 	if matched >= abs && abs > 0 {
 		newStatus = "conciliado"
 	}
-	_, err = tx.Exec(ctx, `UPDATE bank_transactions SET status=$2 WHERE id=$1`, txnID, newStatus)
+	_, err = tx.Exec(ctx, `UPDATE bank_transactions SET status=$3 WHERE tenant_id=$1 AND id=$2`, tenantID, txnID, newStatus)
 	return err
 }
 
@@ -489,21 +488,23 @@ func (r ReconciliationRepo) CreateMatches(ctx context.Context, tenantID, actorID
 		return nil, shared.Validation("ese movimiento está ignorado y no se puede conciliar")
 	}
 	var already int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(d.total_cents),0) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=$1`, txnID).Scan(&already); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(d.total_cents),0) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.tenant_id=$1 AND d.tenant_id=$1 AND m.bank_transaction_id=$2`, tenantID, txnID).Scan(&already); err != nil {
 		return nil, err
 	}
 	var sum int64
 	type docInfo struct {
-		id     string
-		total  int64
-		status string
-		batch  string
+		id           string
+		total        int64
+		status       string
+		batch        string
+		approval     string
+		extemp       bool
 	}
 	var docs []docInfo
 	for _, docID := range sorted {
 		var d docInfo
 		d.id = docID
-		err := tx.QueryRow(ctx, `SELECT batch_id,total_cents,status FROM documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, docID).Scan(&d.batch, &d.total, &d.status)
+		err := tx.QueryRow(ctx, `SELECT batch_id,total_cents,status,approval_status,extemporaneous FROM documents WHERE tenant_id=$1 AND id=$2 FOR UPDATE`, tenantID, docID).Scan(&d.batch, &d.total, &d.status, &d.approval, &d.extemp)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, shared.ErrNotFound
 		}
@@ -516,11 +517,17 @@ func (r ReconciliationRepo) CreateMatches(ctx context.Context, tenantID, actorID
 		if d.status == "duplicado" {
 			return nil, shared.Validation("un comprobante duplicado no se puede conciliar")
 		}
-		if d.status == "requiere_revision" {
+		if d.status == "requiere_revision" || d.status == "pendiente" {
 			return nil, shared.Validation("un comprobante que requiere revisión no se puede conciliar; corrige sus datos primero")
 		}
+		if d.approval == "rechazado" {
+			return nil, shared.Validation("un comprobante rechazado no se puede conciliar")
+		}
+		if d.extemp && d.approval == "pendiente" {
+			return nil, shared.Validation("un comprobante extemporáneo pendiente de aprobación no se puede conciliar; primero debe aprobarlo contador o admin")
+		}
 		var exists bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM matches WHERE document_id=$1)`, docID).Scan(&exists); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM matches WHERE tenant_id=$1 AND document_id=$2)`, tenantID, docID).Scan(&exists); err != nil {
 			return nil, err
 		}
 		if exists {
@@ -558,12 +565,12 @@ func (r ReconciliationRepo) CreateMatches(ctx context.Context, tenantID, actorID
 		if err != nil {
 			return nil, mapErr(err)
 		}
-		if _, err := tx.Exec(ctx, `UPDATE documents SET status='conciliado' WHERE id=$1`, d.id); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE documents SET status='conciliado' WHERE tenant_id=$1 AND id=$2`, tenantID, d.id); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
 	}
-	if err := recalcTxnStatus(ctx, tx, txnID); err != nil {
+	if err := recalcTxnStatus(ctx, tx, tenantID, txnID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -578,6 +585,9 @@ func (r ReconciliationRepo) UnmatchedDocuments(ctx context.Context, tenantID, ba
 	}
 	out := []rec.Document{}
 	for _, d := range docs {
+		if d.ApprovalStatus == "rechazado" || (d.Extemporaneous && d.ApprovalStatus == "pendiente") {
+			continue
+		}
 		out = append(out, d)
 	}
 	return out, nil
@@ -595,7 +605,7 @@ func (r ReconciliationRepo) Dashboard(ctx context.Context, tenantID string) (*re
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND status='duplicado'),
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND status='requiere_revision'),
 		(SELECT count(*) FROM batches WHERE tenant_id=$1 AND status<>'cerrado'),
-		COALESCE((SELECT sum(total_cents) FROM documents WHERE tenant_id=$1 AND status<>'duplicado'),0),
+		COALESCE((SELECT sum(total_cents) FROM documents d WHERE d.tenant_id=$1 AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
 		COALESCE((SELECT sum(-amount_cents) FROM bank_transactions WHERE tenant_id=$1 AND amount_cents<0 AND status<>'ignorado'),0),
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND approval_status='pendiente' AND status<>'duplicado'),
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND missing_complement AND status<>'duplicado')`,
@@ -611,10 +621,10 @@ func (r ReconciliationRepo) Dashboard(ctx context.Context, tenantID string) (*re
 	if total > 0 {
 		d.PorcentajeConciliado = float64(d.Conciliados) * 100 / float64(total)
 	}
-	rows, err := r.Pool.Query(ctx, `SELECT f.id,f.name,f.type,f.opening_balance_cents+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE b.funding_source_id=f.id AND t.status<>'ignorado'),0),
+	rows, err := r.Pool.Query(ctx, `SELECT f.id,f.name,f.type,f.opening_balance_cents+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t JOIN batches b ON b.id=t.batch_id WHERE b.funding_source_id=f.id AND t.tenant_id=$1 AND b.tenant_id=$1 AND t.status<>'ignorado'),0),
 		f.fixed_fund_cents,
-		COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=f.id AND d.status IN ('validado','conciliado')),0),
-		COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=f.id AND d.status IN ('pendiente','requiere_revision')),0)
+		COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=f.id AND d.tenant_id=$1 AND b.tenant_id=$1 AND d.status IN ('validado','conciliado') AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),0),
+		COALESCE((SELECT sum(d.total_cents) FROM documents d JOIN batches b ON b.id=d.batch_id WHERE b.funding_source_id=f.id AND d.tenant_id=$1 AND b.tenant_id=$1 AND d.status IN ('pendiente','requiere_revision') AND d.approval_status<>'rechazado'),0)
 		FROM funding_sources f WHERE f.tenant_id=$1 AND f.active ORDER BY f.created_at`, tenantID)
 	if err != nil {
 		return nil, err
@@ -627,10 +637,7 @@ func (r ReconciliationRepo) Dashboard(ctx context.Context, tenantID string) (*re
 			return nil, err
 		}
 		if fb.Type == "caja_chica" {
-			fb.PorReponerCents = fb.FixedFundCents - fb.ComprobadoCents
-			if fb.PorReponerCents < 0 {
-				fb.PorReponerCents = 0
-			}
+			fb.PorReponerCents = fb.ComprobadoCents // restaura el fondo
 		}
 		d.SaldosPorFuente = append(d.SaldosPorFuente, fb)
 	}

@@ -68,7 +68,7 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		}
 		rows := [][]string{{"Tipo", "Fecha", "Descripción", "Emisor/Referencia", "Estado", "Monto"}}
 		for _, d := range docs {
-			if d.Status == "conciliado" || d.Status == "duplicado" {
+			if d.Status == "conciliado" || d.Status == "duplicado" || d.ApprovalStatus == "rechazado" {
 				continue
 			}
 			fecha := ""
@@ -270,7 +270,7 @@ func (s ExportService) PolizaRows(ctx context.Context, tenantID, batchID, typ, b
 	var entries []entry
 	var totalCargo, totalAbono int64
 	for _, d := range docs {
-		if d.Status == "duplicado" || d.ApprovalStatus == "rechazado" {
+		if !countsInTotal(d) { // póliza solo con comprobantes que cuentan
 			continue
 		}
 		if d.AccountingAccount == "" {

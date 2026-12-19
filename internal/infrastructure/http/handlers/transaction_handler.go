@@ -60,10 +60,10 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseMultipartForm(16 << 20); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV supera el límite de 16 MB"})
+			WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV o PDF supera el límite de 16 MB"})
 			return
 		}
-		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "no se pudo leer el archivo CSV"})
+		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "no se pudo leer el archivo CSV o PDF"})
 		return
 	}
 	defer func() { _ = r.MultipartForm.RemoveAll() }()
@@ -96,11 +96,11 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(data) > 16<<20 {
 		// Nunca importar un estado de cuenta truncado en silencio.
-		WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV supera el límite de 16 MB"})
+		WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "el archivo CSV o PDF supera el límite de 16 MB"})
 		return
 	}
 	if len(data) == 0 {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no llegó ningún archivo CSV"})
+		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no llegó ningún archivo CSV o PDF"})
 		return
 	}
 	res, err := h.Service.ImportCSV(r.Context(), middleware.ActorFrom(r.Context()), batchID, data)

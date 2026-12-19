@@ -76,6 +76,7 @@ type PeriodStats struct {
 	ExtemporaneousCents    int64 `json:"extemporaneous_cents"`
 	ReviewDocs             int   `json:"review_docs"`
 	Duplicates             int   `json:"duplicates"`
+	DuplicateReviewPending int   `json:"duplicate_review_pending"`
 	UnmatchedDocs          int   `json:"unmatched_docs"`
 	UnmatchedDocsCents     int64 `json:"unmatched_docs_cents"`
 	UnmatchedTxns          int   `json:"unmatched_txns"`
@@ -187,6 +188,9 @@ func EvaluatePeriodClose(s PeriodStats) (items []PeriodChecklistItem, blockers, 
 	}
 	if s.ReversalPending > 0 {
 		add("REVERSO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d reverso(s) pendiente(s) de aprobación.", s.ReversalPending), "Otra persona contador/admin aprueba o rechaza el reverso con motivo; un error sin decidir no se cierra.", s.ReversalPending)
+	}
+	if s.DuplicateReviewPending > 0 {
+		add("NO_DUPLICADO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d solicitud(es) de no duplicado pendiente(s) de decisión.", s.DuplicateReviewPending), "Otra persona contador/admin aprueba o rechaza cada solicitud con motivo en Comprobantes > Ver duplicados; si se aprueba, el comprobante suma en este periodo y debe entrar antes de cerrar.", s.DuplicateReviewPending)
 	}
 	if s.Duplicates > 0 {
 		add("DUPLICADOS_EXCLUIDOS", "ok", fmt.Sprintf("Hay %d duplicado(s) excluidos de los totales.", s.Duplicates), "Quedan enlazados al original; no suman dos veces.", s.Duplicates)

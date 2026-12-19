@@ -292,3 +292,23 @@ func TestLoteCerradoRechazaSubidaEdicionYAprobacion(t *testing.T) {
 		t.Fatalf("aprobación en lote cerrado: código %d, cuerpo %s", approvalRec.Code, approvalRec.Body.String())
 	}
 }
+
+// El total sin duplicados lo calcula el backend; el front solo lo pinta.
+func TestDocumentsSummaryExcluyeDuplicados(t *testing.T) {
+	originalID := "doc-orig"
+	summary := documentsSummary([]rec.Document{
+		{ID: originalID, Status: "validado", TotalCents: 58000},
+		{ID: "doc-dup", Status: "duplicado", TotalCents: 58000, DuplicateOf: &originalID},
+		{ID: "doc-rev", Status: "requiere_revision", TotalCents: 15000},
+	})
+	if summary["total_sin_duplicados_cents"] != int64(73000) {
+		t.Fatalf("total sin duplicados = %v, esperado 73000", summary["total_sin_duplicados_cents"])
+	}
+	porEstado, _ := summary["total_por_estado_cents"].(map[string]int64)
+	if porEstado["validado"] != 58000 || porEstado["requiere_revision"] != 15000 {
+		t.Fatalf("total por estado incorrecto: %v", porEstado)
+	}
+	if summary["originales"] != 2 || summary["duplicados"] != 1 {
+		t.Fatalf("conteos incorrectos: %v", summary)
+	}
+}

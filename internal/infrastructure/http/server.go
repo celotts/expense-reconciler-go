@@ -110,13 +110,18 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	periodH := handlers.PeriodHandler{Service: a.periodSvc}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
 
-	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, jti string) bool {
-		sess, err := a.users.GetSessionByJTI(ctx, jti)
+	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, claims *security.Claims) bool {
+		sess, err := a.users.GetSessionByJTI(ctx, claims.JTI)
 		if err != nil || sess.RevokedAt != nil || !time.Now().Before(sess.ExpiresAt) {
 			return false
 		}
-		// Usuario desactivado = sesión muerta al instante, no al expirar el JWT.
-		if u, uerr := a.users.GetUserByID(ctx, sess.TenantID, sess.UserID); uerr != nil || !u.Active {
+		// La sesión debe ser del mismo tenant/usuario que dice el JWT.
+		if sess.TenantID != claims.TenantID || sess.UserID != claims.Subject {
+			return false
+		}
+		// Usuario desactivado o con rol cambiado = sesión muerta al
+		// instante, no al expirar el JWT.
+		if u, uerr := a.users.GetUserByID(ctx, sess.TenantID, sess.UserID); uerr != nil || !u.Active || u.Role != claims.Role {
 			return false
 		}
 		idle := a.Config.IdleTimeout
@@ -143,6 +148,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	all := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador, domauth.RoleLectura}
 	captura := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador}
 	aprueba := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleAprobador}
+	solicita := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador}
 	contador := []string{domauth.RoleAdmin, domauth.RoleContador}
 	admin := []string{domauth.RoleAdmin}
 
@@ -152,10 +158,39 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
 	// demo aunque el seed estuviera apagado y el acceso no existía.
 	mux.Handle("GET /api/public-config", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": a.Config.SeedDemo})
+		// Credenciales demo SOLO en local con SEED_DEMO=true: el front
+		// las necesita para rellenar el login y entrar a la empresa demo.
+		// Fuera de local nunca salen (Validate además impide arrancar
+		// con SEED_DEMO=true en producción).
+		if a.Config.SeedDemo && a.Config.IsLocal() {
+			handlers.WriteJSON(w, http.StatusOK, map[string]any{
+				"demo_enabled":  true,
+				"demo_email":    "admin@demo.local",
+				"demo_password": "Admin123!",
+			})
+			return
+		}
+		if a.Config.IsLocal() {
+			// Local sin demo: avisar en el login por qué no hay caja demo,
+			// en vez de dejar al usuario entrando a su empresa real.
+			handlers.WriteJSON(w, http.StatusOK, map[string]any{
+				"demo_enabled": false,
+				"demo_hint":    "Demo apagada en esta máquina: pon SEED_DEMO=true y APP_ENV=local en .env, corre make up y luego make demo-reset.",
+			})
+			return
+		}
+		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": false})
 	}))
 	mux.Handle("POST /api/auth/login", loginLimit.Handler(http.HandlerFunc(authH.Login)))
-	mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
+	if a.Config.AllowPublicRegister {
+		mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
+	} else {
+		// Fuera de local el alta de empresas la hace el instalador/admin:
+		// registro público = spam de tenants y ocupación de RFC ajenos.
+		mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlers.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "el registro público está cerrado; pide tu empresa al administrador"})
+		})))
+	}
 	mux.Handle("POST /api/auth/refresh", loginLimit.Handler(http.HandlerFunc(authH.Refresh)))
 	mux.Handle("POST /api/auth/logout", protect(all, authH.Logout))
 	mux.Handle("GET /api/auth/sessions", protect(all, authH.Sessions))
@@ -170,6 +205,8 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/auth/mfa/confirm", protect(all, actH.MFAConfirm))
 	mux.Handle("POST /api/auth/mfa/disable", protect(all, actH.MFADisable))
 	mux.Handle("GET /api/dashboard", protect(all, fundingH.Dashboard))
+	boardH := handlers.BoardHandler{Service: apprec.BoardService{Repo: postgres.ReconciliationRepo{Pool: a.Pool}}}
+	mux.Handle("GET /api/board", protect(all, boardH.Board))
 
 	mux.Handle("GET /api/funding-sources", protect(all, fundingH.List))
 	mux.Handle("POST /api/funding-sources", protect(admin, fundingH.Create))
@@ -190,6 +227,8 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("PUT /api/documents/{id}", protect(captura, docH.Update))
 	mux.Handle("POST /api/documents/{id}/reprocess", protect(captura, docH.Reprocess))
 	mux.Handle("POST /api/documents/{id}/approval", protect(aprueba, docH.Approval))
+	mux.Handle("POST /api/documents/{id}/not-duplicate", protect(solicita, docH.RequestNotDuplicate))
+	mux.Handle("POST /api/documents/{id}/not-duplicate/approval", protect(contador, docH.DecideNotDuplicate))
 	mux.Handle("POST /api/documents/{id}/verify-sat", protect(contador, docH.VerifySAT))
 	mux.Handle("GET /api/documents/{id}/original", protect(all, docH.Original))
 	mux.Handle("GET /api/documents/{id}/preview", protect(all, docH.Preview))
@@ -293,6 +332,14 @@ func (a *App) DisableDemo(ctx context.Context) (int64, error) {
 
 // SeedDemo creates the demo tenant idempotently (safe to run on every boot).
 func (a *App) SeedDemo(ctx context.Context) error {
+	// Si un arranque anterior con SEED_DEMO=false desactivó las cuentas
+	// demo, reactivarlas: si no, el login demo existe en pantalla pero
+	// el acceso rebota por usuario inactivo.
+	if _, err := a.Pool.Exec(ctx, `UPDATE users SET active=true
+		WHERE tenant_id IN (SELECT id FROM tenants WHERE rfc='DEM010101AAA')
+		  AND lower(email) LIKE '%@demo.local' AND NOT active`); err != nil {
+		return err
+	}
 	if existing, err := a.users.GetUserByEmail(ctx, "admin@demo.local"); err == nil && existing != nil {
 		return nil // already seeded
 	}

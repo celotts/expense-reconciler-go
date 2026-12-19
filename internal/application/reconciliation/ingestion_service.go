@@ -129,7 +129,15 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 		}
 	}
 	defer func() { d.Findings = rec.EvaluateFindings(*d, batch, time.Now()) }()
-	if s.Repo != nil {
+	// Ya aprobado como no duplicado: editar o releer no lo vuelve a marcar.
+	if !d.DuplicateExempt && s.Repo != nil && d.ID != "" {
+		if repo, ok := s.Repo.(duplicateReviewRepo); ok {
+			if rev, err := repo.LatestDuplicateReview(ctx, d.TenantID, d.ID); err == nil && rev != nil && rev.Status == rec.DuplicateReviewApproved {
+				d.DuplicateExempt = true
+			}
+		}
+	}
+	if s.Repo != nil && !d.DuplicateExempt {
 		if dup, err := s.Repo.FindDuplicateContent(ctx, d); err == nil && dup != nil {
 			d.Status = "duplicado"
 			d.DuplicateOf = &dup.ID
@@ -971,7 +979,7 @@ func normalizeHeader(h string) string {
 
 func ParseBankDate(s string) (string, error) {
 	s = strings.TrimSpace(s)
-	for _, layout := range []string{"2006-01-02", "02/01/2006", "2/1/2006", "02-01-2006", "2006/01/02", "02/01/06"} {
+	for _, layout := range []string{"2006-01-02", "02/01/2006", "2/1/2006", "02-01-2006", "2-1-2006", "2006/01/02", "02/01/06", "2/1/06", "02-01-06", "2-1-06"} {
 		if t, err := time.Parse(layout, s); err == nil {
 			return t.Format("2006-01-02"), nil
 		}
@@ -1165,58 +1173,134 @@ func ParseBankPDF(ctx context.Context, data []byte) ([]rec.BankTransaction, []st
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "pdftotext", "-layout", in, "-")
-	var buf bytes.Buffer
+	var buf, errBuf bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &buf, n: 8 << 20}
+	cmd.Stderr = &limitedWriter{w: &errBuf, n: 64 << 10}
 	if err := cmd.Run(); err != nil {
-		return nil, nil, shared.Validation("no se pudo leer el PDF del banco; prueba con el CSV o un PDF con texto")
+		if strings.Contains(strings.ToLower(errBuf.String()), "password") {
+			return nil, nil, shared.Validation("el PDF del banco está protegido con contraseña; quítale la contraseña o sube el CSV del banco")
+		}
+		return nil, nil, shared.Validation("no se pudo leer el PDF del banco; puede estar dañado o protegido. Prueba con el CSV o un PDF con texto")
 	}
-	out := buf.Bytes()
-	dateRe := regexp.MustCompile(`(?i)(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}[-/ ](?:ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SEP|OCT|NOV|DIC)[-/ ]?\d{0,4})`)
-	amtRe := regexp.MustCompile(`-?\$?\s?\d{1,3}(?:,\d{3})*\.\d{2}-?`)
+	if strings.TrimSpace(buf.String()) == "" {
+		return nil, nil, shared.Validation("el PDF no trae texto que se pueda leer (parece foto o escaneo); sube el PDF original del banco o el CSV")
+	}
+	return parseBankPDFText(buf.String())
+}
+
+// parseBankPDFText reconoce renglones de estados de cuenta mexicanos:
+// fechas 15/01/2026, 5/1/26, 15 ENE, 15/ENE/2026, 15 de enero de 2026;
+// montos $1,160.00, 1234.56, 1,160 y negativos con signo, guion al final
+// o paréntesis. SALDO ANTERIOR/INICIAL/FINAL no es movimiento. Si el
+// encabezado trae columnas CARGO/ABONO/SALDO, el signo sale de la columna
+// donde cae cada monto (en -layout las columnas conservan su posición);
+// sin encabezado se usa la regla anterior: primer monto = movimiento,
+// último = saldo, y con tres montos cargo/abono/saldo.
+func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
+	mes := `(?:ENE(?:RO)?|FEB(?:RERO)?|MAR(?:ZO)?|ABR(?:IL)?|MAY(?:O)?|JUN(?:IO)?|JUL(?:IO)?|AGO(?:STO)?|SEP(?:T(?:IEMBRE)?)?|OCT(?:UBRE)?|NOV(?:IEMBRE)?|DIC(?:IEMBRE)?)`
+	dateRe := regexp.MustCompile(`(?i)(\d{1,2}(?:\s+de)?[-/ ]` + mes + `(?:\s+de)?[-/ ]?\d{0,4}|` + mes + `[-/ ]\d{1,2}(?:,)?[-/ ]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})`)
+	amtRe := regexp.MustCompile(`\(?-?\$?\s?(?:\d{1,3}(?:,\d{3})+(?:\.\d{2})?|\d+\.\d{2})\)?-?`)
+	parseAmt := func(v string) int64 {
+		v = strings.TrimSpace(v)
+		neg := strings.HasPrefix(v, "(") || strings.HasSuffix(v, "-")
+		v = strings.Trim(v, "()")
+		v = strings.TrimSpace(strings.ReplaceAll(v, "$", ""))
+		v = strings.TrimSuffix(v, "-")
+		c, _ := shared.ParseDecimal(v)
+		if neg && c > 0 {
+			c = -c
+		}
+		return int64(c)
+	}
+	abs := func(v int64) int64 {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	// Posiciones (centro) de las columnas del encabezado, si aparece.
+	cargoCol, abonoCol, saldoCol := -1, -1, -1
 	var txns []rec.BankTransaction
 	var errs []string
-	for i, line := range strings.Split(string(out), "\n") {
+	addErr := func(format string, args ...any) {
+		if len(errs) < 20 {
+			errs = append(errs, fmt.Sprintf(format, args...))
+		}
+	}
+	for i, line := range strings.Split(text, "\n") {
+		up := strings.ToUpper(line)
+		if (strings.Contains(up, "CARGO") || strings.Contains(up, "RETIRO")) &&
+			(strings.Contains(up, "ABONO") || strings.Contains(up, "DEPÓSITO") || strings.Contains(up, "DEPOSITO")) {
+			centro := func(palabras ...string) int {
+				for _, w := range palabras {
+					if j := strings.Index(up, w); j >= 0 {
+						return j + len(w)/2
+					}
+				}
+				return -1
+			}
+			cargoCol = centro("CARGO", "RETIRO")
+			abonoCol = centro("ABONO", "DEPÓSITO", "DEPOSITO")
+			saldoCol = centro("SALDO")
+			continue
+		}
+		if strings.Contains(up, "SALDO ANTERIOR") || strings.Contains(up, "SALDO FINAL") ||
+			strings.Contains(up, "SALDO INICIAL") || strings.Contains(up, "SALDO AL CORTE") {
+			continue
+		}
 		dm := dateRe.FindString(line)
 		if dm == "" {
 			continue
 		}
-		amts := amtRe.FindAllString(line, -1)
-		if len(amts) == 0 {
+		locs := amtRe.FindAllStringIndex(line, -1)
+		if len(locs) == 0 {
+			addErr("línea %d: trae fecha pero ningún monto reconocible", i+1)
 			continue
 		}
 		date, err := ParseBankDate(normalizePDFDate(dm))
 		if err != nil {
-			errs = append(errs, fmt.Sprintf("línea %d: fecha no reconocida", i+1))
+			addErr("línea %d: fecha no reconocida (%s)", i+1, strings.TrimSpace(dm))
 			continue
 		}
-		parseAmt := func(v string) int64 {
-			v = strings.TrimSpace(strings.ReplaceAll(v, "$", ""))
-			neg := strings.HasSuffix(v, "-")
-			v = strings.TrimSuffix(v, "-")
-			c, _ := shared.ParseDecimal(v)
-			if neg && c > 0 {
-				c = -c
-			}
-			return int64(c)
+		amts := make([]int64, len(locs))
+		for k, loc := range locs {
+			amts[k] = parseAmt(line[loc[0]:loc[1]])
 		}
-		amount := parseAmt(amts[0])
+		var amount int64
 		var balance *int64
-		if len(amts) > 1 {
-			b := parseAmt(amts[len(amts)-1])
-			balance = &b
-			if len(amts) > 2 {
-				// cargo y abono en columnas: el no cero manda; si ambos, abono-cargo
-				amount = parseAmt(amts[1]) - parseAmt(amts[0])
-				if parseAmt(amts[0]) == 0 {
-					amount = parseAmt(amts[1])
+		if cargoCol >= 0 && abonoCol >= 0 {
+			for k, loc := range locs {
+				centro := (loc[0] + loc[1]) / 2
+				// Columna más cercana entre cargo, abono y saldo.
+				col, dist := "cargo", abs64(centro-cargoCol)
+				if d := abs64(centro - abonoCol); d < dist {
+					col, dist = "abono", d
 				}
-				if parseAmt(amts[1]) == 0 {
-					amount = -parseAmt(amts[0])
+				if saldoCol >= 0 {
+					if d := abs64(centro - saldoCol); d < dist {
+						col = "saldo"
+					}
+				}
+				switch col {
+				case "cargo":
+					amount -= abs(amts[k])
+				case "abono":
+					amount += abs(amts[k])
+				case "saldo":
+					b := amts[k]
+					balance = &b
 				}
 			}
-		}
-		if strings.Contains(strings.ToUpper(line), "SALDO ANTERIOR") || strings.Contains(strings.ToUpper(line), "SALDO FINAL") || strings.Contains(strings.ToUpper(line), "SALDO INICIAL") {
-			continue
+		} else {
+			amount = amts[0]
+			if len(amts) > 1 {
+				b := amts[len(amts)-1]
+				balance = &b
+				if len(amts) > 2 {
+					// cargo y abono en columnas: abono - cargo
+					amount = abs(amts[1]) - abs(amts[0])
+				}
+			}
 		}
 		desc := strings.TrimSpace(amtRe.ReplaceAllString(dateRe.ReplaceAllString(line, ""), ""))
 		desc = strings.Join(strings.Fields(desc), " ")
@@ -1226,9 +1310,16 @@ func ParseBankPDF(ctx context.Context, data []byte) ([]rec.BankTransaction, []st
 		txns = append(txns, rec.BankTransaction{TxnDate: date, Description: desc, AmountCents: amount, BalanceCents: balance, Status: "sin_conciliar"})
 	}
 	if len(txns) == 0 {
-		return nil, errs, shared.Validation("no se reconocieron movimientos en el PDF; prueba con el CSV del banco")
+		return nil, errs, shared.Validation("no se reconocieron movimientos en el PDF: revisa que sea el estado de cuenta con texto (no foto ni escaneo) y renglones con fecha y monto; si tu banco da CSV, prueba con el CSV")
 	}
 	return txns, errs, nil
+}
+
+func abs64(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 type limitedWriter struct {
@@ -1258,7 +1349,11 @@ func normalizePDFDate(s string) string {
 						year = "20" + year
 					}
 				}
-				return fmt.Sprintf("%02s/%s/%s", parts[0], num, year)
+				day := parts[0]
+				if len(day) == 1 {
+					day = "0" + day
+				}
+				return fmt.Sprintf("%s/%s/%s", day, num, year)
 			}
 		}
 	}

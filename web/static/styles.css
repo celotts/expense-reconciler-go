@@ -309,3 +309,9 @@ dialog.hallazgos-dialog{max-width:min(560px,94vw);max-height:88vh;overflow:auto}
 .pick--bloqueado:hover{border-color:var(--border)}
 .pick input:disabled{opacity:.45;cursor:not-allowed}
 .pick .hallazgos-btn{margin-top:.45rem}
+
+/* Detalle básico/avanzado y modal de motivo (P0 front) */
+.avanzado{margin-top:1rem;border-top:1px solid var(--border);padding-top:.6rem}
+.avanzado>summary{cursor:pointer;font-weight:700;padding:.4rem 0;min-height:44px}
+.avanzado>summary:focus-visible{outline:3px solid var(--green);outline-offset:2px;border-radius:6px}
+.dialog-texto{white-space:pre-line}

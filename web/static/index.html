@@ -6,7 +6,7 @@
 <meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
 <title>Expense Reconciler · Go</title>
 <!-- Sin fuentes externas: pila del sistema en styles.css, CSP font-src 'self'. -->
-<link rel="stylesheet" href="styles.css?v=20261217-periodo-json">
+<link rel="stylesheet" href="styles.css?v=20261218-p0-front">
 </head>
 <body>
 <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
@@ -35,11 +35,7 @@
       <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste; si no, déjalo vacío)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="Déjalo vacío si no tienes MFA"></div>
       <p class="form-error" id="login-error" role="alert" hidden></p>
       <button class="btn btn--primary btn--block" type="submit" id="login-submit">Entrar</button>
-      <div class="demo-box" id="demo-box" hidden>
-        <p><strong>Acceso demo local</strong><br>
-        Correo: <code>admin@demo.local</code> · Contraseña: <code>Admin123!</code></p>
-        <button class="btn btn--ghost btn--sm" type="button" id="btn-demo">Usar credenciales demo</button>
-      </div>
+      <div class="demo-box" id="demo-box" hidden></div>
     </form>
 
     <form id="form-registro" novalidate hidden>
@@ -122,8 +118,24 @@
   </form>
 </dialog>
 
+<dialog id="dialog-motivo" aria-labelledby="motivo-titulo">
+  <form id="form-motivo" class="dialog-box" novalidate>
+    <h2 id="motivo-titulo">Motivo</h2>
+    <p id="motivo-texto" class="muted dialog-texto"></p>
+    <div class="field">
+      <label for="motivo-campo">Motivo (obligatorio, queda en auditoría)</label>
+      <textarea id="motivo-campo" name="reason" rows="3" maxlength="500"></textarea>
+    </div>
+    <p class="form-error" id="motivo-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn btn--ghost" type="button" id="motivo-cancelar">Cancelar</button>
+      <button class="btn btn--danger" type="submit" id="motivo-ok">Confirmar</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="app.js?v=20261217-periodo-json" defer></script>
+<script src="app.js?v=20261218-producto-listo" defer></script>
 </body>
 </html>

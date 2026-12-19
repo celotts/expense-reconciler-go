@@ -55,7 +55,14 @@ func (h DocumentHandler) List(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
-	WriteJSON(w, http.StatusOK, enrichDocuments(r.Context(), h.Service.Repo, tenantID, items))
+	docs := enrichDocuments(r.Context(), h.Service.Repo, tenantID, items)
+	if q.Get("include_summary") == "1" {
+		// Totales calculados en el backend: el front solo los pinta.
+		// Sin include_summary la respuesta sigue siendo el arreglo de siempre.
+		WriteJSON(w, http.StatusOK, map[string]any{"documents": docs, "summary": documentsSummary(docs)})
+		return
+	}
+	WriteJSON(w, http.StatusOK, docs)
 }
 
 func (h DocumentHandler) Manual(w http.ResponseWriter, r *http.Request) {
@@ -186,7 +193,8 @@ func (h DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 	if len(errs) > 0 {
 		status = http.StatusMultiStatus
 	}
-	WriteJSON(w, status, map[string]any{"documents": docs, "errors": errs, "findings": findings})
+	WriteJSON(w, status, map[string]any{"documents": docs, "errors": errs, "findings": findings,
+		"summary": map[string]any{"total_leido_sin_duplicados_cents": documentsSummary(docs)["total_sin_duplicados_cents"]}})
 }
 
 func (h DocumentHandler) Get(w http.ResponseWriter, r *http.Request) {
@@ -371,6 +379,48 @@ func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
 	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
+// RequestNotDuplicate: marca un duplicado como posible falso positivo con
+// motivo obligatorio. Sigue fuera de totales hasta que contador/admin decida.
+func (h DocumentHandler) RequestNotDuplicate(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req dto.ReasonRequest
+	if !Decode(w, r, &req) {
+		return
+	}
+	if _, err := h.Service.RequestNotDuplicate(r.Context(), middleware.ActorFrom(r.Context()), id, req.Reason); err != nil {
+		WriteError(w, err)
+		return
+	}
+	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusCreated, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
+}
+
+// DecideNotDuplicate: contador/admin (nunca quien solicitó) aprueba o
+// rechaza con motivo. Al aprobar regresa a la tabla principal sumando.
+func (h DocumentHandler) DecideNotDuplicate(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	var req dto.ApprovalRequest
+	if !Decode(w, r, &req) {
+		return
+	}
+	d, _, err := h.Service.DecideNotDuplicate(r.Context(), middleware.ActorFrom(r.Context()), id, req.Decision, req.Reason)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
+}
+
 func (h DocumentHandler) VerifySAT(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -416,4 +466,29 @@ func (h DocumentHandler) CustodyReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, rep)
+}
+
+// documentsSummary suma en el backend (centavos enteros) lo que el front
+// antes sumaba en el navegador. Duplicado definido = status duplicado o
+// duplicate_of; no suma. total_por_estado_cents permite filtrar por estado
+// en presentación sin recalcular dinero.
+func documentsSummary(docs []rec.Document) map[string]any {
+	var total int64
+	porEstado := map[string]int64{}
+	originales, duplicados := 0, 0
+	for _, d := range docs {
+		if d.Status == "duplicado" || (d.DuplicateOf != nil && *d.DuplicateOf != "") {
+			duplicados++
+			continue
+		}
+		originales++
+		total += d.TotalCents
+		porEstado[d.Status] += d.TotalCents
+	}
+	return map[string]any{
+		"total_sin_duplicados_cents": total,
+		"total_por_estado_cents":     porEstado,
+		"originales":                 originales,
+		"duplicados":                 duplicados,
+	}
 }

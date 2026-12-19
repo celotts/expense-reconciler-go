@@ -203,6 +203,10 @@ func TestReversalParcialSegregacionYExceso(t *testing.T) {
 		balances: map[string][]rec.PeriodBalance{},
 	}
 	svc := PeriodService{Repo: repo}
+	// Sin periodo destino (año/mes en cero, como mandaba el front) se rechaza.
+	if _, err := svc.CreateReversal(context.Background(), contadorActor(), "d1", 0, 0, 4000, 0, "sin periodo", ""); err == nil {
+		t.Fatal("reverso sin periodo abierto destino debe fallar")
+	}
 	adj, err := svc.CreateReversal(context.Background(), contadorActor(), "d1", 2026, 11, 4000, 0, "monto mal capturado", "")
 	if err != nil {
 		t.Fatal(err)

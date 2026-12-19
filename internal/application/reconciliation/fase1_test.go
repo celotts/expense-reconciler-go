@@ -130,10 +130,13 @@ func TestCuadreBancarioFormalYCajaChica(t *testing.T) {
 	if len(br.TransitTransactions) != 1 || len(br.TransitDocuments) != 2 {
 		t.Fatalf("tránsito: %d/%d", len(br.TransitTransactions), len(br.TransitDocuments))
 	}
-	if br.ComprobadoCents != 50000 || br.PorComprobarCents != 5000 || br.PorReponerCents != 450000 {
+	if br.ComprobadoCents != 50000 || br.PorComprobarCents != 5000 || br.PorReponerCents != 50000 {
 		t.Fatalf("caja chica: comprobado %d por comprobar %d por reponer %d", br.ComprobadoCents, br.PorComprobarCents, br.PorReponerCents)
 	}
-	if len(br.PorResponsable) != 2 {
+	if br.DocumentsTotalCents != 50000 || br.DocumentsExcludedCents != 104900 {
+		t.Fatalf("totales comprobantes %d excluidos %d", br.DocumentsTotalCents, br.DocumentsExcludedCents)
+	}
+	if len(br.PorResponsable) != 1 {
 		t.Fatalf("por responsable: %+v", br.PorResponsable)
 	}
 }

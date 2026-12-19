@@ -96,6 +96,11 @@
     {
       "key": "futureDate",
       "value": "2026-12-31"
+    },
+    {
+      "key": "duplicateDocumentId",
+      "value": "",
+      "description": "Documento en estado duplicado (de DUP-02/DUP-06) para casos NODUP"
     }
   ],
   "item": [
@@ -5087,6 +5092,414 @@
               ]
             },
             "description": "**EDI-09** Esperado: 404 no se encontro lo que buscabas\n\nReal: verificado por codigo helpers.go WriteError ErrNotFound."
+          }
+        }
+      ]
+    },
+    {
+      "name": "10 No es duplicado (falso positivo)",
+      "item": [
+        {
+          "name": "NODUP-01 Solicitar sin motivo",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-01 status esperado [422]', function () { pm.expect(pm.response.code).to.be.oneOf([422]); });",
+                  "pm.test('NODUP-01 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenDigitalizador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 422: motivo obligatorio."
+          }
+        },
+        {
+          "name": "NODUP-02 Lectura NO solicita",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-02 status esperado [403]', function () { pm.expect(pm.response.code).to.be.oneOf([403]); });",
+                  "pm.test('NODUP-02 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenLectura}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"dos compras iguales\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 403 por rol."
+          }
+        },
+        {
+          "name": "NODUP-03 Solicitar con motivo (digitalizador)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-03 status esperado [201]', function () { pm.expect(pm.response.code).to.be.oneOf([201]); });",
+                  "pm.test('NODUP-03 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenDigitalizador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Dos compras iguales el mismo dia, cargos distintos\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 201, duplicate_review pendiente; sigue duplicado sin sumar."
+          }
+        },
+        {
+          "name": "NODUP-04 Segunda solicitud pendiente",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-04 status esperado [409]', function () { pm.expect(pm.response.code).to.be.oneOf([409]); });",
+                  "pm.test('NODUP-04 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenDigitalizador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"otra vez\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 409: ya hay pendiente."
+          }
+        },
+        {
+          "name": "NODUP-05 Digitalizador NO decide",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-05 status esperado [403]', function () { pm.expect(pm.response.code).to.be.oneOf([403]); });",
+                  "pm.test('NODUP-05 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenDigitalizador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate/approval",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate",
+                "approval"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"aprobado\",\n  \"reason\": \"revisé\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 403: decide contador/admin."
+          }
+        },
+        {
+          "name": "NODUP-06 Contador aprueba (otro que el solicitante)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-06 status esperado [200]', function () { pm.expect(pm.response.code).to.be.oneOf([200]); });",
+                  "pm.test('NODUP-06 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenContador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate/approval",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate",
+                "approval"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"aprobado\",\n  \"reason\": \"Comparé contra el original: cargos distintos\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 200 status validado/requiere_revision segun demas reglas, duplicate_of null, suma en tabla principal. Correr despues de NODUP-03; para rechazar usar otro duplicado."
+          }
+        },
+        {
+          "name": "NODUP-07 Decidir sin pendiente",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-07 status esperado [409]', function () { pm.expect(pm.response.code).to.be.oneOf([409]); });",
+                  "pm.test('NODUP-07 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenContador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{duplicateDocumentId}}/not-duplicate/approval",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{duplicateDocumentId}}",
+                "not-duplicate",
+                "approval"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"decision\": \"rechazado\",\n  \"reason\": \"sin pendiente\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 409 tras NODUP-06."
+          }
+        },
+        {
+          "name": "NODUP-08 Tenant cruzado solicitar",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('NODUP-08 status esperado [404]', function () { pm.expect(pm.response.code).to.be.oneOf([404]); });",
+                  "pm.test('NODUP-08 sin 500', function () { pm.expect(pm.response.code).to.be.below(500); });"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Authorization",
+                "value": "Bearer {{tokenContador}}"
+              },
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/documents/{{otherTenantDocumentId}}/not-duplicate",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "documents",
+                "{{otherTenantDocumentId}}",
+                "not-duplicate"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"ajeno\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "Esperado 404: otro tenant no existe para el JWT."
           }
         }
       ]

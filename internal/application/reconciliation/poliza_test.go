@@ -16,8 +16,11 @@ func (r polizaRepo) ListDocuments(ctx context.Context, t, b, s, q string) ([]rec
 	return r.docs, nil
 }
 func TestPolizaCuadraYFaltantes(t *testing.T) {
-	d := rec.Document{FileName: "f.xml", IssuerName: "Proveedor", UUID: "uuid-1", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600, CreditableIVACents: 1600, AccountingAccount: "601-01-000", ApprovalStatus: "aprobado"}
-	name, rows, err := ExportService{Repo: polizaRepo{docs: []rec.Document{d}}}.PolizaRows(context.Background(), "t", "b", "poliza-contpaqi", "", "")
+	// La póliza solo incluye comprobantes que cuentan (validado/conciliado,
+	// no rechazado, extemporáneo aprobado): el fixture debe ser válido.
+	d := rec.Document{FileName: "f.xml", IssuerName: "Proveedor", UUID: "uuid-1", Status: "validado", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600, CreditableIVACents: 1600, AccountingAccount: "601-01-000", ApprovalStatus: "aprobado"}
+	excluido := rec.Document{FileName: "dup.xml", IssuerName: "Proveedor", UUID: "uuid-2", Status: "duplicado", TotalCents: 11600, ApprovalStatus: "aprobado"}
+	name, rows, err := ExportService{Repo: polizaRepo{docs: []rec.Document{d, excluido}}}.PolizaRows(context.Background(), "t", "b", "poliza-contpaqi", "", "")
 	if err != nil || name != "poliza-contpaqi" || len(rows) != 4 {
 		t.Fatalf("%s %v %v", name, rows, err)
 	}

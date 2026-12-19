@@ -33,6 +33,12 @@ type Config struct {
 	// TrustProxy: solo encender detrás de un proxy inverso propio que
 	// sobrescriba X-Forwarded-Proto. Si no, cualquiera puede falsificarlo.
 	TrustProxy bool
+	// AppEnv: solo "local" explícito permite secreto de desarrollo,
+	// demo sembrada y registro público. Sin APP_ENV se trata como
+	// producción (detrás de proxy/LAN también), no como local.
+	AppEnv string
+	// AllowPublicRegister: alta pública de empresas. Default: solo local.
+	AllowPublicRegister bool
 }
 
 func Load() Config {
@@ -57,12 +63,18 @@ func Load() Config {
 		ForceHTTPS:        strings.EqualFold(env("FORCE_HTTPS", "false"), "true"),
 		BackupExternalDir: env("BACKUP_EXTERNAL_DIR", ""),
 		TrustProxy:        strings.EqualFold(env("TRUST_PROXY", "false"), "true"),
+		AppEnv:            strings.ToLower(env("APP_ENV", "")),
+		AllowPublicRegister: envBoolDefault("ALLOW_PUBLIC_REGISTER", strings.EqualFold(env("APP_ENV", ""), "local")),
 	}
 	return c
 }
 
 // DefaultJWTSecret es el secreto conocido de desarrollo. Nunca en producción.
 const DefaultJWTSecret = "dev-secret-cambiar-en-produccion-0123456789"
+
+// IsLocal: solo con APP_ENV=local explícito. Ausente u otro valor =
+// producción a efectos de seguridad (proxy que termina HTTPS, LAN, etc.).
+func (c Config) IsLocal() bool { return strings.EqualFold(c.AppEnv, "local") }
 
 // ProductionSignals: hay TLS o HTTPS forzado = se está exponiendo en serio.
 func (c Config) ProductionSignals() bool {
@@ -72,12 +84,12 @@ func (c Config) ProductionSignals() bool {
 // Validate rechaza arrancar con agujeros conocidos cuando hay señales de
 // producción, y valida la URL del SAT (anti-SSRF por configuración).
 func (c Config) Validate() error {
-	if c.ProductionSignals() {
+	if !c.IsLocal() {
 		if c.JWTSecret == DefaultJWTSecret || len(c.JWTSecret) < 32 {
-			return fmt.Errorf("JWT_SECRET es el de desarrollo o demasiado corto; genera uno de 32+ caracteres antes de exponer con HTTPS")
+			return fmt.Errorf("JWT_SECRET es el de desarrollo o demasiado corto; genera uno de 32+ caracteres, o pon APP_ENV=local solo para desarrollo en esta máquina")
 		}
 		if c.SeedDemo {
-			return fmt.Errorf("SEED_DEMO=true con HTTPS: la demo es una puerta trasera conocida; pon SEED_DEMO=false en producción")
+			return fmt.Errorf("SEED_DEMO=true fuera de local: la demo es una puerta trasera conocida; pon SEED_DEMO=false en producción (APP_ENV=local solo en desarrollo)")
 		}
 	}
 	if c.SATURL != "" {
@@ -109,4 +121,12 @@ func envInt(k string, d int) int {
 		return v
 	}
 	return d
+}
+
+func envBoolDefault(k string, def bool) bool {
+	v := strings.TrimSpace(os.Getenv(k))
+	if v == "" {
+		return def
+	}
+	return strings.EqualFold(v, "true")
 }
