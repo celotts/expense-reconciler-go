@@ -111,6 +111,20 @@ type CreateUserRequest struct {
 	Role     string `json:"role"`
 }
 
+// ProfileRequest: Mi perfil solo edita el nombre propio. Correo, rol y
+// estado los decide el administrador (campos extra = 400 por Decode).
+type ProfileRequest struct {
+	Name string `json:"name"`
+}
+
+// UpdateUserRequest: edición del administrador. Punteros para distinguir
+// "no viene" de un valor; active=false desactiva sin borrar historial.
+type UpdateUserRequest struct {
+	Name   *string `json:"name"`
+	Role   *string `json:"role"`
+	Active *bool   `json:"active"`
+}
+
 type PeriodRequest struct {
 	PeriodYear  int `json:"period_year"`
 	PeriodMonth int `json:"period_month"`

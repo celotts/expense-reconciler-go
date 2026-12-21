@@ -293,3 +293,99 @@ func (s Service) CreateUser(ctx context.Context, tenantID, name, email, password
 	}
 	return u, nil
 }
+
+// UserUpdate es la edición que hace el administrador sobre un usuario.
+// Punteros: nil = ese campo no se toca.
+type UserUpdate struct {
+	Name   *string
+	Role   *string
+	Active *bool
+}
+
+func validUserName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 200 {
+		return "", shared.Validation("el nombre es obligatorio y debe tener máximo 200 caracteres")
+	}
+	return name, nil
+}
+
+// UpdateOwnProfile: Mi perfil. Cada quien edita solo su nombre; correo,
+// rol y estado no se tocan desde aquí (el DTO ni siquiera los acepta).
+func (s Service) UpdateOwnProfile(ctx context.Context, tenantID, userID, name string) (*domauth.User, error) {
+	name, err := validUserName(name)
+	if err != nil {
+		return nil, err
+	}
+	u, err := s.Users.UpdateUserName(ctx, tenantID, userID, name)
+	if err != nil {
+		return nil, err
+	}
+	s.audit(ctx, tenantID, u.ID, u.Name, "perfil_actualizado",
+		fmt.Sprintf("%s actualizó su nombre en Mi perfil.", u.Name))
+	return u, nil
+}
+
+// AdminUpdateUser: solo el administrador edita nombre/rol y desactiva o
+// reactiva usuarios de su empresa. Desactivar no borra historial: el
+// usuario queda inactivo, sus sesiones se revocan al instante y puede
+// reactivarse. Guardas: nadie se desactiva ni se cambia su propio rol, y
+// la empresa nunca se queda sin administrador activo.
+func (s Service) AdminUpdateUser(ctx context.Context, tenantID, actorID, actorName, actorRole, targetID string, up UserUpdate) (*domauth.User, error) {
+	if actorRole != domauth.RoleAdmin {
+		return nil, shared.Forbidden("solo el administrador puede editar, desactivar o reactivar usuarios")
+	}
+	if up.Name == nil && up.Role == nil && up.Active == nil {
+		return nil, shared.Validation("indica qué quieres cambiar: nombre, rol o estado (activo/inactivo)")
+	}
+	target, err := s.Users.GetUserByID(ctx, tenantID, targetID)
+	if err != nil {
+		return nil, err // 404 genérico: otra empresa no se distingue
+	}
+	name, role, active := target.Name, target.Role, target.Active
+	if up.Name != nil {
+		if name, err = validUserName(*up.Name); err != nil {
+			return nil, err
+		}
+	}
+	if up.Role != nil {
+		role = strings.TrimSpace(*up.Role)
+		if !domauth.ValidRole(role) {
+			return nil, shared.Validation("el rol debe ser admin, contador, aprobador, digitalizador o lectura")
+		}
+	}
+	if up.Active != nil {
+		active = *up.Active
+	}
+	if target.ID == actorID && (!active || role != target.Role) {
+		return nil, shared.Conflict("no puedes desactivarte ni cambiar tu propio rol; pide a otro administrador que lo haga")
+	}
+	losesAdmin := target.Role == domauth.RoleAdmin && target.Active && (role != domauth.RoleAdmin || !active)
+	if losesAdmin {
+		n, err := s.Users.CountActiveAdmins(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if n <= 1 {
+			return nil, shared.Conflict("la empresa debe conservar al menos un administrador activo")
+		}
+	}
+	// Cambiar rol o desactivar corta las sesiones abiertas al instante;
+	// reactivar no revive sesiones viejas: la persona entra de nuevo.
+	revoke := !active || role != target.Role
+	u, err := s.Users.UpdateUserAdmin(ctx, tenantID, target.ID, name, role, active, revoke)
+	if err != nil {
+		return nil, err
+	}
+	action, summary := "usuario_actualizado",
+		fmt.Sprintf("%s actualizó a %s (%s): rol %s, estado %s.", actorName, u.Name, u.Email, u.Role, map[bool]string{true: "activo", false: "desactivado"}[u.Active])
+	if target.Active && !u.Active {
+		action = "usuario_desactivado"
+		summary = fmt.Sprintf("%s desactivó a %s (%s) y revocó sus sesiones. Su historial se conserva.", actorName, u.Name, u.Email)
+	} else if !target.Active && u.Active {
+		action = "usuario_reactivado"
+		summary = fmt.Sprintf("%s reactivó a %s (%s).", actorName, u.Name, u.Email)
+	}
+	s.audit(ctx, tenantID, actorID, actorName, action, summary)
+	return u, nil
+}

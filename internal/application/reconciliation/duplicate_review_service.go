@@ -29,7 +29,7 @@ func (s IngestionService) dupRepo() (duplicateReviewRepo, error) {
 
 // RequestNotDuplicate marca un duplicado como posible falso positivo.
 // Quien captura/contador/aprobador solicita con motivo obligatorio; la
-// decisión es de otra persona contador/admin (ver DecideNotDuplicate).
+// decisión es solo del administrador, nunca de quien solicitó.
 // Mientras tanto el comprobante sigue duplicado y no suma.
 func (s IngestionService) RequestNotDuplicate(ctx context.Context, a Actor, documentID, reason string) (*rec.DuplicateReview, error) {
 	switch a.Role {
@@ -57,7 +57,7 @@ func (s IngestionService) RequestNotDuplicate(ctx context.Context, a Actor, docu
 	}
 	if latest, err := repo.LatestDuplicateReview(ctx, a.TenantID, documentID); err == nil && latest != nil {
 		if latest.Status == rec.DuplicateReviewPending {
-			return nil, shared.Conflict(fmt.Sprintf("ya hay una solicitud de no duplicado pendiente, pedida por %s; espera a que contador o administrador la decida", latest.RequestedByName))
+			return nil, shared.Conflict(fmt.Sprintf("ya hay una solicitud de no duplicado pendiente, pedida por %s; espera a que el administrador la decida", latest.RequestedByName))
 		}
 		if latest.Status == rec.DuplicateReviewApproved {
 			return nil, shared.Conflict("ese comprobante ya fue aprobado como no duplicado")
@@ -77,19 +77,19 @@ func (s IngestionService) RequestNotDuplicate(ctx context.Context, a Actor, docu
 	if err := repo.CreateDuplicateReview(ctx, rev); err != nil {
 		return nil, err
 	}
-	s.audit(ctx, a, "no_duplicado_solicitado", fmt.Sprintf("%s marcó como posible no duplicado el comprobante de %s (%s) y pidió revisión; sigue fuera de totales hasta que otra persona contador/admin decida. Motivo: %s",
+	s.audit(ctx, a, "no_duplicado_solicitado", fmt.Sprintf("%s marcó como posible no duplicado el comprobante de %s (%s) y pidió revisión; sigue fuera de totales hasta que el administrador decida. Motivo: %s",
 		a.Name, shared.Cents(d.TotalCents), labelDoc(d), reason))
 	return repo.LatestDuplicateReview(ctx, a.TenantID, documentID)
 }
 
-// DecideNotDuplicate: solo contador/admin, nunca quien solicitó (si quien
-// marcó es contador, decide otro). Al aprobar, el comprobante se revalida
+// DecideNotDuplicate: solo el administrador, nunca quien solicitó (si
+// quien marcó es el administrador, decide otro administrador). Al aprobar, el comprobante se revalida
 // con las demás reglas (finalize sin la marca de duplicado): puede quedar
 // validado y conciliable, o requiere_revision por otro motivo (extemporáneo
 // pendiente, foto por confirmar, aritmética, fecha). Al rechazar, sigue
 // duplicado fuera de totales. Todo en una transacción en el repo.
 func (s IngestionService) DecideNotDuplicate(ctx context.Context, a Actor, documentID, decision, reason string) (*rec.Document, *rec.DuplicateReview, error) {
-	if err := requireContador(a, "decidir si un comprobante no es duplicado"); err != nil {
+	if err := requireAdminDecision(a, "decidir si un comprobante no es duplicado"); err != nil {
 		return nil, nil, err
 	}
 	decision = strings.ToLower(strings.TrimSpace(decision))
@@ -125,7 +125,7 @@ func (s IngestionService) DecideNotDuplicate(ctx context.Context, a Actor, docum
 		return nil, nil, shared.Conflict("no hay una solicitud de no duplicado pendiente para ese comprobante; primero se marca con motivo en Ver duplicados")
 	}
 	if rev.RequestedBy != "" && rev.RequestedBy == a.ID {
-		return nil, nil, shared.Validation("no puedes decidir tu propia solicitud de no duplicado; la aprueba o rechaza otra persona contador o administrador")
+		return nil, nil, shared.Validation("no puedes decidir tu propia solicitud de no duplicado; la aprueba o rechaza otro administrador")
 	}
 	var restored *rec.Document
 	if decision == rec.DuplicateReviewApproved {

@@ -42,7 +42,7 @@ func (s IngestionService) audit(ctx context.Context, a Actor, action, summary st
 
 // extemporaneousReason explica los dos periodos; ejercicioAnterior es
 // error (otro año fiscal), extemporáneo del mismo ejercicio es advertencia
-// que exige aprobación de contador o admin.
+// que exige aprobación del administrador (único que decide).
 func extemporaneousReason(d *rec.Document, batch *rec.Batch) (reason string, ejercicioAnterior bool) {
 	docY, docM, ok := rec.DocumentPeriod(*d)
 	if !ok || batch == nil {
@@ -51,9 +51,9 @@ func extemporaneousReason(d *rec.Document, batch *rec.Batch) (reason string, eje
 	docLabel := rec.PeriodLabel(docY, docM)
 	batchLabel := rec.PeriodLabel(batch.PeriodYear, batch.PeriodMonth)
 	if docY < batch.PeriodYear {
-		return fmt.Sprintf("El comprobante es de %s, de un ejercicio anterior al lote de %s: requiere aprobación del contador antes de registrarlo en este lote.", docLabel, batchLabel), true
+		return fmt.Sprintf("El comprobante es de %s, de un ejercicio anterior al lote de %s: requiere aprobación del administrador antes de registrarlo en este lote.", docLabel, batchLabel), true
 	}
-	return fmt.Sprintf("El comprobante es de %s y se está procesando en el lote de %s: llegó extemporáneo y requiere aprobación de contador o administrador.", docLabel, batchLabel), false
+	return fmt.Sprintf("El comprobante es de %s y se está procesando en el lote de %s: llegó extemporáneo y requiere aprobación del administrador.", docLabel, batchLabel), false
 }
 
 // dateIssue: fecha futura, sin fecha (si no viene pendiente de lectura) o
@@ -83,7 +83,7 @@ func findingNote(d *rec.Document) string {
 	case d.Status == "duplicado":
 		return " Hallazgo: quedó marcado como duplicado y no cuenta en los totales."
 	case d.Extemporaneous && d.ApprovalStatus == "pendiente":
-		return " Hallazgo: extemporáneo, aprobación pendiente de contador o administrador."
+		return " Hallazgo: extemporáneo, aprobación pendiente del administrador."
 	case d.Extemporaneous:
 		return " Hallazgo: extemporáneo."
 	}
@@ -193,7 +193,7 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 		d.SubtotalCents = d.TotalCents
 	}
 	// Extemporáneo: nunca auto-aprueba por política. Solo se conserva una
-	// aprobación ya dada por contador/admin (ApproverID presente); editar
+	// aprobación ya dada por el administrador (ApproverID presente); editar
 	// el comprobante no reabre esa aprobación.
 	extempReason := ""
 	if d.Extemporaneous {
@@ -326,7 +326,7 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 		if d.RequiresApproval {
 			d.ApprovalStatus = "pendiente"
 			if d.ApprovalReason == "" {
-				d.ApprovalReason = fmt.Sprintf("Supera el límite de aprobación de %s; lo aprueba contador o admin, no quien lo capturó.", shared.Cents(limit))
+				d.ApprovalReason = fmt.Sprintf("Supera el límite de aprobación de %s; lo aprueba el administrador, no quien lo capturó.", shared.Cents(limit))
 			}
 		} else {
 			d.ApprovalStatus = "aprobado"
@@ -338,17 +338,20 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 	return mismatch
 }
 
-// ApproveDocument: contador/admin aprueba o rechaza; nadie aprueba lo suyo.
+// ApproveDocument: solo el administrador aprueba o rechaza (responsable
+// de la decisión; contador/aprobador no deciden), con motivo obligatorio
+// al aprobar y al rechazar, y nadie aprueba lo suyo: si el administrador
+// lo capturó, decide otro administrador.
 func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, decision, reason string) (*rec.Document, error) {
-	if a.Role != "admin" && a.Role != "contador" && a.Role != "aprobador" {
-		return nil, shared.Validation("solo contador, aprobador o administrador puede aprobar o rechazar gastos")
+	if err := requireAdminDecision(a, "aprobar o rechazar gastos"); err != nil {
+		return nil, err
 	}
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	if decision != "aprobado" && decision != "rechazado" {
 		return nil, shared.Validation("la decisión debe ser aprobado o rechazado")
 	}
-	if decision == "rechazado" && strings.TrimSpace(reason) == "" {
-		return nil, shared.Validation("escribe el motivo del rechazo")
+	if strings.TrimSpace(reason) == "" {
+		return nil, shared.Validation("escribe el motivo de la decisión: es obligatorio al aprobar y al rechazar, y queda en auditoría")
 	}
 	d, err := s.Repo.GetDocument(ctx, a.TenantID, id)
 	if err != nil {
@@ -358,18 +361,12 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 		return nil, err
 	}
 	if d.CreatedBy != "" && d.CreatedBy == a.ID {
-		return nil, shared.Validation("no puedes aprobar un gasto que tú mismo capturaste; lo aprueba otra persona con rol contador o admin")
+		return nil, shared.Validation("no puedes aprobar un gasto que tú mismo capturaste; lo decide otro administrador")
 	}
 	// Extemporáneo se recalcula contra el lote, no se confía solo en la
 	// bandera guardada.
 	batch, _ := s.Repo.GetBatch(ctx, a.TenantID, d.BatchID)
 	extemp := d.Extemporaneous || rec.IsExtemporaneous(*d, batch)
-	if extemp && a.Role == "aprobador" {
-		return nil, shared.Validation("un comprobante extemporáneo solo lo aprueba o rechaza contador o administrador, no el rol aprobador")
-	}
-	if extemp && decision == "aprobado" && strings.TrimSpace(reason) == "" {
-		return nil, shared.Validation("escribe el motivo para aprobar un comprobante extemporáneo: por qué se registra en este lote")
-	}
 	if decision == "rechazado" && d.Status == "conciliado" {
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de rechazarlo")
 	}
@@ -1048,9 +1045,75 @@ func (s IngestionService) CreateTransaction(ctx context.Context, a Actor, t *rec
 }
 
 type ImportResult struct {
-	Imported   int      `json:"imported"`
-	Duplicates int      `json:"duplicates"`
-	Errors     []string `json:"errors"`
+	Imported   int                `json:"imported"`
+	Duplicates int                `json:"duplicates"`
+	Errors     []string           `json:"errors"`
+	Statement  *rec.BankStatement `json:"statement,omitempty"`
+}
+
+// bankStatementRepo es opcional en la interfaz general para no romper
+// fakes de prueba; el repo Postgres lo implementa completo.
+type bankStatementRepo interface {
+	CreateBankStatement(ctx context.Context, st *rec.BankStatement) error
+	UpdateBankStatementImport(ctx context.Context, st *rec.BankStatement) error
+	FindBankStatementBySHA(ctx context.Context, tenantID, batchID, sha string) (*rec.BankStatement, error)
+	GetBankStatement(ctx context.Context, tenantID, id string) (*rec.BankStatement, error)
+	ListBankStatements(ctx context.Context, tenantID, batchID string) ([]rec.BankStatement, error)
+	LinkTransactionStatement(ctx context.Context, tenantID, batchID, rowHash, statementID string, statementSeq int) error
+}
+
+// statementRefreshRepo permite, al reimportar el MISMO documento (mismo
+// SHA), reconocer cada renglón por su posición y refrescar concepto y
+// referencia si el lector mejoró, sin duplicar movimientos ya importados
+// con la descripción anterior. Opcional para no romper fakes.
+type statementRefreshRepo interface {
+	ListBankStatementTransactions(ctx context.Context, tenantID, statementID string) ([]rec.BankTransaction, error)
+	RefreshTransactionFromStatement(ctx context.Context, tenantID, statementID, txnID, description, reference, rowHash, status string) error
+}
+
+// SummarizeBankStatement calcula los totales leídos del documento:
+// abonos, cargos, neto, saldo inicial derivado y diferencia de la cadena
+// de saldos (saldo inicial + neto - saldo final; 0 = cuadra).
+func SummarizeBankStatement(st *rec.BankStatement, txns []rec.BankTransaction) {
+	st.ParsedCount = len(txns)
+	st.CreditsCents, st.DebitsCents, st.NetCents = 0, 0, 0
+	st.OpeningBalanceCents, st.ClosingBalanceCents, st.BalanceDifferenceCents = nil, nil, nil
+	st.FirstTxnDate, st.LastTxnDate = "", ""
+	for i := range txns {
+		t := &txns[i]
+		if t.AmountCents >= 0 {
+			st.CreditsCents += t.AmountCents
+		} else {
+			st.DebitsCents += -t.AmountCents
+		}
+		st.NetCents += t.AmountCents
+		if st.FirstTxnDate == "" || t.TxnDate < st.FirstTxnDate {
+			st.FirstTxnDate = t.TxnDate
+		}
+		if t.TxnDate > st.LastTxnDate {
+			st.LastTxnDate = t.TxnDate
+		}
+	}
+	// Cadena de saldos en el orden leído del documento.
+	var firstBal, lastBal *int64
+	var firstAmt int64
+	for i := range txns {
+		if txns[i].BalanceCents != nil {
+			if firstBal == nil {
+				b := *txns[i].BalanceCents
+				firstBal, firstAmt = &b, txns[i].AmountCents
+			}
+			b := *txns[i].BalanceCents
+			lastBal = &b
+		}
+	}
+	if firstBal != nil && lastBal != nil {
+		opening := *firstBal - firstAmt
+		st.OpeningBalanceCents = &opening
+		st.ClosingBalanceCents = lastBal
+		diff := opening + st.NetCents - *lastBal
+		st.BalanceDifferenceCents = &diff
+	}
 }
 
 func normalizeHeader(h string) string {
@@ -1213,7 +1276,7 @@ func ParseBankCSV(data []byte) ([]rec.BankTransaction, []string, error) {
 	return out, errs, nil
 }
 
-func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string, data []byte) (*ImportResult, error) {
+func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string, data []byte, fileName ...string) (*ImportResult, error) {
 	batch, err := s.Repo.GetBatch(ctx, a.TenantID, batchID)
 	if err != nil {
 		return nil, err
@@ -1221,17 +1284,85 @@ func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string
 	if batch.Status == "cerrado" {
 		return nil, shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
 	}
+	name := "estado-de-cuenta"
+	if len(fileName) > 0 && strings.TrimSpace(fileName[0]) != "" {
+		name = filepath.Base(strings.TrimSpace(fileName[0]))
+	}
+	isPDF := bytes.HasPrefix(data, []byte("%PDF"))
+	mime := "text/csv"
+	if isPDF {
+		mime = "application/pdf"
+		if !strings.HasSuffix(strings.ToLower(name), ".pdf") {
+			name += ".pdf"
+		}
+	} else if !strings.HasSuffix(strings.ToLower(name), ".csv") {
+		name += ".csv"
+	}
+	// Custodia primero: el documento original queda intacto byte por byte
+	// con su SHA-256, se lea o no se lea, para compararlo contra lo
+	// importado. Reimportar el mismo archivo en el lote reusa su registro.
+	sum := sha256.Sum256(data)
+	sha := hex.EncodeToString(sum[:])
+	stmtRepo, hasStmtRepo := s.Repo.(bankStatementRepo)
+	var stmt *rec.BankStatement
+	stmtExisted := false
+	if hasStmtRepo && s.Storage != nil {
+		if existing, ferr := stmtRepo.FindBankStatementBySHA(ctx, a.TenantID, batchID, sha); ferr == nil && existing != nil {
+			stmt = existing
+			stmtExisted = true
+		} else {
+			stmt = &rec.BankStatement{
+				ID: security.NewID(), TenantID: a.TenantID, BatchID: batchID,
+				FileName: name, Mime: mime, SizeBytes: int64(len(data)), SHA256: sha,
+				Status: "error", CreatedBy: a.ID, CreatedByName: a.Name,
+			}
+			path, serr := s.Storage.Save(ctx, a.TenantID, batchID, stmt.ID, name, data)
+			if serr != nil {
+				return nil, serr
+			}
+			stmt.StoragePath = path
+			if cerr := stmtRepo.CreateBankStatement(ctx, stmt); cerr != nil {
+				_ = s.Storage.Delete(ctx, path)
+				return nil, cerr
+			}
+		}
+	}
 	var txns []rec.BankTransaction
 	var errs []string
-	if bytes.HasPrefix(data, []byte("%PDF")) {
+	if isPDF {
 		txns, errs, err = ParseBankPDF(ctx, data)
 	} else {
 		txns, errs, err = ParseBankCSV(data)
 	}
 	if err != nil {
+		if stmt != nil {
+			stmt.Status = "error"
+			stmt.ErrorsCount = 1
+			_ = stmtRepo.UpdateBankStatementImport(ctx, stmt)
+			s.audit(ctx, a, "estado_cuenta_guardado", fmt.Sprintf("%s subió el estado de cuenta %s al lote %s; el original quedó en custodia pero no se reconocieron movimientos.", a.Name, name, batch.Folio))
+		}
 		return nil, err
 	}
-	res := &ImportResult{Errors: errs}
+	// Al reimportar el mismo documento, los renglones ya ligados se
+	// reconocen por posición: si el lector cambió cómo separa concepto
+	// y detalle, el hash cambia pero el movimiento es el mismo y no debe
+	// duplicarse; se refresca su descripción para que coincida con el PDF.
+	var linkedBySeq map[int]rec.BankTransaction
+	var refreshRepo statementRefreshRepo
+	if stmtExisted && stmt != nil {
+		if rr, ok := s.Repo.(statementRefreshRepo); ok {
+			refreshRepo = rr
+			if linked, lerr := rr.ListBankStatementTransactions(ctx, a.TenantID, stmt.ID); lerr == nil {
+				linkedBySeq = map[int]rec.BankTransaction{}
+				for _, lt := range linked {
+					if lt.StatementSeq > 0 {
+						linkedBySeq[lt.StatementSeq] = lt
+					}
+				}
+			}
+		}
+	}
+	res := &ImportResult{Errors: errs, Statement: stmt}
 	if res.Errors == nil {
 		res.Errors = []string{}
 	}
@@ -1240,13 +1371,35 @@ func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string
 		t.ID = security.NewID()
 		t.TenantID = a.TenantID
 		t.BatchID = batchID
+		// Posición exacta en el documento (1..n, en el orden leído): el
+		// listado sigue el estado de cuenta, no solo la fecha.
+		t.StatementSeq = i + 1
+		if stmt != nil {
+			t.StatementID = stmt.ID
+		}
 		t.RowHash = RowHash(batchID, t.TxnDate, t.Description, t.Reference, t.AmountCents, t.BalanceCents)
+		if prev, ok := linkedBySeq[t.StatementSeq]; ok && prev.TxnDate == t.TxnDate &&
+			prev.AmountCents == t.AmountCents && sameCents(prev.BalanceCents, t.BalanceCents) {
+			if refreshRepo != nil {
+				_ = refreshRepo.RefreshTransactionFromStatement(ctx, a.TenantID, stmt.ID, prev.ID, t.Description, t.Reference, t.RowHash, t.Status)
+			}
+			res.Duplicates++
+			continue
+		}
 		if exists, _ := s.Repo.TransactionRowExists(ctx, a.TenantID, batchID, t.RowHash); exists {
+			// Ya importado antes: se liga a este documento y a su posición
+			// para que el orden coincida, sin duplicarlo.
+			if stmt != nil && hasStmtRepo {
+				_ = stmtRepo.LinkTransactionStatement(ctx, a.TenantID, batchID, t.RowHash, stmt.ID, t.StatementSeq)
+			}
 			res.Duplicates++
 			continue
 		}
 		if err := s.Repo.CreateTransaction(ctx, t); err != nil {
 			if strings.Contains(err.Error(), "ya existe") {
+				if stmt != nil && hasStmtRepo {
+					_ = stmtRepo.LinkTransactionStatement(ctx, a.TenantID, batchID, t.RowHash, stmt.ID, t.StatementSeq)
+				}
 				res.Duplicates++
 			} else {
 				res.Errors = append(res.Errors, err.Error())
@@ -1255,8 +1408,27 @@ func (s IngestionService) ImportCSV(ctx context.Context, a Actor, batchID string
 		}
 		res.Imported++
 	}
-	s.audit(ctx, a, "banco_importado", fmt.Sprintf("%s importó el estado de cuenta al lote %s: %d movimiento(s) nuevo(s), %d duplicado(s), %d error(es).", a.Name, batch.Folio, res.Imported, res.Duplicates, len(res.Errors)))
+	if stmt != nil {
+		SummarizeBankStatement(stmt, txns)
+		stmt.Status = "importado"
+		stmt.ImportedCount = res.Imported
+		stmt.DuplicatesCount = res.Duplicates
+		stmt.ErrorsCount = len(res.Errors)
+		if uerr := stmtRepo.UpdateBankStatementImport(ctx, stmt); uerr == nil {
+			if fresh, gerr := stmtRepo.GetBankStatement(ctx, a.TenantID, stmt.ID); gerr == nil && fresh != nil {
+				res.Statement = fresh
+			}
+		}
+	}
+	s.audit(ctx, a, "banco_importado", fmt.Sprintf("%s importó el estado de cuenta %s al lote %s: %d movimiento(s) nuevo(s), %d duplicado(s), %d error(es). El original quedó en custodia con su huella.", a.Name, name, batch.Folio, res.Imported, res.Duplicates, len(res.Errors)))
 	return res, nil
+}
+
+func sameCents(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // ParseBankPDF extrae texto del PDF del banco (pdftotext) y reconoce
@@ -1293,10 +1465,24 @@ func ParseBankPDF(ctx context.Context, data []byte) ([]rec.BankTransaction, []st
 // fechas 15/01/2026, 5/1/26, 15 ENE, 15/ENE/2026, 15 de enero de 2026;
 // montos $1,160.00, 1234.56, 1,160 y negativos con signo, guion al final
 // o paréntesis. SALDO ANTERIOR/INICIAL/FINAL no es movimiento. Si el
-// encabezado trae columnas CARGO/ABONO/SALDO, el signo sale de la columna
-// donde cae cada monto (en -layout las columnas conservan su posición);
-// sin encabezado se usa la regla anterior: primer monto = movimiento,
-// último = saldo, y con tres montos cargo/abono/saldo.
+// encabezado trae columnas CARGO/RETIROS, ABONO/DEPÓSITOS y SALDO, el
+// signo sale de la columna donde cae cada monto (en -layout las columnas
+// conservan su posición); sin encabezado se usa la regla anterior: primer
+// monto = movimiento, último = saldo, y con tres montos cargo/abono/saldo.
+//
+// Algunos bancos parten cada movimiento en varios renglones: fecha y
+// concepto primero, detalle después y los montos de retiro/depósito y
+// saldo en un renglón posterior (incluso tras un salto de página). Por
+// eso, con encabezado de columnas, un renglón con fecha sin montos de
+// columna abre un movimiento pendiente que se cierra cuando aparece el
+// renglón de montos; los montos dentro del concepto (p. ej. una cuota
+// informativa) no cuentan como cargo ni depósito. Un bloque que solo
+// trae saldo, sin cargo ni depósito, no es movimiento monetario: se
+// conserva visible en $0 e ignorado para conciliar, para que al comparar
+// documento vs importado ningún renglón fechado desaparezca en silencio
+// ni se invente un cargo que el banco no aplicó. Las fechas sin año
+// toman el año del periodo/fecha de corte del estado, no el año en que
+// se importa.
 func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
 	mes := `(?:ENE(?:RO)?|FEB(?:RERO)?|MAR(?:ZO)?|ABR(?:IL)?|MAY(?:O)?|JUN(?:IO)?|JUL(?:IO)?|AGO(?:STO)?|SEP(?:T(?:IEMBRE)?)?|OCT(?:UBRE)?|NOV(?:IEMBRE)?|DIC(?:IEMBRE)?)`
 	dateRe := regexp.MustCompile(`(?i)(\d{1,2}(?:\s+de)?[-/ ]` + mes + `(?:\s+de)?[-/ ]?\d{0,4}|` + mes + `[-/ ]\d{1,2}(?:,)?[-/ ]\d{2,4}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2})`)
@@ -1319,6 +1505,28 @@ func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
 		}
 		return v
 	}
+	// Montos reales: no pedazos de códigos de pie de página o referencias
+	// pegadas a letras/puntos (p. ej. "...A12BC34.56" no es un monto).
+	amountLocs := func(line string) [][]int {
+		var out [][]int
+		for _, loc := range amtRe.FindAllStringIndex(line, -1) {
+			if loc[0] > 0 {
+				r := rune(line[loc[0]-1])
+				if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' {
+					continue
+				}
+			}
+			if loc[1] < len(line) {
+				r := rune(line[loc[1]])
+				if unicode.IsLetter(r) || unicode.IsDigit(r) {
+					continue
+				}
+			}
+			out = append(out, loc)
+		}
+		return out
+	}
+	ctx := statementDateContext(text)
 	// Posiciones (centro) de las columnas del encabezado, si aparece.
 	cargoCol, abonoCol, saldoCol := -1, -1, -1
 	var txns []rec.BankTransaction
@@ -1327,6 +1535,82 @@ func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
 		if len(errs) < 20 {
 			errs = append(errs, fmt.Sprintf(format, args...))
 		}
+	}
+	type pendiente struct {
+		date string
+		desc []string
+		line int
+	}
+	var pend *pendiente
+	skipUntilHeader := false
+	// classify reparte los montos de un renglón entre cargo, abono y saldo
+	// según la columna del encabezado; ok=false si ningún monto cae en
+	// zona de columnas (montos dentro del concepto no cuentan).
+	classify := func(line string, locs [][]int) (amount int64, balance *int64, ok bool) {
+		if cargoCol < 0 || abonoCol < 0 {
+			return 0, nil, false
+		}
+		for _, loc := range locs {
+			centro := (loc[0] + loc[1]) / 2
+			if centro < cargoCol-25 {
+				continue
+			}
+			v := parseAmt(line[loc[0]:loc[1]])
+			col, dist := "cargo", abs64(centro-cargoCol)
+			if d := abs64(centro - abonoCol); d < dist {
+				col, dist = "abono", d
+			}
+			if saldoCol >= 0 {
+				if d := abs64(centro - saldoCol); d < dist {
+					col = "saldo"
+				}
+			}
+			ok = true
+			switch col {
+			case "cargo":
+				amount -= abs(v)
+			case "abono":
+				amount += abs(v)
+			case "saldo":
+				b := v
+				balance = &b
+			}
+		}
+		return amount, balance, ok
+	}
+	finish := func(p *pendiente, amount int64, balance *int64) {
+		// La descripción es el CONCEPTO tal como va en el documento (primer
+		// renglón); el detalle posterior (referencias, cuentas, claves)
+		// va en Reference. Concatenar todo hacía que lo importado no se
+		// pareciera al renglón del PDF al comparar lado a lado.
+		var parts []string
+		for _, d := range p.desc {
+			if d = strings.Join(strings.Fields(d), " "); d != "" {
+				parts = append(parts, d)
+			}
+		}
+		desc := "Movimiento del estado de cuenta"
+		reference := ""
+		if len(parts) > 0 {
+			desc = parts[0]
+			reference = strings.Join(parts[1:], " · ")
+		}
+		status := "sin_conciliar"
+		if amount == 0 {
+			// Bloque fechado sin cargo ni depósito (p. ej. comisión
+			// informativa con el saldo igual): visible en $0 para
+			// comparar contra el documento, ignorado para conciliar
+			// y sin sumar a cargos, abonos ni neto. El motivo lo muestra
+			// la pantalla por el estado, sin alterar el concepto leído.
+			status = "ignorado"
+		}
+		if r := []rune(desc); len(r) > 500 {
+			desc = string(r[:500])
+		}
+		if r := []rune(reference); len(r) > 500 {
+			reference = string(r[:500])
+		}
+		txns = append(txns, rec.BankTransaction{TxnDate: p.date, Description: desc, Reference: reference, AmountCents: amount, BalanceCents: balance, Status: status})
 	}
 	for i, line := range strings.Split(text, "\n") {
 		up := strings.ToUpper(line)
@@ -1343,77 +1627,150 @@ func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
 			cargoCol = centro("CARGO", "RETIRO")
 			abonoCol = centro("ABONO", "DEPÓSITO", "DEPOSITO")
 			saldoCol = centro("SALDO")
+			skipUntilHeader = false
 			continue
+		}
+		if strings.Contains(line, "\f") {
+			// Salto de página: el movimiento pendiente puede continuar en
+			// la siguiente página, pero el pie/encabezado de página no es
+			// concepto ni monto. Se reanuda al repetir el encabezado.
+			if pend != nil {
+				skipUntilHeader = true
+			}
+			line = strings.ReplaceAll(line, "\f", " ")
+			up = strings.ToUpper(line)
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+		}
+		if skipUntilHeader {
+			continue
+		}
+		if strings.Contains(up, "PERÍODO DEL") || strings.Contains(up, "PERIODO DEL") ||
+			strings.Contains(up, "FECHA DE CORTE") {
+			continue
+		}
+		if regexp.MustCompile(`\d{6}\.[A-Z]\d{2}`).MatchString(line) {
+			continue // código de pie de página, no es concepto ni monto
 		}
 		if strings.Contains(up, "SALDO ANTERIOR") || strings.Contains(up, "SALDO FINAL") ||
 			strings.Contains(up, "SALDO INICIAL") || strings.Contains(up, "SALDO AL CORTE") {
 			continue
 		}
-		dm := dateRe.FindString(line)
-		if dm == "" {
+		dloc := dateRe.FindStringIndex(line)
+		if dloc != nil && cargoCol < 0 && dloc[0] > 3 {
+			// Antes del encabezado de columnas, una fecha que no va al
+			// inicio es del resumen/periodo ("Resumen del 26 de octubre
+			// al 25 de noviembre..."), no un movimiento: no es error.
 			continue
 		}
-		locs := amtRe.FindAllStringIndex(line, -1)
-		if len(locs) == 0 {
-			addErr("línea %d: trae fecha pero ningún monto reconocible", i+1)
+		// Una fecha dentro del detalle no abre movimiento nuevo si ya hay
+		// uno pendiente; la fecha del movimiento va al inicio del renglón.
+		if dloc != nil && pend != nil && dloc[0] > 3 {
+			dloc = nil
+		}
+		locs := amountLocs(line)
+		if dloc == nil {
+			if pend == nil {
+				continue
+			}
+			if amount, balance, ok := classify(line, locs); ok {
+				// Concepto que venga a la izquierda de los montos.
+				left := line
+				for _, loc := range locs {
+					if (loc[0]+loc[1])/2 >= cargoCol-25 {
+						left = line[:loc[0]]
+						break
+					}
+				}
+				if s := strings.TrimSpace(left); s != "" {
+					pend.desc = append(pend.desc, s)
+				}
+				finish(pend, amount, balance)
+				pend = nil
+				continue
+			}
+			if s := strings.TrimSpace(line); s != "" {
+				pend.desc = append(pend.desc, s)
+			}
 			continue
 		}
-		date, err := ParseBankDate(normalizePDFDate(dm))
+		dm := line[dloc[0]:dloc[1]]
+		date, err := ParseBankDate(normalizePDFDate(dm, ctx))
 		if err != nil {
 			addErr("línea %d: fecha no reconocida (%s)", i+1, strings.TrimSpace(dm))
+			continue
+		}
+		if pend != nil {
+			addErr("línea %d: trae fecha pero ningún monto reconocible", pend.line)
+			pend = nil
+		}
+		desc := strings.TrimSpace(amtRe.ReplaceAllString(dateRe.ReplaceAllString(line, ""), ""))
+		desc = strings.Join(strings.Fields(desc), " ")
+		if amount, balance, ok := classify(line, locs); ok {
+			finish(&pendiente{date: date, desc: []string{desc}, line: i + 1}, amount, balance)
+			continue
+		}
+		if cargoCol >= 0 && abonoCol >= 0 {
+			// Movimiento partido en varios renglones: los montos vienen
+			// después. El concepto conserva también montos informativos.
+			rawDesc := strings.TrimSpace(line[dloc[1]:])
+			pend = &pendiente{date: date, desc: []string{rawDesc}, line: i + 1}
+			continue
+		}
+		if len(locs) == 0 {
+			addErr("línea %d: trae fecha pero ningún monto reconocible", i+1)
 			continue
 		}
 		amts := make([]int64, len(locs))
 		for k, loc := range locs {
 			amts[k] = parseAmt(line[loc[0]:loc[1]])
 		}
-		var amount int64
+		amount := amts[0]
 		var balance *int64
-		if cargoCol >= 0 && abonoCol >= 0 {
-			for k, loc := range locs {
-				centro := (loc[0] + loc[1]) / 2
-				// Columna más cercana entre cargo, abono y saldo.
-				col, dist := "cargo", abs64(centro-cargoCol)
-				if d := abs64(centro - abonoCol); d < dist {
-					col, dist = "abono", d
-				}
-				if saldoCol >= 0 {
-					if d := abs64(centro - saldoCol); d < dist {
-						col = "saldo"
-					}
-				}
-				switch col {
-				case "cargo":
-					amount -= abs(amts[k])
-				case "abono":
-					amount += abs(amts[k])
-				case "saldo":
-					b := amts[k]
-					balance = &b
-				}
-			}
-		} else {
-			amount = amts[0]
-			if len(amts) > 1 {
-				b := amts[len(amts)-1]
-				balance = &b
-				if len(amts) > 2 {
-					// cargo y abono en columnas: abono - cargo
-					amount = abs(amts[1]) - abs(amts[0])
-				}
+		if len(amts) > 1 {
+			b := amts[len(amts)-1]
+			balance = &b
+			if len(amts) > 2 {
+				// cargo y abono en columnas: abono - cargo
+				amount = abs(amts[1]) - abs(amts[0])
 			}
 		}
-		desc := strings.TrimSpace(amtRe.ReplaceAllString(dateRe.ReplaceAllString(line, ""), ""))
-		desc = strings.Join(strings.Fields(desc), " ")
-		if desc == "" {
-			desc = "Movimiento del estado de cuenta"
-		}
-		txns = append(txns, rec.BankTransaction{TxnDate: date, Description: desc, AmountCents: amount, BalanceCents: balance, Status: "sin_conciliar"})
+		finish(&pendiente{date: date, desc: []string{desc}, line: i + 1}, amount, balance)
+	}
+	if pend != nil {
+		addErr("línea %d: trae fecha pero ningún monto reconocible", pend.line)
 	}
 	if len(txns) == 0 {
 		return nil, errs, shared.Validation("no se reconocieron movimientos en el PDF: revisa que sea el estado de cuenta con texto (no foto ni escaneo) y renglones con fecha y monto; si tu banco da CSV, prueba con el CSV")
 	}
 	return txns, errs, nil
+}
+
+// statementCtx ubica el periodo del estado para fechar movimientos que
+// solo traen día y mes (p. ej. "17 OCT").
+type statementCtx struct {
+	startMonth int // mes inicial del periodo, 0 si no se conoce
+	endMonth   int // mes de corte, 0 si no se conoce
+	endYear    int // año de corte, 0 si no se conoce
+}
+
+func statementDateContext(text string) statementCtx {
+	meses := map[string]int{"ENERO": 1, "FEBRERO": 2, "MARZO": 3, "ABRIL": 4, "MAYO": 5, "JUNIO": 6, "JULIO": 7, "AGOSTO": 8, "SEPTIEMBRE": 9, "SETIEMBRE": 9, "OCTUBRE": 10, "NOVIEMBRE": 11, "DICIEMBRE": 12}
+	up := strings.ToUpper(text)
+	periodo := regexp.MustCompile(`PER[IÍ]ODO DEL\s+\d{1,2}\s+DE\s+([A-ZÁÉÍÓÚ]+)\s+AL\s+\d{1,2}\s+DE\s+([A-ZÁÉÍÓÚ]+)\s+DEL?\s+(\d{4})`)
+	if m := periodo.FindStringSubmatch(up); m != nil {
+		year := 0
+		fmt.Sscanf(m[3], "%d", &year)
+		return statementCtx{startMonth: meses[m[1]], endMonth: meses[m[2]], endYear: year}
+	}
+	corte := regexp.MustCompile(`FECHA DE CORTE\s+\d{1,2}\s+DE\s+([A-ZÁÉÍÓÚ]+)\s+DE\s+(\d{4})`)
+	if m := corte.FindStringSubmatch(up); m != nil {
+		year := 0
+		fmt.Sscanf(m[2], "%d", &year)
+		return statementCtx{endMonth: meses[m[1]], endYear: year}
+	}
+	return statementCtx{}
 }
 
 func abs64(v int) int {
@@ -1436,25 +1793,34 @@ func (l *limitedWriter) Write(p []byte) (int, error) {
 	return l.w.Write(p)
 }
 
-func normalizePDFDate(s string) string {
+func normalizePDFDate(s string, ctx statementCtx) string {
 	months := map[string]string{"ENE": "01", "FEB": "02", "MAR": "03", "ABR": "04", "MAY": "05", "JUN": "06", "JUL": "07", "AGO": "08", "SEP": "09", "OCT": "10", "NOV": "11", "DIC": "12"}
 	up := strings.ToUpper(s)
 	for name, num := range months {
 		if strings.Contains(up, name) {
 			parts := regexp.MustCompile(`\d+`).FindAllString(up, -1)
 			if len(parts) >= 1 {
-				year := fmt.Sprintf("%d", time.Now().Year())
+				month := 0
+				fmt.Sscanf(num, "%d", &month)
+				year := ctx.endYear
+				if year == 0 {
+					year = time.Now().Year()
+				} else if ctx.endMonth > 0 && month > ctx.endMonth {
+					// Movimiento de diciembre en un corte de enero: año anterior.
+					year--
+				}
+				yearStr := fmt.Sprintf("%d", year)
 				if len(parts) >= 2 {
-					year = parts[1]
-					if len(year) == 2 {
-						year = "20" + year
+					yearStr = parts[1]
+					if len(yearStr) == 2 {
+						yearStr = "20" + yearStr
 					}
 				}
 				day := parts[0]
 				if len(day) == 1 {
 					day = "0" + day
 				}
-				return fmt.Sprintf("%s/%s/%s", day, num, year)
+				return fmt.Sprintf("%s/%s/%s", day, num, yearStr)
 			}
 		}
 	}

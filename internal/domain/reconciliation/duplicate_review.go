@@ -3,7 +3,7 @@ package reconciliation
 import "time"
 
 // Solicitud "no es duplicado": un falso positivo (dos compras legítimas
-// iguales) se marca con motivo y lo decide otra persona contador/admin.
+// iguales) se marca con motivo y lo decide solo el administrador, nunca quien solicitó.
 // Mientras está pendiente o si se rechaza, el comprobante sigue duplicado
 // y fuera de totales; al aprobarse regresa a la tabla principal sumando.
 const (

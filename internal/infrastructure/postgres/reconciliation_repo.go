@@ -317,12 +317,12 @@ func (r ReconciliationRepo) FindBySHA256(ctx context.Context, tenantID, sha stri
 
 // ---- Transactions ----
 const txnSelect = `SELECT t.id,t.tenant_id,t.batch_id,t.txn_date,t.description,t.reference,t.amount_cents,t.balance_cents,t.status,
-COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=t.id AND m.tenant_id=t.tenant_id AND d.tenant_id=t.tenant_id),0),t.row_hash,t.created_at FROM bank_transactions t`
+COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id WHERE m.bank_transaction_id=t.id AND m.tenant_id=t.tenant_id AND d.tenant_id=t.tenant_id),0),t.row_hash,t.created_at,COALESCE(t.statement_id::text,''),t.seq,COALESCE(t.statement_seq,0) FROM bank_transactions t LEFT JOIN bank_statements s ON s.id=t.statement_id AND s.tenant_id=t.tenant_id`
 
 func scanTxn(row pgx.Row) (*rec.BankTransaction, error) {
 	var t rec.BankTransaction
 	var date time.Time
-	err := row.Scan(&t.ID, &t.TenantID, &t.BatchID, &date, &t.Description, &t.Reference, &t.AmountCents, &t.BalanceCents, &t.Status, &t.MatchedCents, &t.RowHash, &t.CreatedAt)
+	err := row.Scan(&t.ID, &t.TenantID, &t.BatchID, &date, &t.Description, &t.Reference, &t.AmountCents, &t.BalanceCents, &t.Status, &t.MatchedCents, &t.RowHash, &t.CreatedAt, &t.StatementID, &t.Seq, &t.StatementSeq)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, shared.ErrNotFound
 	}
@@ -330,8 +330,8 @@ func scanTxn(row pgx.Row) (*rec.BankTransaction, error) {
 	return &t, mapErr(err)
 }
 func (r ReconciliationRepo) CreateTransaction(ctx context.Context, t *rec.BankTransaction) error {
-	_, err := r.Pool.Exec(ctx, `INSERT INTO bank_transactions(id,tenant_id,batch_id,txn_date,description,reference,amount_cents,balance_cents,status,row_hash) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
-		t.ID, t.TenantID, t.BatchID, t.TxnDate, t.Description, t.Reference, t.AmountCents, t.BalanceCents, t.Status, t.RowHash)
+	_, err := r.Pool.Exec(ctx, `INSERT INTO bank_transactions(id,tenant_id,batch_id,txn_date,description,reference,amount_cents,balance_cents,status,row_hash,statement_id,statement_seq) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,0))`,
+		t.ID, t.TenantID, t.BatchID, t.TxnDate, t.Description, t.Reference, t.AmountCents, t.BalanceCents, t.Status, t.RowHash, uuidArg(t.StatementID), t.StatementSeq)
 	return mapErr(err)
 }
 func (r ReconciliationRepo) GetTransaction(ctx context.Context, tenantID, id string) (*rec.BankTransaction, error) {
@@ -348,7 +348,10 @@ func (r ReconciliationRepo) ListTransactions(ctx context.Context, tenantID, batc
 		args = append(args, status)
 		q += fmt.Sprintf(` AND t.status=$%d`, len(args))
 	}
-	q += ` ORDER BY t.txn_date, t.seq LIMIT 2000`
+	// Orden del documento: primero el estado de cuenta en el orden en que
+	// se subió, dentro de él la posición exacta en el documento
+	// (statement_seq); lo manual/sin documento, por orden de captura (seq).
+	q += ` ORDER BY COALESCE(s.created_at, t.created_at), COALESCE(t.statement_seq, 2147483647), t.seq LIMIT 2000`
 	rows, err := r.Pool.Query(ctx, q, args...)
 	if err != nil {
 		return nil, mapErr(err)
@@ -375,6 +378,131 @@ func (r ReconciliationRepo) TransactionRowExists(ctx context.Context, tenantID, 
 	var ok bool
 	err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM bank_transactions WHERE tenant_id=$1 AND batch_id=$2 AND row_hash=$3)`, tenantID, batchID, rowHash).Scan(&ok)
 	return ok, mapErr(err)
+}
+
+// LinkTransactionStatement liga un movimiento ya importado (duplicado al
+// reimportar) a su documento y a su posición exacta en él, para que el
+// listado siga el orden del estado de cuenta sin borrar ni duplicar nada.
+// La posición se actualiza siempre que sea este mismo documento (o aún
+// no tenga documento): si una mejora del lector hace visible un renglón
+// antes omitido, los duplicados se recorren a su nuevo # en vez de
+// quedarse con la posición vieja y salir fuera de orden o repetidos.
+// No roba movimientos ligados a otro documento.
+func (r ReconciliationRepo) LinkTransactionStatement(ctx context.Context, tenantID, batchID, rowHash, statementID string, statementSeq int) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE bank_transactions
+		SET statement_id=$4,
+		    statement_seq=NULLIF($5,0)
+		WHERE tenant_id=$1 AND batch_id=$2 AND row_hash=$3
+		  AND (statement_id IS NULL OR statement_id=$4)`, 
+		tenantID, batchID, rowHash, uuidArg(statementID), statementSeq)
+	return mapErr(err)
+}
+
+// RefreshTransactionFromStatement actualiza concepto, referencia y hash
+// de un movimiento ya ligado a este documento cuando se reimporta el
+// mismo archivo y el lector separó mejor concepto y detalle. No toca
+// monto, fecha, saldo ni conciliaciones; un movimiento ya conciliado
+// conserva su estado.
+func (r ReconciliationRepo) RefreshTransactionFromStatement(ctx context.Context, tenantID, statementID, txnID, description, reference, rowHash, status string) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE bank_transactions
+		SET description=$4, reference=$5, row_hash=$6,
+		    status=CASE WHEN status='conciliado' THEN status ELSE $7 END
+		WHERE tenant_id=$1 AND statement_id=$2 AND id=$3`,
+		tenantID, uuidArg(statementID), uuidArg(txnID), description, reference, rowHash, status)
+	return mapErr(err)
+}
+
+// ---- Estados de cuenta en custodia (documento original) ----
+const stmtCols = `s.id,s.tenant_id,s.batch_id,s.file_name,s.mime,s.size_bytes,s.sha256,s.storage_path,s.status,
+s.parsed_count,s.imported_count,s.duplicates_count,s.errors_count,s.credits_cents,s.debits_cents,s.net_cents,
+s.opening_balance_cents,s.closing_balance_cents,s.balance_difference_cents,
+COALESCE(s.first_txn_date::text,''),COALESCE(s.last_txn_date::text,''),
+COALESCE(s.created_by::text,''),s.created_by_name,s.created_at,
+(SELECT count(*) FROM bank_transactions t WHERE t.statement_id=s.id AND t.tenant_id=s.tenant_id),
+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t WHERE t.statement_id=s.id AND t.tenant_id=s.tenant_id AND t.amount_cents>0),0),
+COALESCE((SELECT sum(-t.amount_cents) FROM bank_transactions t WHERE t.statement_id=s.id AND t.tenant_id=s.tenant_id AND t.amount_cents<0),0),
+COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t WHERE t.statement_id=s.id AND t.tenant_id=s.tenant_id),0)`
+
+func scanStatement(row pgx.Row) (*rec.BankStatement, error) {
+	var st rec.BankStatement
+	err := row.Scan(&st.ID, &st.TenantID, &st.BatchID, &st.FileName, &st.Mime, &st.SizeBytes, &st.SHA256, &st.StoragePath, &st.Status,
+		&st.ParsedCount, &st.ImportedCount, &st.DuplicatesCount, &st.ErrorsCount, &st.CreditsCents, &st.DebitsCents, &st.NetCents,
+		&st.OpeningBalanceCents, &st.ClosingBalanceCents, &st.BalanceDifferenceCents,
+		&st.FirstTxnDate, &st.LastTxnDate, &st.CreatedBy, &st.CreatedByName, &st.CreatedAt,
+		&st.LinkedCount, &st.LinkedCreditsCents, &st.LinkedDebitsCents, &st.LinkedNetCents)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, shared.ErrNotFound
+	}
+	return &st, mapErr(err)
+}
+func dateArgStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+func (r ReconciliationRepo) CreateBankStatement(ctx context.Context, st *rec.BankStatement) error {
+	_, err := r.Pool.Exec(ctx, `INSERT INTO bank_statements(id,tenant_id,batch_id,file_name,mime,size_bytes,sha256,storage_path,status,created_by,created_by_name)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+		st.ID, st.TenantID, st.BatchID, st.FileName, st.Mime, st.SizeBytes, st.SHA256, st.StoragePath, st.Status, uuidArg(st.CreatedBy), st.CreatedByName)
+	return mapErr(err)
+}
+func (r ReconciliationRepo) UpdateBankStatementImport(ctx context.Context, st *rec.BankStatement) error {
+	ct, err := r.Pool.Exec(ctx, `UPDATE bank_statements SET status=$3,parsed_count=$4,imported_count=$5,duplicates_count=$6,errors_count=$7,
+		credits_cents=$8,debits_cents=$9,net_cents=$10,opening_balance_cents=$11,closing_balance_cents=$12,balance_difference_cents=$13,
+		first_txn_date=$14,last_txn_date=$15 WHERE tenant_id=$1 AND id=$2`,
+		st.TenantID, st.ID, st.Status, st.ParsedCount, st.ImportedCount, st.DuplicatesCount, st.ErrorsCount,
+		st.CreditsCents, st.DebitsCents, st.NetCents, st.OpeningBalanceCents, st.ClosingBalanceCents, st.BalanceDifferenceCents,
+		dateArgStr(st.FirstTxnDate), dateArgStr(st.LastTxnDate))
+	if err == nil && ct.RowsAffected() == 0 {
+		return shared.ErrNotFound
+	}
+	return mapErr(err)
+}
+func (r ReconciliationRepo) FindBankStatementBySHA(ctx context.Context, tenantID, batchID, sha string) (*rec.BankStatement, error) {
+	return scanStatement(r.Pool.QueryRow(ctx, `SELECT `+stmtCols+` FROM bank_statements s WHERE s.tenant_id=$1 AND s.batch_id=$2 AND s.sha256=$3`, tenantID, batchID, sha))
+}
+func (r ReconciliationRepo) GetBankStatement(ctx context.Context, tenantID, id string) (*rec.BankStatement, error) {
+	return scanStatement(r.Pool.QueryRow(ctx, `SELECT `+stmtCols+` FROM bank_statements s WHERE s.tenant_id=$1 AND s.id=$2`, tenantID, id))
+}
+func (r ReconciliationRepo) ListBankStatements(ctx context.Context, tenantID, batchID string) ([]rec.BankStatement, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT `+stmtCols+` FROM bank_statements s WHERE s.tenant_id=$1 AND s.batch_id=$2 ORDER BY s.created_at DESC LIMIT 100`, tenantID, batchID)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []rec.BankStatement{}
+	for rows.Next() {
+		st, err := scanStatement(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *st)
+	}
+	return out, rows.Err()
+}
+
+// ListBankStatementTransactions trae TODOS los movimientos de un estado de
+// cuenta en custodia, sin LIMIT ni paginación, en el orden exacto del
+// documento (statement_seq; desempate por seq de captura). La comparación
+// lado a lado depende de esto: ningún movimiento ligado puede quedar fuera
+// por un tope de lista. Tenant siempre en el WHERE.
+func (r ReconciliationRepo) ListBankStatementTransactions(ctx context.Context, tenantID, statementID string) ([]rec.BankTransaction, error) {
+	rows, err := r.Pool.Query(ctx, txnSelect+` WHERE t.tenant_id=$1 AND t.statement_id=$2
+		ORDER BY COALESCE(t.statement_seq, 2147483647), t.seq`, tenantID, uuidArg(statementID))
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []rec.BankTransaction{}
+	for rows.Next() {
+		t, err := scanTxn(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
 }
 
 // ---- Matches ----

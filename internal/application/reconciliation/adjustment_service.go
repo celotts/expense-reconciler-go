@@ -103,7 +103,7 @@ func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID s
 }
 
 func (s PeriodService) DecideReversal(ctx context.Context, a Actor, id string, approve bool, reason string) (*rec.PeriodAdjustment, error) {
-	if err := requireContador(a, "aprobar o rechazar un reverso"); err != nil {
+	if err := requireAdminDecision(a, "aprobar o rechazar un reverso"); err != nil {
 		return nil, err
 	}
 	if strings.TrimSpace(reason) == "" {
@@ -117,7 +117,7 @@ func (s PeriodService) DecideReversal(ctx context.Context, a Actor, id string, a
 		return nil, shared.Conflict("ese reverso ya fue decidido")
 	}
 	if adj.CreatedBy != "" && adj.CreatedBy == a.ID {
-		return nil, shared.Validation("no puedes aprobar tu propio reverso; lo aprueba otra persona contador o administrador")
+		return nil, shared.Validation("no puedes aprobar tu propio reverso; lo aprueba otro administrador")
 	}
 	if err := ensureAccountingPeriodOpen(ctx, s.Repo, a.TenantID, adj.TargetYear, adj.TargetMonth); err != nil {
 		return nil, err
@@ -193,7 +193,7 @@ func (s PeriodService) AnnualClose(ctx context.Context, a Actor, year int, reaso
 	}
 	decBalances, _ := s.Repo.ListPeriodBalances(ctx, a.TenantID, dec.ID)
 	opening := rec.OpeningFromPrevious(decBalances, year+1, 1)
-	s.audit(ctx, a, "cierre_anual", fmt.Sprintf("%s cerró el ejercicio %d. Enero %d abre con saldos de balance arrastrados y gasto acumulado en cero; un documento del año cerrado entra como ajuste extemporáneo de ejercicio anterior con aprobación contador/admin. Motivo: %s",
+	s.audit(ctx, a, "cierre_anual", fmt.Sprintf("%s cerró el ejercicio %d. Enero %d abre con saldos de balance arrastrados y gasto acumulado en cero; un documento del año cerrado entra como ajuste extemporáneo de ejercicio anterior con aprobación del administrador. Motivo: %s",
 		a.Name, year, year+1, strings.TrimSpace(reason)))
 	out, err := s.Repo.GetAnnualClose(ctx, a.TenantID, year)
 	if err != nil {

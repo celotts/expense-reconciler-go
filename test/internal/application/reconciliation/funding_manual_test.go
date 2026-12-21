@@ -133,7 +133,7 @@ func TestUploadEditarYAprobarSinFondos(t *testing.T) {
 	assertSinFondos(t, results[0].Document, "anticipo-luis")
 
 	// Aprobar ese gasto sin fondos debe rechazarse.
-	contador := appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}
+	contador := appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}
 	if _, err := svc.ApproveDocument(context.Background(), contador, results[0].Document.ID, "aprobado", "ok"); err == nil ||
 		!strings.Contains(err.Error(), "Sin fondos suficientes") {
 		t.Fatalf("aprobar sin fondos debe bloquearse: %v", err)
@@ -166,7 +166,7 @@ func TestApproveExtemporaneoSinFondosSeBloquea(t *testing.T) {
 		ApprovalStatus: "pendiente", RequiresApproval: true, Extemporaneous: true,
 		ExtractionStatus: "no_aplica"}
 	svc := appreconciliation.IngestionService{Repo: repo}
-	contador := appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}
+	contador := appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}
 	if _, err := svc.ApproveDocument(context.Background(), contador, "d-ext", "aprobado", "llegó tarde por falla técnica"); err == nil ||
 		!strings.Contains(err.Error(), "Sin fondos suficientes") {
 		t.Fatalf("aprobar extemporáneo sin fondos debe bloquearse: %v", err)
@@ -192,8 +192,8 @@ func TestNotDuplicateSinFondosRegresaEnRevision(t *testing.T) {
 	if _, err := svc.RequestNotDuplicate(ctx, digi, "doc-dup", "dos compras iguales, cargos distintos"); err != nil {
 		t.Fatal(err)
 	}
-	contador := appreconciliation.Actor{ID: "u2", TenantID: "t1", Name: "Contador", Role: "contador"}
-	doc, rev, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "aprobado", "comparé contra el original")
+	admin := appreconciliation.Actor{ID: "u2", TenantID: "t1", Name: "Admin", Role: "admin"}
+	doc, rev, err := svc.DecideNotDuplicate(ctx, admin, "doc-dup", "aprobado", "comparé contra el original")
 	if err != nil {
 		t.Fatal(err)
 	}

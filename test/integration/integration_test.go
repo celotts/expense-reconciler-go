@@ -156,6 +156,57 @@ func TestIntegration(t *testing.T) {
 	contador := mkUser("contador@a.local", "contador")
 	operador := mkUser("digitalizador@a.local", "digitalizador")
 
+	// Mi perfil: cada quien edita su nombre; rol/correo no viajan.
+	if code, m, _ := c.do("PUT", "/api/me", operador, map[string]any{"name": "Digitalizador Editado"}); code != 200 || str(m["user"].(map[string]any), "name") != "Digitalizador Editado" {
+		t.Fatalf("mi perfil %d %v", code, m)
+	}
+	if code, _, _ := c.do("PUT", "/api/me", operador, map[string]any{"name": "X", "role": "admin"}); code != 400 {
+		t.Fatalf("mi perfil con rol debe ser 400, fue %d", code)
+	}
+	// Admin edita/desactiva/reactiva sin borrar historial.
+	lectura := mkUser("lectura@a.local", "lectura")
+	code, _, raw = c.do("GET", "/api/users", adminA, nil)
+	var usersA []map[string]any
+	_ = json.Unmarshal(raw, &usersA)
+	var lecturaID string
+	for _, u := range usersA {
+		if str(u, "email") == "lectura@a.local" {
+			lecturaID = str(u, "id")
+		}
+	}
+	if code != 200 || lecturaID == "" {
+		t.Fatalf("listar usuarios A %d", code)
+	}
+	if code, _, _ := c.do("PUT", "/api/users/"+lecturaID, operador, map[string]any{"active": false}); code != 403 {
+		t.Fatalf("digitalizador desactivando debe ser 403, fue %d", code)
+	}
+	if code, m, _ := c.do("PUT", "/api/users/"+lecturaID, adminA, map[string]any{"name": "Lectura Editada", "role": "aprobador"}); code != 200 || str(m, "role") != "aprobador" {
+		t.Fatalf("admin edita usuario %d %v", code, m)
+	}
+	if code, _, _ := c.do("GET", "/api/me", lectura, nil); code != 401 {
+		t.Fatalf("cambio de rol revoca sesiones, fue %d", code)
+	}
+	code, m, _ := c.do("POST", "/api/auth/login", "", map[string]any{"email": "lectura@a.local", "password": "Password123!", "device": "test"})
+	if code != 200 {
+		t.Fatalf("login tras cambio de rol %d %v", code, m)
+	}
+	lectura = str(m, "access_token")
+	if code, m, _ := c.do("PUT", "/api/users/"+lecturaID, adminA, map[string]any{"active": false}); code != 200 || m["active"] != false {
+		t.Fatalf("desactivar %d %v", code, m)
+	}
+	if code, _, _ := c.do("GET", "/api/me", lectura, nil); code != 401 {
+		t.Fatalf("desactivado con sesión revocada debe ser 401, fue %d", code)
+	}
+	if code, _, _ := c.do("POST", "/api/auth/login", "", map[string]any{"email": "lectura@a.local", "password": "Password123!", "device": "test"}); code != 401 {
+		t.Fatalf("desactivado no entra, fue %d", code)
+	}
+	if code, m, _ := c.do("PUT", "/api/users/"+lecturaID, adminA, map[string]any{"active": true}); code != 200 || m["active"] != true {
+		t.Fatalf("reactivar %d %v", code, m)
+	}
+	if code, _, _ := c.do("POST", "/api/auth/login", "", map[string]any{"email": "lectura@a.local", "password": "Password123!", "device": "test"}); code != 200 {
+		t.Fatalf("reactivado entra de nuevo, fue %d", code)
+	}
+
 	code, funding, _ := c.do("POST", "/api/funding-sources", adminA, map[string]any{"name": "Banco A", "type": "banco", "bank": "BBVA", "last4": "9999", "currency": "MXN", "opening_balance_cents": 1000000, "active": true})
 	if code != 201 {
 		t.Fatalf("funding %d %v", code, funding)
@@ -213,7 +264,7 @@ func TestIntegration(t *testing.T) {
 	if cfdiDoc["deductible"] != true || num(cfdiDoc, "creditable_iva_cents") != 16000 || str(cfdiDoc, "cfdi_status") != "desconocido" {
 		t.Fatalf("fase1 cfdi %v", cfdiDoc)
 	}
-	// Fase 1: gasto arriba del límite queda pendiente y contador lo aprueba
+	// Fase 1: gasto arriba del límite queda pendiente; solo el administrador lo aprueba
 	code, bigDoc, _ := c.do("POST", "/api/documents/manual", operador, map[string]any{
 		"batch_id": batchID, "kind": "ticket", "issuer_name": "Equipo", "folio": "BIG1", "issued_at": "2026-01-20",
 		"subtotal_cents": 600000, "tax_cents": 0, "total_cents": 600000, "responsible_name": "Operador",
@@ -222,10 +273,20 @@ func TestIntegration(t *testing.T) {
 	if code != 201 || str(bigDoc, "approval_status") != "pendiente" || bigDoc["deductible"] != false {
 		t.Fatalf("fase1 aprobación pendiente %d %v", code, bigDoc)
 	}
-	if code, _, _ := c.do("POST", "/api/documents/"+str(bigDoc, "id")+"/approval", operador, map[string]any{"decision": "aprobado"}); code != 403 {
+	if code, _, _ := c.do("POST", "/api/documents/"+str(bigDoc, "id")+"/approval", operador, map[string]any{"decision": "aprobado", "reason": "x"}); code != 403 {
 		t.Fatalf("operador aprobar debe ser 403, fue %d", code)
 	}
-	code, approved, _ := c.do("POST", "/api/documents/"+str(bigDoc, "id")+"/approval", contador, map[string]any{"decision": "aprobado", "reason": "Revisado"})
+	// Bandeja solo administrador: contador recibe 403 y el intento se audita.
+	if code, _, raw := c.do("GET", "/api/approvals/pending?page=1&page_size=10", contador, nil); code != 403 || !strings.Contains(string(raw), "permiso") {
+		t.Fatalf("contador en bandeja debe ser 403 en español, fue %d %s", code, raw)
+	}
+	if code, _, raw := c.do("GET", "/api/approvals/pending?page=1&page_size=10&category=gasto_pendiente", adminA, nil); code != 200 || !strings.Contains(string(raw), str(bigDoc, "id")) {
+		t.Fatalf("bandeja admin debe traer el gasto pendiente, fue %d %s", code, raw)
+	}
+	if code, _, _ := c.do("POST", "/api/documents/"+str(bigDoc, "id")+"/approval", contador, map[string]any{"decision": "aprobado", "reason": "Revisado"}); code != 403 {
+		t.Fatalf("contador aprobar debe ser 403, fue %d", code)
+	}
+	code, approved, _ := c.do("POST", "/api/documents/"+str(bigDoc, "id")+"/approval", adminA, map[string]any{"decision": "aprobado", "reason": "Revisado"})
 	if code != 200 || str(approved, "approval_status") != "aprobado" || str(approved, "approver_name") == "" {
 		t.Fatalf("fase1 aprobación %d %v", code, approved)
 	}

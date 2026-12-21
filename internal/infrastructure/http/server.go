@@ -101,7 +101,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	fundingH := handlers.FundingHandler{Repo: a.repo, Audit: auditFn}
 	batchH := handlers.BatchHandler{Service: a.batchSvc}
 	docH := handlers.DocumentHandler{Service: a.ingest, Storage: store, Audit: auditFn}
-	txnH := handlers.TransactionHandler{Service: a.ingest, Audit: auditFn}
+	txnH := handlers.TransactionHandler{Service: a.ingest, Storage: store, Audit: auditFn}
 	matchH := handlers.MatchHandler{
 		Service: a.matching, Export: apprec.ExportService{Repo: a.repo},
 		Audit: a.audit, AuditFn: auditFn,
@@ -110,6 +110,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	detector := middleware.NewSecurityDetector(auditFn)
 	secH := handlers.SecurityHandler{Detector: detector}
 	periodH := handlers.PeriodHandler{Service: a.periodSvc}
+	approvalH := handlers.ApprovalHandler{Service: apprec.ApprovalInboxService{Repo: a.repo}}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
 
 	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, claims *security.Claims) bool {
@@ -167,9 +168,11 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		// con SEED_DEMO=true en producción).
 		if a.Config.SeedDemo && a.Config.IsLocal() {
 			handlers.WriteJSON(w, http.StatusOK, map[string]any{
-				"demo_enabled":  true,
-				"demo_email":    "admin@demo.local",
-				"demo_password": "Admin123!",
+				"demo_enabled":           true,
+				"demo_email":             "admin@demo.local",
+				"demo_password":          "Admin123!",
+				"demo_operator_email":    "digitalizador@demo.local",
+				"demo_operator_password": "Digital123!",
 			})
 			return
 		}
@@ -201,6 +204,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/auth/sessions", protect(all, authH.Sessions))
 	mux.Handle("DELETE /api/auth/sessions/{id}", protect(all, authH.DeleteSession))
 	mux.Handle("GET /api/me", protect(all, authH.Me))
+	mux.Handle("PUT /api/me", protect(all, authH.UpdateProfile))
 	mux.Handle("GET /api/session-policy", protect(all, func(w http.ResponseWriter, r *http.Request) {
 		handlers.WriteJSON(w, http.StatusOK, map[string]int{"idle_minutes": int(a.Config.IdleTimeout.Minutes()), "warn_before_minutes": 1})
 	}))
@@ -231,9 +235,13 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/documents/{id}", protect(all, docH.Get))
 	mux.Handle("PUT /api/documents/{id}", protect(captura, docH.Update))
 	mux.Handle("POST /api/documents/{id}/reprocess", protect(captura, docH.Reprocess))
-	mux.Handle("POST /api/documents/{id}/approval", protect(aprueba, docH.Approval))
+	// Decisiones de aprobación: solo administrador (responsable de la
+	// decisión). Contador/aprobador/digitalizador/lectura reciben 403
+	// en español y el intento queda en auditoría (protect audita).
+	mux.Handle("GET /api/approvals/pending", protect(admin, approvalH.List))
+	mux.Handle("POST /api/documents/{id}/approval", protect(admin, docH.Approval))
 	mux.Handle("POST /api/documents/{id}/not-duplicate", protect(solicita, docH.RequestNotDuplicate))
-	mux.Handle("POST /api/documents/{id}/not-duplicate/approval", protect(contador, docH.DecideNotDuplicate))
+	mux.Handle("POST /api/documents/{id}/not-duplicate/approval", protect(admin, docH.DecideNotDuplicate))
 	mux.Handle("POST /api/documents/{id}/verify-sat", protect(contador, docH.VerifySAT))
 	mux.Handle("GET /api/documents/{id}/original", protect(all, docH.Original))
 	mux.Handle("GET /api/documents/{id}/preview", protect(all, docH.Preview))
@@ -242,6 +250,9 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/transactions", protect(contador, txnH.Create))
 	mux.Handle("POST /api/transactions/import", protect(contador, txnH.Import))
 	mux.Handle("PUT /api/transactions/{id}", protect(contador, txnH.UpdateStatus))
+	mux.Handle("GET /api/bank-statements", protect(all, txnH.ListStatements))
+	mux.Handle("GET /api/bank-statements/{id}/original", protect(all, txnH.StatementOriginal))
+	mux.Handle("GET /api/bank-statements/{id}/transactions", protect(all, txnH.StatementTransactions))
 
 	mux.Handle("GET /api/matches", protect(all, matchH.List))
 	mux.Handle("GET /api/matches/suggestions", protect(all, matchH.Suggestions))
@@ -251,6 +262,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	mux.Handle("GET /api/users", protect(admin, authH.ListUsers))
 	mux.Handle("POST /api/users", protect(admin, authH.CreateUser))
+	mux.Handle("PUT /api/users/{id}", protect(admin, authH.UpdateUser))
 	mux.Handle("POST /api/documents/{id}/spot-check", protect(aprueba, docH.SpotCheck))
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
@@ -266,7 +278,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/accounting-periods/{id}/reopen", protect(contador, periodH.Reopen))
 	mux.Handle("POST /api/documents/{id}/reversal", protect(contador, periodH.CreateReversal))
 	mux.Handle("GET /api/period-adjustments", protect(all, periodH.ListAdjustments))
-	mux.Handle("POST /api/period-adjustments/{id}/approval", protect(contador, periodH.DecideReversal))
+	mux.Handle("POST /api/period-adjustments/{id}/approval", protect(admin, periodH.DecideReversal))
 
 	// Static front (embedded web/static), SPA fallback to index.html.
 	staticFS, _ := fs.Sub(web.Static, "static")

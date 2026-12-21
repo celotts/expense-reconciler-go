@@ -79,6 +79,9 @@ func WriteError(w http.ResponseWriter, err error) {
 		}
 	case errors.Is(err, shared.ErrForbidden):
 		status, msg = http.StatusForbidden, "tu rol no tiene permiso para hacer esto"
+		if m := authoredMsg(err, shared.ErrForbidden); m != "" {
+			msg = m
+		}
 	case errors.Is(err, shared.ErrUnauthorized):
 		status, msg = http.StatusUnauthorized, "tu sesión no es válida o expiró, inicia sesión de nuevo"
 		if m := authoredMsg(err, shared.ErrUnauthorized); m != "" {

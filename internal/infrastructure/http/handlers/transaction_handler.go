@@ -2,21 +2,162 @@ package handlers
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
+	"strings"
 
 	apprec "expense-reconciler-go/internal/application/reconciliation"
 	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
+	"expense-reconciler-go/internal/infrastructure/storage"
 )
 
 type TransactionHandler struct {
 	Service apprec.IngestionService
+	Storage storage.LocalStorage
 	Audit   func(ctx context.Context, tenantID, actorID, actorName, action, summary string)
+}
+
+type bankStatementRepo interface {
+	GetBankStatement(ctx context.Context, tenantID, id string) (*rec.BankStatement, error)
+	ListBankStatements(ctx context.Context, tenantID, batchID string) ([]rec.BankStatement, error)
+	ListBankStatementTransactions(ctx context.Context, tenantID, statementID string) ([]rec.BankTransaction, error)
+}
+
+// ListStatements: estados de cuenta en custodia del lote, con totales del
+// documento y agregados importados para comparar. Tenant desde el token.
+func (h TransactionHandler) ListStatements(w http.ResponseWriter, r *http.Request) {
+	batchID := r.URL.Query().Get("batch_id")
+	if batchID == "" {
+		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "falta el lote (batch_id)"})
+		return
+	}
+	if !queryIDValido(w, batchID, "batch_id") {
+		return
+	}
+	repo, ok := h.Service.Repo.(bankStatementRepo)
+	if !ok {
+		WriteJSON(w, http.StatusOK, []rec.BankStatement{})
+		return
+	}
+	items, err := repo.ListBankStatements(r.Context(), middleware.TenantID(r.Context()), batchID)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, items)
+}
+
+// StatementTransactions devuelve TODOS los movimientos ligados a un estado
+// de cuenta, sin paginación ni tope, en el orden exacto del documento
+// (statement_seq). Es la fuente de la comparación lado a lado: no depende
+// de la tabla paginada de Movimientos ni de traer páginas desde el front.
+// Tenant siempre desde el token; otra empresa = 404 genérico auditado.
+func (h TransactionHandler) StatementTransactions(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	actor := middleware.ActorFrom(r.Context())
+	repo, isRepo := h.Service.Repo.(bankStatementRepo)
+	if !isRepo {
+		WriteError(w, shared.ErrNotFound)
+		return
+	}
+	st, err := repo.GetBankStatement(r.Context(), actor.TenantID, id)
+	if err != nil {
+		if errors.Is(err, shared.ErrNotFound) && h.Audit != nil {
+			h.Audit(r.Context(), actor.TenantID, actor.ID, actor.Name, "acceso_estado_cuenta_no_encontrado",
+				fmt.Sprintf("%s intentó ver los movimientos del estado de cuenta %s, que no existe en su empresa; fue rechazado.", actor.Name, id))
+		}
+		WriteError(w, err)
+		return
+	}
+	items, err := repo.ListBankStatementTransactions(r.Context(), actor.TenantID, st.ID)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if items == nil {
+		items = []rec.BankTransaction{}
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"statement":    st,
+		"transactions": items,
+		"total":        len(items),
+	})
+}
+
+// StatementOriginal sirve el documento original intacto (visor o descarga),
+// verificando su SHA-256 contra la custodia. Otra empresa = 404 genérico
+// auditado, sin filtrar si existe.
+func (h TransactionHandler) StatementOriginal(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	actor := middleware.ActorFrom(r.Context())
+	repo, isRepo := h.Service.Repo.(bankStatementRepo)
+	if !isRepo {
+		WriteError(w, shared.ErrNotFound)
+		return
+	}
+	st, err := repo.GetBankStatement(r.Context(), actor.TenantID, id)
+	if err != nil {
+		if errors.Is(err, shared.ErrNotFound) && h.Audit != nil {
+			h.Audit(r.Context(), actor.TenantID, actor.ID, actor.Name, "acceso_estado_cuenta_no_encontrado",
+				fmt.Sprintf("%s intentó ver el estado de cuenta %s, que no existe en su empresa; fue rechazado.", actor.Name, id))
+		}
+		WriteError(w, err)
+		return
+	}
+	data, err := h.Storage.Read(r.Context(), st.StoragePath)
+	if err != nil {
+		if errors.Is(err, shared.ErrNotFound) {
+			WriteError(w, shared.NotFound("el documento original ya no está en el almacenamiento"))
+			return
+		}
+		WriteError(w, err)
+		return
+	}
+	sum := sha256.Sum256(data)
+	if st.SHA256 != "" && hex.EncodeToString(sum[:]) != st.SHA256 {
+		if h.Audit != nil {
+			h.Audit(r.Context(), actor.TenantID, actor.ID, actor.Name, "estado_cuenta_huella_no_coincide",
+				fmt.Sprintf("%s intentó ver el estado de cuenta %s y su huella no coincide con la custodia; no se entregó.", actor.Name, st.FileName))
+		}
+		WriteError(w, shared.Conflict("el documento guardado no coincide con su huella de custodia; no se entrega hasta revisarlo"))
+		return
+	}
+	mime := "text/csv; charset=utf-8"
+	if strings.HasSuffix(strings.ToLower(st.FileName), ".pdf") || st.Mime == "application/pdf" {
+		mime = "application/pdf"
+	}
+	disposition := "inline"
+	action := "estado_cuenta_visto"
+	verb := "vio"
+	if r.URL.Query().Get("download") == "1" {
+		disposition = fmt.Sprintf(`attachment; filename="%s"`, storage.SafeName(filepath.Base(st.FileName)))
+		action = "estado_cuenta_descargado"
+		verb = "descargó"
+	}
+	if h.Audit != nil {
+		h.Audit(r.Context(), actor.TenantID, actor.ID, actor.Name, action,
+			fmt.Sprintf("%s %s el documento original del estado de cuenta %s para compararlo contra lo importado.", actor.Name, verb, st.FileName))
+	}
+	w.Header().Set("Content-Type", mime)
+	w.Header().Set("Content-Disposition", disposition)
+	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (h TransactionHandler) List(w http.ResponseWriter, r *http.Request) {
@@ -26,6 +167,27 @@ func (h TransactionHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(q.Get("status")) > 40 {
 		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "el filtro de estado es demasiado largo"})
+		return
+	}
+	p, paginated, ok := parsePage(w, r, map[string]string{"documento": "", "fecha": "", "monto": "", "descripcion": "", "estado": ""}, "documento", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListTransactionsPage(ctx context.Context, tenantID, batchID, status string, p shared.PageRequest) ([]rec.BankTransaction, int64, error)
+		}
+		repo, isPager := h.Service.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListTransactionsPage(r.Context(), middleware.TenantID(r.Context()), q.Get("batch_id"), q.Get("status"), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
 		return
 	}
 	items, err := h.Service.Repo.ListTransactions(r.Context(), middleware.TenantID(r.Context()), q.Get("batch_id"), q.Get("status"))
@@ -76,6 +238,7 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var data []byte
+	var fileName string
 	for _, field := range []string{"file", "files"} {
 		fhs := r.MultipartForm.File[field]
 		if len(fhs) == 0 {
@@ -86,6 +249,7 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, err)
 			return
 		}
+		fileName = fhs[0].Filename
 		data, err = io.ReadAll(io.LimitReader(f, (16<<20)+1))
 		_ = f.Close()
 		if err != nil {
@@ -103,7 +267,7 @@ func (h TransactionHandler) Import(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "no llegó ningún archivo CSV o PDF"})
 		return
 	}
-	res, err := h.Service.ImportCSV(r.Context(), middleware.ActorFrom(r.Context()), batchID, data)
+	res, err := h.Service.ImportCSV(r.Context(), middleware.ActorFrom(r.Context()), batchID, data, fileName)
 	if err != nil {
 		WriteError(w, err)
 		return

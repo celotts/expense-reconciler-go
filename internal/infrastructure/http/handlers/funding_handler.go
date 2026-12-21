@@ -59,6 +59,27 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 }
 
 func (h FundingHandler) List(w http.ResponseWriter, r *http.Request) {
+	p, paginated, ok := parsePage(w, r, map[string]string{"nombre": "", "tipo": "", "fecha": ""}, "nombre", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListFundingPage(ctx context.Context, tenantID string, p shared.PageRequest) ([]rec.FundingSource, int64, error)
+		}
+		repo, isPager := h.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListFundingPage(r.Context(), middleware.TenantID(r.Context()), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
+		return
+	}
 	items, err := h.Repo.ListFunding(r.Context(), middleware.TenantID(r.Context()))
 	if err != nil {
 		WriteError(w, err)

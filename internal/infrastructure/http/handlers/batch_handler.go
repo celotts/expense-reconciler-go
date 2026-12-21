@@ -1,9 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 
 	apprec "expense-reconciler-go/internal/application/reconciliation"
+	rec "expense-reconciler-go/internal/domain/reconciliation"
+	"expense-reconciler-go/internal/domain/shared"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
 )
@@ -13,6 +16,27 @@ type BatchHandler struct {
 }
 
 func (h BatchHandler) List(w http.ResponseWriter, r *http.Request) {
+	p, paginated, ok := parsePage(w, r, map[string]string{"fecha": "", "folio": "", "periodo": "", "estado": ""}, "fecha", "desc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListBatchesPage(ctx context.Context, tenantID string, p shared.PageRequest) ([]rec.Batch, int64, error)
+		}
+		repo, isPager := h.Service.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListBatchesPage(r.Context(), middleware.TenantID(r.Context()), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
+		return
+	}
 	items, err := h.Service.Repo.ListBatches(r.Context(), middleware.TenantID(r.Context()))
 	if err != nil {
 		WriteError(w, err)

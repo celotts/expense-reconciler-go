@@ -35,6 +35,18 @@ func (s PeriodService) now() time.Time {
 	return time.Now()
 }
 
+// requireAdminDecision: la decisión de aprobaciones (gasto extemporáneo
+// o sin fondos, «no es duplicado», reverso y la bandeja) es solo del
+// administrador, responsable de la decisión. Contador/aprobador/
+// digitalizador/lectura reciben 403 en español; la ruta además audita
+// el intento rechazado (RequireRoleAudited).
+func requireAdminDecision(a Actor, accion string) error {
+	if a.Role != "admin" {
+		return shared.Forbidden("solo el administrador puede " + accion + "; tu rol no decide aprobaciones")
+	}
+	return nil
+}
+
 func requireContador(a Actor, accion string) error {
 	if a.Role != "admin" && a.Role != "contador" {
 		return shared.Validation("solo contador o administrador puede " + accion + "; tu rol puede consultar el periodo y cargar comprobantes")

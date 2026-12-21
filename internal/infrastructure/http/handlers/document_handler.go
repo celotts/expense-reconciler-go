@@ -50,6 +50,41 @@ func (h DocumentHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tenantID := middleware.TenantID(r.Context())
+	p, paginated, ok := parsePage(w, r, map[string]string{"escaneo": "", "emisor": "", "fecha": "", "folio": "", "estado": "", "total": ""}, "escaneo", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListDocumentsPage(ctx context.Context, tenantID, batchID, status, duplicates, duplicateOf string, open bool, p shared.PageRequest) ([]rec.Document, int64, error)
+			DocumentsSummarySQL(ctx context.Context, tenantID, batchID, q string) (map[string]any, error)
+		}
+		repo, isPager := h.Service.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		if q.Get("duplicate_of") != "" && !queryIDValido(w, q.Get("duplicate_of"), "duplicate_of") {
+			return
+		}
+		items, total, err := repo.ListDocumentsPage(r.Context(), tenantID, q.Get("batch_id"), q.Get("status"), q.Get("duplicates"), q.Get("duplicate_of"), q.Get("open") == "1", p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		docs := enrichDocuments(r.Context(), h.Service.Repo, tenantID, items)
+		resp := map[string]any{"items": docs, "documents": docs, "page": p.Page, "page_size": p.PageSize, "total": total, "total_pages": shared.TotalPages(total, p.PageSize)}
+		if q.Get("include_summary") == "1" {
+			summary, err := repo.DocumentsSummarySQL(r.Context(), tenantID, q.Get("batch_id"), p.Query)
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			resp["summary"] = summary
+		}
+		WriteJSON(w, http.StatusOK, resp)
+		return
+	}
 	items, err := h.Service.Repo.ListDocuments(r.Context(), tenantID, q.Get("batch_id"), q.Get("status"), q.Get("q"))
 	if err != nil {
 		WriteError(w, err)
@@ -57,8 +92,6 @@ func (h DocumentHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 	docs := enrichDocuments(r.Context(), h.Service.Repo, tenantID, items)
 	if q.Get("include_summary") == "1" {
-		// Totales calculados en el backend: el front solo los pinta.
-		// Sin include_summary la respuesta sigue siendo el arreglo de siempre.
 		WriteJSON(w, http.StatusOK, map[string]any{"documents": docs, "summary": documentsSummary(docs)})
 		return
 	}
@@ -357,7 +390,8 @@ func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
-// Approval: contador/admin aprueba o rechaza (nadie aprueba lo suyo).
+// Approval: solo el administrador aprueba o rechaza, con motivo
+// obligatorio (nadie aprueba lo suyo; contador no decide).
 func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -381,7 +415,7 @@ func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
 }
 
 // RequestNotDuplicate: marca un duplicado como posible falso positivo con
-// motivo obligatorio. Sigue fuera de totales hasta que contador/admin decida.
+// motivo obligatorio. Sigue fuera de totales hasta que el administrador decida.
 func (h DocumentHandler) RequestNotDuplicate(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
 	if !ok {
@@ -403,7 +437,7 @@ func (h DocumentHandler) RequestNotDuplicate(w http.ResponseWriter, r *http.Requ
 	WriteJSON(w, http.StatusCreated, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
 }
 
-// DecideNotDuplicate: contador/admin (nunca quien solicitó) aprueba o
+// DecideNotDuplicate: solo el administrador (nunca quien solicitó) aprueba o
 // rechaza con motivo. Al aprobar regresa a la tabla principal sumando.
 func (h DocumentHandler) DecideNotDuplicate(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)

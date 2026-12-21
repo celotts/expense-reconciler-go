@@ -8,6 +8,7 @@ import (
 
 	apprec "expense-reconciler-go/internal/application/reconciliation"
 	"expense-reconciler-go/internal/domain/audit"
+	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
@@ -22,6 +23,27 @@ type MatchHandler struct {
 
 func (h MatchHandler) List(w http.ResponseWriter, r *http.Request) {
 	if !queryIDValido(w, r.URL.Query().Get("batch_id"), "batch_id") {
+		return
+	}
+	p, paginated, ok := parsePage(w, r, map[string]string{"fecha": "", "monto": ""}, "fecha", "desc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListMatchesPage(ctx context.Context, tenantID, batchID string, p shared.PageRequest) ([]rec.Match, int64, error)
+		}
+		repo, isPager := h.Service.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListMatchesPage(r.Context(), middleware.TenantID(r.Context()), r.URL.Query().Get("batch_id"), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
 		return
 	}
 	items, err := h.Service.Repo.ListMatches(r.Context(), middleware.TenantID(r.Context()), r.URL.Query().Get("batch_id"))
@@ -175,6 +197,27 @@ func (h MatchHandler) ExportFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h MatchHandler) AuditList(w http.ResponseWriter, r *http.Request) {
+	p, paginated, ok := parsePage(w, r, map[string]string{"fecha": "", "accion": "", "actor": ""}, "fecha", "desc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListPage(ctx context.Context, tenantID string, p shared.PageRequest) ([]audit.Log, int64, error)
+		}
+		repo, isPager := h.Audit.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListPage(r.Context(), middleware.TenantID(r.Context()), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
+		return
+	}
 	items, err := h.Audit.List(r.Context(), middleware.TenantID(r.Context()), 200)
 	if err != nil {
 		WriteError(w, err)

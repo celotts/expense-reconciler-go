@@ -90,18 +90,22 @@ func TestAprobacionPoliticaYSinAutoaprobacion(t *testing.T) {
 	}
 	repo := &fakeRepo{doc: &rec.Document{ID: "d1", TenantID: "t1", BatchID: "b1", FundingSourceID: "f1", Kind: "ticket", TotalCents: 200000, Currency: "MXN", CreatedBy: "u1", ApprovalStatus: "pendiente", ResponsibleName: "Operador"}}
 	svc2 := appreconciliation.IngestionService{Repo: repo}
-	if _, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u1", Name: "Operador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", ""); err == nil {
-		t.Fatal("nadie debe aprobar lo suyo")
+	// Solo el administrador decide: contador/aprobador no, y nadie lo suyo.
+	if _, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", "Revisado"); err == nil {
+		t.Fatal("contador no decide aprobaciones")
 	}
-	if _, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "operador"}, "d1", "aprobado", ""); err == nil {
-		t.Fatal("operador no aprueba")
+	if _, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u1", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "aprobado", "Revisado"); err == nil {
+		t.Fatal("nadie debe aprobar lo suyo, ni el administrador")
 	}
-	got, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "rechazado", "")
+	got, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "rechazado", "")
 	if err == nil || got != nil {
 		t.Fatal("rechazo sin motivo debe fallar")
 	}
-	got, err = svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", "Revisado")
-	if err != nil || got.ApprovalStatus != "aprobado" || got.ApproverName != "Contador" || got.ApprovedAt == nil {
+	if _, err := svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "aprobado", ""); err == nil {
+		t.Fatal("aprobación sin motivo debe fallar")
+	}
+	got, err = svc2.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "aprobado", "Revisado")
+	if err != nil || got.ApprovalStatus != "aprobado" || got.ApproverName != "Admin" || got.ApprovedAt == nil {
 		t.Fatalf("aprobación: %+v err=%v", got, err)
 	}
 }

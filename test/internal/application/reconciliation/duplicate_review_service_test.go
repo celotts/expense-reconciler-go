@@ -124,7 +124,7 @@ func TestNotDuplicateOtherTenant404(t *testing.T) {
 	if _, err := svc.RequestNotDuplicate(context.Background(), other, "doc-dup", "dos compras"); !errors.Is(err, shared.ErrNotFound) {
 		t.Fatalf("otro tenant debe ser 404: %v", err)
 	}
-	contadorOtro := appreconciliation.Actor{ID: "u2", TenantID: "otra-empresa", Name: "Conta", Role: "contador"}
+	contadorOtro := appreconciliation.Actor{ID: "u2", TenantID: "otra-empresa", Name: "Admin", Role: "admin"}
 	if _, _, err := svc.DecideNotDuplicate(context.Background(), contadorOtro, "doc-dup", "aprobado", "revisé"); !errors.Is(err, shared.ErrNotFound) {
 		t.Fatalf("decidir en otro tenant debe ser 404: %v", err)
 	}
@@ -140,9 +140,9 @@ func TestNotDuplicateApproveRestoresAndNoSelfApproval(t *testing.T) {
 	if repo.doc.Status != "duplicado" {
 		t.Fatal("pendiente: sigue duplicado fuera de totales")
 	}
-	// Quien marcó es contador: no se aprueba lo suyo.
-	if _, _, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "aprobado", "yo mismo"); err == nil || !strings.Contains(err.Error(), "otra persona") {
-		t.Fatalf("autoaprobación debe fallar: %v", err)
+	// Contador no decide (solo administrador), ni siquiera lo que pidió.
+	if _, _, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "aprobado", "yo mismo"); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("contador decidir debe ser prohibido: %v", err)
 	}
 	// Rol sin permiso de decidir.
 	digi := appreconciliation.Actor{ID: "u3", TenantID: "t1", Name: "Digi", Role: "digitalizador"}
@@ -167,10 +167,14 @@ func TestNotDuplicateRejectKeepsDuplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	contador := appreconciliation.Actor{ID: "u2", TenantID: "t1", Name: "Conta", Role: "contador"}
-	if _, _, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "rechazado", ""); err == nil {
+	if _, _, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "rechazado", "mismo folio"); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("contador no decide: %v", err)
+	}
+	admin := appreconciliation.Actor{ID: "u2", TenantID: "t1", Name: "Admin", Role: "admin"}
+	if _, _, err := svc.DecideNotDuplicate(ctx, admin, "doc-dup", "rechazado", ""); err == nil {
 		t.Fatal("decisión sin motivo debe fallar")
 	}
-	doc, rev, err := svc.DecideNotDuplicate(ctx, contador, "doc-dup", "rechazado", "mismo folio y mismo cargo: sí es duplicado")
+	doc, rev, err := svc.DecideNotDuplicate(ctx, admin, "doc-dup", "rechazado", "mismo folio y mismo cargo: sí es duplicado")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -128,7 +128,7 @@ function hallazgosDe(d) {
   const out = [];
   if (d.extemporaneous) out.push({ code: "EXTEMPORANEO", severity: "advertencia",
     message: "Este comprobante es de otro periodo" + (d.accounting_period_year ? " (pertenece a " + periodo({ period_year: d.accounting_period_year, period_month: d.accounting_period_month }) + ")" : "") + ".",
-    action: "Queda esperando la aprobación del contador." });
+    action: "Queda esperando la aprobación del administrador." });
   if (d.status === "duplicado" || d.duplicate_of) out.push({ code: "DUPLICADO", severity: "error",
     message: "Este comprobante ya estaba subido; es un duplicado y no suma en los totales.",
     action: "Revisa el comprobante original antes de conciliar.", duplicate_of: d.duplicate_of || null });
@@ -230,9 +230,61 @@ function bloqueadoParaConciliar(d) {
 function motivoCortoRevision(d) {
   const txt = String(d.review_reason || "").trim() ||
     String((hallazgosOrdenados(d)[0] || {}).message || "").trim() ||
-    (d.approval_status === "pendiente" ? "Aprobación pendiente del contador." : "");
+    (d.approval_status === "pendiente" ? "Aprobación pendiente del administrador." : "");
   return txt.length > 140 ? txt.slice(0, 137).trimEnd() + "…" : txt;
 }
+/* Memo legible para textos largos en tablas: la celda muestra un resumen
+   corto y el texto completo vive en un modal tipo memo. Nunca se pierde
+   información; solo se deja de deformar la tabla. */
+const memoRegistro = new Map();
+let memoSeq = 0;
+function textoCortoTabla(texto, max = 96) {
+  const limpio = String(texto || "").replace(/\s+/g, " ").trim();
+  if (!limpio) return "—";
+  if (limpio.length <= max) return limpio;
+  const corte = limpio.slice(0, max - 1);
+  const ultimoEspacio = corte.lastIndexOf(" ");
+  return (ultimoEspacio > 48 ? corte.slice(0, ultimoEspacio) : corte).trimEnd() + "…";
+}
+function memoCeldaHtml({ titulo, subtitulo, secciones, etiqueta = "Ver motivo", resumen, forzarBoton = false }) {
+  const limpias = (secciones || [])
+    .map(([nombre, texto]) => [String(nombre || "Detalle"), String(texto || "").trim()])
+    .filter(([, texto]) => texto);
+  const completo = limpias.map(([, texto]) => texto).join("\n\n");
+  const corto = resumen || textoCortoTabla(limpias[0]?.[1] || "");
+  if (!completo) return esc(corto || "—");
+  const necesitaBoton = forzarBoton || limpias.length > 1 || completo.replace(/\s+/g, " ").trim() !== corto;
+  if (!necesitaBoton) return `<span class="memo-resumen">${esc(corto)}</span>`;
+  const clave = "memo-" + (++memoSeq);
+  memoRegistro.set(clave, { titulo: titulo || "Motivo", subtitulo: subtitulo || "", secciones: limpias });
+  if (memoRegistro.size > 500) memoRegistro.delete(memoRegistro.keys().next().value);
+  return `<span class="memo-resumen">${esc(corto)}</span><br><button class="btn btn--ghost btn--sm memo-btn" type="button" data-memo="${clave}" aria-haspopup="dialog">${esc(etiqueta)}</button>`;
+}
+function abrirMemoModal(item, trigger) {
+  if (!item) return;
+  const dlg = document.createElement("dialog");
+  dlg.className = "memo-dialog";
+  dlg.setAttribute("aria-labelledby", "memo-titulo");
+  dlg.innerHTML = `<div class="dialog-box">
+    <h2 id="memo-titulo">${esc(item.titulo)}</h2>
+    ${item.subtitulo ? `<p class="muted small">${esc(item.subtitulo)}</p>` : ""}
+    <div class="memo-hoja">${item.secciones.map(([nombre, texto]) => `
+      <section class="memo-seccion"><h3>${esc(nombre)}</h3><p>${esc(texto)}</p></section>`).join("")}</div>
+    <div class="dialog-actions"><button class="btn btn--primary" type="button" data-memo-cerrar>Cerrar</button></div>
+  </div>`;
+  document.body.appendChild(dlg);
+  const cerrar = () => { if (dlg.open) dlg.close(); };
+  dlg.querySelector("[data-memo-cerrar]").addEventListener("click", cerrar);
+  dlg.addEventListener("click", (e) => { if (e.target === dlg) cerrar(); });
+  dlg.addEventListener("close", () => { dlg.remove(); if (trigger && trigger.isConnected) trigger.focus(); });
+  dlg.showModal();
+  dlg.querySelector("[data-memo-cerrar]").focus();
+}
+document.addEventListener("click", (e) => {
+  const b = e.target.closest ? e.target.closest("[data-memo]") : null;
+  if (b) abrirMemoModal(memoRegistro.get(String(b.dataset.memo)), b);
+});
+
 /* Registro para el modal: la fila solo lleva el botón; el comentario
    completo vive en el modal. Clave por id, se refresca en cada render. */
 const hallazgosRegistro = new Map();
@@ -244,35 +296,35 @@ function hallazgosBotonHtml(d, originalNombre, etiqueta) {
   return `<button class="btn btn--ghost btn--sm hallazgos-btn" type="button" data-hallazgos="${esc(d.id)}" aria-haspopup="dialog" aria-label="Ver ${n} hallazgo(s) de ${esc(d.file_name || d.issuer_name || "este comprobante")}">${etiqueta ? esc(etiqueta) + (n ? ` (${n})` : "") : (n ? `Ver hallazgos (${n})` : "Ver qué revisar")}</button>`;
 }
 /* "No es duplicado" (falso positivo): el API decide; aquí solo se pide con
-   motivo y contador/admin decide (nunca quien solicitó). Pendiente o
+   motivo y solo el administrador decide (nunca quien solicitó). Pendiente o
    rechazado sigue duplicado sin sumar; aprobado regresa sumando. */
 function noDuplicadoHtml(d) {
   const rev = d.duplicate_review || null;
   const yo = String((store.user || {}).id || "");
   if (rev && rev.status === "aprobado" && !esDuplicadoDefinido(d)) {
     return `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--info">
-      <p><strong>No es duplicado (aprobado por ${esc(rev.decided_by_name || "contador/admin")}):</strong> ya regresó a la tabla principal y suma en los totales. Motivo: ${esc(rev.reason || "")}</p></div></div>`;
+      <p><strong>No es duplicado (aprobado por ${esc(rev.decided_by_name || "administrador")}):</strong> ya regresó a la tabla principal y suma en los totales. Motivo: ${esc(rev.reason || "")}</p></div></div>`;
   }
   if (!esDuplicadoDefinido(d)) return "";
   if (rev && rev.status === "pendiente") {
     const mia = rev.requested_by && String(rev.requested_by) === yo;
-    const decide = canCloseExport() && !mia
+    const decide = isAdmin() && !mia
       ? `<form data-nodup-form="decidir" data-doc-id="${esc(d.id)}">
           <div class="field"><label>Motivo de tu decisión (obligatorio)</label>
           <input name="reason" required placeholder="Qué revisaste contra el original"></div>
           <p class="form-error" role="alert" hidden></p>
           <div class="actions"><button class="btn btn--primary btn--sm" type="submit" data-decision="aprobado">Aprobar: no es duplicado</button>
           <button class="btn btn--danger btn--sm" type="submit" data-decision="rechazado">Rechazar: sí es duplicado</button></div></form>`
-      : `<p class="small">${mia ? "Tú pediste esta revisión: la decide otra persona contador o administrador, nadie aprueba lo suyo." : "Espera la decisión de contador o administrador."}</p>`;
+      : `<p class="small">${mia ? "Tú pediste esta revisión: la decide otro administrador, nadie aprueba lo suyo." : "Espera la decisión del administrador."}</p>`;
     return `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--warn">
       <p><strong>Solicitud “no es duplicado” pendiente</strong> (pedida por ${esc(rev.requested_by_name || "—")}): sigue fuera de los totales hasta que se decida.</p>
       <p class="small">Motivo de la solicitud: ${esc(rev.reason || "")}</p>${decide}</div></div>`;
   }
   const rechazada = rev && rev.status === "rechazado"
-    ? `<p class="small">La solicitud anterior fue rechazada por ${esc(rev.decided_by_name || "contador/admin")}: ${esc(rev.decision_reason || "")} Sigue duplicado; solo vuelve a pedirlo si tienes evidencia nueva.</p>` : "";
+    ? `<p class="small">La solicitud anterior fue rechazada por ${esc(rev.decided_by_name || "administrador")}: ${esc(rev.decision_reason || "")} Sigue duplicado; solo vuelve a pedirlo si tienes evidencia nueva.</p>` : "";
   const puedePedir = canCapture() || role() === "aprobador";
   return `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--info">
-    <p><strong>¿No es duplicado?</strong> Dos compras legítimas iguales (mismo proveedor, día y total) pueden caer aquí por parecido. Márcalo con el motivo y otra persona contador/admin lo decide: si se aprueba, regresa a la tabla principal sumando; mientras tanto no suma.</p>
+    <p><strong>¿No es duplicado?</strong> Dos compras legítimas iguales (mismo proveedor, día y total) pueden caer aquí por parecido. Márcalo con el motivo y solo el administrador lo decide: si se aprueba, regresa a la tabla principal sumando; mientras tanto no suma.</p>
     ${rechazada}
     ${puedePedir ? `<form data-nodup-form="solicitar" data-doc-id="${esc(d.id)}">
       <div class="field"><label>Motivo (obligatorio)</label>
@@ -297,7 +349,7 @@ document.addEventListener("submit", async (e) => {
     await api("/api/documents/" + encodeURIComponent(docId) + "/not-duplicate" + (decidir ? "/approval" : ""),
       { method: "POST", body: decidir ? { decision, reason } : { reason } });
     toast(decidir ? (decision === "aprobado" ? "Aprobado: ya no es duplicado y suma en la tabla principal." : "Rechazado: sigue duplicado, fuera de totales.")
-      : "Solicitud guardada: espera la decisión de contador o administrador.");
+      : "Solicitud guardada: espera la decisión del administrador.");
     document.querySelectorAll("dialog[open]").forEach((dlg) => dlg.close());
     if (document.querySelector("#doc-detalle")) viewDocuments();
   } catch (err) {
@@ -364,7 +416,11 @@ const isAdmin = () => role() === "admin" || role() === "administrador";
 const canCloseExport = () => isAdmin() || role() === "contador";
 const canReconcile = () => isAdmin() || role() === "contador";
 const canCapture = () => ["admin", "administrador", "contador", "operador", "digitalizador"].includes(role());
-const canApprove = () => ["admin", "administrador", "contador", "aprobador"].includes(role());
+/* Decidir aprobaciones (gasto, no duplicado, reverso, bandeja) es solo
+   del administrador; contador/aprobador no deciden. La revisión de
+   muestra (spot-check) sí conserva sus roles. El backend bloquea igual. */
+const canApprove = () => isAdmin();
+const canSpotCheck = () => ["admin", "administrador", "contador", "aprobador"].includes(role());
 const roleLabel = () => ({ admin: "Administrador", administrador: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", solo_lectura: "Solo lectura" }[role()] || role() || "—");
 
 let toastTimer = null;
@@ -420,8 +476,8 @@ function motivoDialog({ titulo, texto, okLabel, placeholder, onSubmit }) {
 }
 
 /* ---------- Reverso de comprobante (Detalle) ----------
-   Solo contador/admin, motivo obligatorio, aprobación de OTRA persona en
-   Cierre de conciliación (lista de reversos). El front solo muestra/oculta;
+   Solo contador/admin, motivo obligatorio, aprobación del administrador en
+   Aprobaciones pendientes o en Cierre de conciliación. El front solo muestra/oculta;
    la API decide y su rechazo se ve en el modal. */
 function reversalState(d) {
   const r = d.reversal || d.period_adjustment || {};
@@ -438,7 +494,7 @@ function reversalHtml(d) {
   if (r.status === "pendiente")
     return `<div class="hallazgos" role="status" style="margin-top:1.2rem"><div class="hallazgo hallazgo--warn">
       <p><strong>Reverso en espera de aprobación</strong>${r.requestedBy ? " (solicitado por " + esc(r.requestedBy) + ")" : ""}. Motivo: ${esc(r.reason || "—")}</p>
-      <p class="small">Lo decide otra persona contador/admin en «Cierre de conciliación», en la lista de reversos. Nadie aprueba su propio reverso.</p>
+      <p class="small">Lo decide solo el administrador en «Aprobaciones pendientes» (o en la lista de reversos de Cierre). Nadie aprueba su propio reverso.</p>
     </div></div>`;
   if (r.status === "aprobado")
     return `<p class="form-ok" style="margin-top:1.2rem">Reverso aprobado${r.decidedBy ? " por " + esc(r.decidedBy) : ""}. Motivo: ${esc(r.reason || "—")}</p>`;
@@ -446,7 +502,7 @@ function reversalHtml(d) {
     return `<p class="form-error" style="margin-top:1.2rem">Reverso rechazado${r.decidedBy ? " por " + esc(r.decidedBy) : ""}. Motivo: ${esc(r.decisionReason || r.reason || "—")} Solo vuelve a pedirlo si tienes evidencia nueva.</p>`;
   if (!canReconcile() || d.status === "duplicado") return "";
   return `<p style="margin-top:1.2rem"><button class="btn btn--danger" type="button" id="doc-reverso">Crear reverso</button>
-    <span class="muted small">Deshace el efecto de este comprobante sin borrarlo ni tocar el original. Requiere motivo y aprobación de otra persona contador/admin.</span></p>`;
+    <span class="muted small">Deshace el efecto de este comprobante sin borrarlo ni tocar el original. Requiere motivo y aprobación del administrador.</span></p>`;
 }
 function bindReversal(d) {
   const btn = $("#doc-reverso");
@@ -470,13 +526,13 @@ function bindReversal(d) {
     const etiqueta = abierto.label || periodo(abierto);
     const reason = await motivoDialog({
       titulo: "Crear reverso",
-      texto: `Vas a solicitar el reverso de ${d.issuer_name || "este comprobante"} por ${money(d.total_cents)}. Se registrará en ${etiqueta}, el periodo abierto. No se borra nada: queda registrado y otra persona contador/admin debe aprobarlo en Cierre de conciliación.`,
+      texto: `Vas a solicitar el reverso de ${d.issuer_name || "este comprobante"} por ${money(d.total_cents)}. Se registrará en ${etiqueta}, el periodo abierto. No se borra nada: queda registrado y el administrador debe aprobarlo en Aprobaciones pendientes.`,
       okLabel: "Solicitar reverso",
       placeholder: "Ej. Se concilió contra el movimiento equivocado; se revierte para reemparejar.",
       onSubmit: (r) => api("/api/documents/" + encodeURIComponent(d.id) + "/reversal", { method: "POST", body: { target_year: Number(abierto.period_year), target_month: Number(abierto.period_month), reason: r } }),
     });
     if (reason == null) return;
-    toast("Reverso solicitado en " + etiqueta + ". Debe aprobarlo otra persona contador/admin en Cierre de conciliación.");
+    toast("Reverso solicitado en " + etiqueta + ". Debe aprobarlo el administrador en Aprobaciones pendientes.");
     viewDocuments();
   });
 }
@@ -634,6 +690,27 @@ async function downloadExport(batchId, format, type) {
   toast("Archivo descargado: " + name);
 }
 const asList = (d) => Array.isArray(d) ? d : (d && (d.items || d.data || d.results)) || [];
+/* Paginación de servidor: cada tabla pide solo su página (10/25/50/100). */
+const pagers = {};
+function pagerState(key) { return pagers[key] || (pagers[key] = { page: 1, page_size: 25, total: 0, total_pages: 1, q: "" }); }
+function pageParams(key, params) { const pg = pagerState(key); params.set("page", pg.page); params.set("page_size", pg.page_size); if (pg.q) params.set("q", pg.q); return params; }
+function pagerMeta(key, resp) { const pg = pagerState(key); pg.page = Number(resp.page || pg.page); pg.page_size = Number(resp.page_size || pg.page_size); pg.total = Number(resp.total ?? asList(resp).length); pg.total_pages = Number(resp.total_pages || 1); return pg; }
+function pagerHtml(key) { const pg = pagerState(key); const from = pg.total ? (pg.page - 1) * pg.page_size + 1 : 0; const to = Math.min(pg.total, pg.page * pg.page_size);
+  return `<div class="toolbar" data-pager="${key}" style="align-items:center;margin-top:.75rem">
+    <span class="muted small">${from}–${to} de ${pg.total} · Página ${pg.page} de ${pg.total_pages}</span>
+    <button class="btn btn--ghost btn--sm" type="button" data-pager-first="${key}" ${pg.page <= 1 ? "disabled" : ""}>Primero</button>
+    <button class="btn btn--ghost btn--sm" type="button" data-pager-prev="${key}" ${pg.page <= 1 ? "disabled" : ""}>Anterior</button>
+    <button class="btn btn--ghost btn--sm" type="button" data-pager-next="${key}" ${pg.page >= pg.total_pages ? "disabled" : ""}>Siguiente</button>
+    <button class="btn btn--ghost btn--sm" type="button" data-pager-last="${key}" ${pg.page >= pg.total_pages ? "disabled" : ""}>Último</button>
+    <label class="small">Por página <select data-pager-size="${key}">${[10,25,50,100].map(n=>`<option value="${n}" ${pg.page_size===n?"selected":""}>${n}</option>`).join("")}</select></label></div>`; }
+function bindPager(key, rerender) {
+  const first = document.querySelector(`[data-pager-first="${key}"]`), prev = document.querySelector(`[data-pager-prev="${key}"]`), next = document.querySelector(`[data-pager-next="${key}"]`), last = document.querySelector(`[data-pager-last="${key}"]`), size = document.querySelector(`[data-pager-size="${key}"]`);
+  if (first) first.addEventListener("click", () => { const pg=pagerState(key); if (pg.page>1){pg.page=1; rerender();} });
+  if (prev) prev.addEventListener("click", () => { const pg=pagerState(key); if (pg.page>1){pg.page--; rerender();} });
+  if (next) next.addEventListener("click", () => { const pg=pagerState(key); if (pg.page<pg.total_pages){pg.page++; rerender();} });
+  if (last) last.addEventListener("click", () => { const pg=pagerState(key); if (pg.page<pg.total_pages){pg.page=pg.total_pages; rerender();} });
+  if (size) size.addEventListener("change", () => { const pg=pagerState(key); pg.page_size=Number(size.value); pg.page=1; rerender(); });
+}
 
 /* ---------- Vistas: estados comunes ---------- */
 const vistaEl = () => $("#vista");
@@ -650,7 +727,7 @@ function emptyState(title, text, actionHtml) {
   return `<div class="empty"><h2>${esc(title)}</h2><p>${esc(text)}</p>${actionHtml || ""}</div>`;
 }
 async function loadBatches(force) {
-  if (!state.batches.length || force) state.batches = asList(await api("/api/batches"));
+  if (!state.batches.length || force) state.batches = asList(await api("/api/batches?page=1&page_size=100&sort=fecha&dir=desc"));
   if (store.batchId && !state.batches.some((b) => String(b.id) === String(store.batchId))) store.batchId = "";
   if (!store.batchId && state.batches.length) {
     const open = state.batches.find((b) => b.status !== "cerrado") || state.batches[0];
@@ -659,7 +736,7 @@ async function loadBatches(force) {
   return state.batches;
 }
 async function loadSources(force) {
-  if (!state.sources.length || force) state.sources = asList(await api("/api/funding-sources"));
+  if (!state.sources.length || force) state.sources = asList(await api("/api/funding-sources?page=1&page_size=100&sort=nombre&dir=asc"));
   return state.sources;
 }
 /* Origen del dinero: el front solo pinta el saldo vivo que manda el
@@ -826,7 +903,16 @@ function setupAuth() {
       authError("#login-error", "");
       $("#login-submit").focus();
     });
-    box.replaceChildren(p, btn);
+    const btnOperador = document.createElement("button");
+    btnOperador.className = "btn btn--ghost btn--sm"; btnOperador.type = "button";
+    btnOperador.textContent = "Entrar como digitalizador demo";
+    btnOperador.addEventListener("click", () => {
+      $("#login-email").value = cfg.demo_operator_email || "";
+      $("#login-password").value = cfg.demo_operator_password || "";
+      authError("#login-error", "");
+      $("#login-submit").focus();
+    });
+    box.replaceChildren(p, btn, btnOperador);
     box.hidden = false;
   }).catch(() => { /* sin config, demo oculta */ });
   $("#form-login").addEventListener("submit", async (ev) => {
@@ -878,9 +964,12 @@ const NAV = [
   ] },
   { group: "Administración", items: [
     { id: "fuentes", label: "Fuentes de fondos", icon: "◎" },
+    { id: "aprobaciones", label: "Aprobaciones pendientes", icon: "◐", adminOnly: true },
+    { id: "perfil", label: "Mi perfil", icon: "◍" },
     { id: "usuarios", label: "Usuarios", icon: "☺", adminOnly: true },
     { id: "sesiones", label: "Sesiones", icon: "⬢" },
     { id: "auditoria", label: "Auditoría", icon: "☰", contadorOnly: true },
+    { id: "seguridad", label: "Eventos de seguridad", icon: "⚠", contadorOnly: true },
   ] },
 ];
 const TITLES = {
@@ -892,9 +981,12 @@ const TITLES = {
   conciliacion: ["Conciliación", "Empareja comprobantes con movimientos y deja la diferencia explicada."],
   cierres: ["Cierre de conciliación", "Cierra el proceso de conciliación del mes en orden, arrastra saldos de control y corrige errores con reverso trazable. No es contabilidad general: la entrega limpia va al contador o sistema contable externo."],
   fuentes: ["Fuentes de fondos", "Bancos, tarjetas y caja chica de donde sale el dinero."],
-  usuarios: ["Usuarios", "Quién puede entrar y con qué rol."],
+  aprobaciones: ["Aprobaciones pendientes", "Solo el administrador decide: extemporáneos, sin fondos, no duplicado y reversos, con motivo y auditoría. Nadie aprueba lo suyo."],
+  perfil: ["Mi perfil", "Tu nombre en el sistema. El correo y el rol los administra el administrador."],
+  usuarios: ["Usuarios", "Quién puede entrar y con qué rol. Editar, desactivar y reactivar sin borrar historial."],
   sesiones: ["Sesiones", "Dispositivos con sesión abierta en tu cuenta."],
   auditoria: ["Auditoría", "Qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
+  seguridad: ["Eventos de seguridad", "Intentos rechazados o patrones sospechosos detectados por la API."],
 };
 function visibleNavItems() {
   return NAV.flatMap((g) => g.items).filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
@@ -925,7 +1017,7 @@ function renderNav() {
   });
 }
 function go(view, opts = {}) {
-  if ((view === "usuarios" && !isAdmin()) || (view === "auditoria" && !canCloseExport())) view = "panel";
+  if (((view === "usuarios" || view === "aprobaciones") && !isAdmin()) || ((view === "auditoria" || view === "seguridad") && !canCloseExport())) view = "panel";
   if (opts.resetDocuments) resetDocumentContext();
   else if (view !== "comprobantes") clearDocumentDetail();
   state.view = view;
@@ -936,7 +1028,7 @@ function go(view, opts = {}) {
   if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
   ({ panel: viewDashboard, tablero: viewTablero, lotes: viewBatches, comprobantes: viewDocuments,
      movimientos: viewTransactions, conciliacion: viewReconciliation, cierres: viewPeriods, fuentes: viewSources,
-     usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit }[view] || viewDashboard)();
+     aprobaciones: viewApprovals, perfil: viewProfile, usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit, seguridad: viewSecurityAudit }[view] || viewDashboard)();
 }
 
 /* ---------- Panel ---------- */
@@ -962,7 +1054,7 @@ async function viewDashboard() {
           <p class="metric__value">${esc(d.requiere_revision ?? 0)}</p><p class="metric__note">Datos por corregir antes de conciliar</p></article>
         <article class="metric metric--click ${Number(d.duplicados) ? "metric--bad" : ""}" data-detail="comprobantes:duplicado" tabindex="0" role="button" aria-label="Ver comprobantes duplicados"><p class="metric__label">Duplicados</p>
           <p class="metric__value">${esc(d.duplicados ?? 0)}</p><p class="metric__note">Repetidos que no suman; míralos aparte</p></article>
-        <article class="metric metric--click ${Number(d.aprobacion_pendiente) ? "metric--warn" : ""}" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver aprobaciones pendientes"><p class="metric__label">Aprobación pendiente</p>
+        <article class="metric metric--click ${Number(d.aprobacion_pendiente) ? "metric--warn" : ""}" data-detail="${isAdmin() ? "aprobaciones" : "comprobantes"}" tabindex="0" role="button" aria-label="Ver aprobaciones pendientes"><p class="metric__label">Aprobación pendiente</p>
           <p class="metric__value">${esc(d.aprobacion_pendiente ?? 0)}</p><p class="metric__note">${Number(d.falta_complemento) ? esc(d.falta_complemento) + " CFDI PPD sin complemento de pago" : "Sin complementos PPD faltantes"}</p></article>
         <article class="metric metric--click" data-detail="lotes" tabindex="0" role="button" aria-label="Ver lotes"><p class="metric__label">Lotes abiertos</p>
           <p class="metric__value">${esc(d.lotes_abiertos ?? 0)}</p><p class="metric__note">Periodos aún sin cerrar</p></article>
@@ -1096,7 +1188,9 @@ async function viewTablero() {
 async function viewBatches() {
   loading("Cargando lotes…");
   try {
-    const [batches, sources] = await Promise.all([loadBatches(true), loadSources()]);
+    const [, sources] = await Promise.all([loadBatches(true), loadSources()]);
+    const batchesResp = await api("/api/batches?" + pageParams("lotes", new URLSearchParams({sort:"fecha",dir:"desc"})));
+    const batches = asList(batchesResp); pagerMeta("lotes", batchesResp);
     const now = new Date();
     const detail = state.batchDetailId ? batches.find((b) => String(b.id) === String(state.batchDetailId)) : null;
     vistaEl().innerHTML = `
@@ -1122,7 +1216,7 @@ async function viewBatches() {
         </div>
         <p class="form-error" id="lote-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Crear lote</button></form></section>` : ""}
-      <section class="card"><h2>Lotes</h2>
+      <section class="card"><h2>Lotes (${pagerState("lotes").total})</h2>
         ${batches.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Folio</th><th scope="col">Periodo</th><th scope="col">Fuente</th>
           <th scope="col">Estado</th><th scope="col" class="num">Comprobantes</th><th scope="col" class="num">Banco</th>
@@ -1140,7 +1234,7 @@ async function viewBatches() {
               <button class="btn btn--ghost btn--sm" type="button" data-batch-use="${esc(b.id)}">Trabajar en este lote</button>
             </td></tr>`).join("")}</tbody></table></div>`
         : emptyState("Aún no hay lotes", canCloseExport() ? "Crea arriba el lote de este mes para agrupar comprobantes y movimientos." : "Pide al contador o administrador que cree el lote de este mes.")}
-      </section>
+      ${pagerHtml("lotes")}</section>
       <div id="lote-detalle">${detail ? batchDetailHtml(detail) : ""}</div>`;
     const form = $("#form-lote");
     if (form) form.addEventListener("submit", async (ev) => {
@@ -1174,6 +1268,7 @@ async function viewBatches() {
     $$("[data-batch-use]").forEach((b) => b.addEventListener("click", () => {
       store.batchId = b.dataset.batchUse; toast("Lote de trabajo actualizado. Sube comprobantes o importa movimientos de este lote."); go("comprobantes");
     }));
+    bindPager("lotes", viewBatches);
     if (detail) bindBatchDetail(detail);
   } catch (err) { errorBox(err, "lotes"); }
 }
@@ -1325,35 +1420,29 @@ async function viewDocuments() {
     if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
     const loteActual = state.batches.find((b) => String(b.id) === String(store.batchId)) || {};
     if (docFilters.status === "duplicado") { docFilters.dupView = true; docFilters.status = ""; }
-    const params = new URLSearchParams({ batch_id: store.batchId, include_summary: "1" });
+    const params = new URLSearchParams({ batch_id: store.batchId, include_summary: "1", sort: docFilters.sort, dir: docFilters.dir > 0 ? "asc" : "desc" });
     if (docFilters.q) params.set("q", docFilters.q);
-    /* Se trae el lote completo (con búsqueda) y el estado se filtra en
-       presentación: así el conteo de duplicados y la marca en el original
-       no desaparecen al filtrar por estado. Quién es duplicado lo decide
-       el backend (status/duplicate_of/duplicate_count). */
+    if (docFilters.dupView) { params.set("duplicates", "only"); if (docFilters.dupOf) params.set("duplicate_of", docFilters.dupOf); }
+    else { params.set("duplicates", "exclude"); if (docFilters.status) params.set("status", docFilters.status); }
+    pageParams("comprobantes", params); params.delete("q"); if (docFilters.q) params.set("q", docFilters.q);
     const docsResp = await api("/api/documents?" + params);
     const docsRaw = asList(docsResp.documents || docsResp);
     const docsSummary = docsResp.summary || {};
+    pagerMeta("comprobantes", docsResp);
     if (state.docDetailId && (
       (state.docDetailTenantKey && state.docDetailTenantKey !== tenantKey()) ||
       (state.docDetailBatchId && String(state.docDetailBatchId) !== String(store.batchId)) ||
       (!docsRaw.some((d) => String(d.id) === String(state.docDetailId)) &&
         (!state.docDetailDocBatchId || String(state.docDetailDocBatchId) === String(store.batchId)))
     )) clearDocumentDetail();
-    const sortKey = { escaneo: (d) => d.created_at || "", emisor: (d) => (d.issuer_name || "").toLowerCase(), fecha: (d) => d.issued_at || "", folio: (d) => d.folio || d.uuid || "", estado: (d) => d.status || "", total: (d) => Number(d.total_cents || 0) }[docFilters.sort];
-    if (sortKey && docFilters.sort !== "escaneo") docsRaw.sort((a, b) => (sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0) * docFilters.dir);
-    if (docFilters.sort === "escaneo" && docFilters.dir < 0) docsRaw.reverse();
     const sortHead = (key, label, cls = "") => `<th scope="col" class="${cls}"><button type="button" class="sort-btn" data-sort="${key}" aria-label="Ordenar por ${label}">${label}${docFilters.sort === key ? (docFilters.dir > 0 ? " ↑" : " ↓") : ""}</button></th>`;
-    const duplicados = docsRaw.filter(esDuplicadoDefinido);
-    const originales = docsRaw.filter((d) => !esDuplicadoDefinido(d));
-    const docs = docFilters.status ? originales.filter((d) => d.status === docFilters.status) : originales;
-    const duplicadosVista = docFilters.dupOf
-      ? duplicados.filter((d) => String(d.duplicate_of || "") === String(docFilters.dupOf))
-      : duplicados;
+    const docs = docFilters.dupView ? [] : docsRaw;
+    const duplicadosVista = docFilters.dupView ? docsRaw : [];
     const docById = new Map(docsRaw.map((d) => [String(d.id), d]));
-    const conteoDup = duplicados.length;
-    const conteoExt = originales.filter((d) => esExtemporaneo(d)).length;
-    const conteoPeriodo = originales.length - conteoExt;
+    const conteoDup = Number(docsSummary.duplicados || 0);
+    const conteoExt = Number(docsSummary.extemporaneos || 0);
+    const conteoPeriodo = Number(docsSummary.del_periodo || 0);
+    const conteoOriginales = Number(docsSummary.originales || 0);
     const totalSinDup = docFilters.status
       ? Number((docsSummary.total_por_estado_cents || {})[docFilters.status] || 0)
       : Number(docsSummary.total_sin_duplicados_cents || 0);
@@ -1407,11 +1496,11 @@ async function viewDocuments() {
 
       <section class="card">
         <div class="dup-toggle" role="group" aria-label="Ver originales o duplicados">
-          <button class="btn ${docFilters.dupView ? "btn--ghost" : "btn--primary"}" type="button" id="docs-ver-originales" aria-pressed="${!docFilters.dupView}">Originales (${originales.length})</button>
+          <button class="btn ${docFilters.dupView ? "btn--ghost" : "btn--primary"}" type="button" id="docs-ver-originales" aria-pressed="${!docFilters.dupView}">Originales (${conteoOriginales})</button>
           <button class="btn ${docFilters.dupView ? "btn--primary" : "btn--ghost"}" type="button" id="docs-ver-duplicados" aria-pressed="${docFilters.dupView}">Ver duplicados (${conteoDup})</button>
         </div>
-        ${docFilters.dupView ? `<h2>Duplicados del lote (${duplicadosVista.length}${docFilters.dupOf ? " de un comprobante" : ""})</h2>
-        <p class="muted small">Estos comprobantes ya existían: <strong>no suman en los totales</strong> y no se borraron; quedan guardados con su original para auditoría y para la entrega al contador como excluidos. Ojo: dos compras legítimas iguales el mismo día, mismo proveedor y total, pueden caer aquí por parecido; revísalas contra el original: con «No es duplicado» las marcas con motivo y otra persona contador/admin decide si regresan sumando. ${docFilters.dupOf ? `Estás viendo solo los duplicados de <strong>${esc(originalDeDup(duplicadosVista[0] || {})?.issuer_name || originalDeDup(duplicadosVista[0] || {})?.file_name || "un comprobante")}</strong>. <button class="btn btn--ghost btn--sm" type="button" id="docs-dup-todos">Ver todos los duplicados</button>` : ""}</p>
+        ${docFilters.dupView ? `<h2>Duplicados del lote (${pagerState("comprobantes").total}${docFilters.dupOf ? " de un comprobante" : ""})</h2>
+        <p class="muted small">Estos comprobantes ya existían: <strong>no suman en los totales</strong> y no se borraron; quedan guardados con su original para auditoría y para la entrega al contador como excluidos. Ojo: dos compras legítimas iguales el mismo día, mismo proveedor y total, pueden caer aquí por parecido; revísalas contra el original: con «No es duplicado» las marcas con motivo y solo el administrador decide si regresan sumando. ${docFilters.dupOf ? `Estás viendo solo los duplicados de <strong>${esc(originalDeDup(duplicadosVista[0] || {})?.issuer_name || originalDeDup(duplicadosVista[0] || {})?.file_name || "un comprobante")}</strong>. <button class="btn btn--ghost btn--sm" type="button" id="docs-dup-todos">Ver todos los duplicados</button>` : ""}</p>
         ${duplicadosVista.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">#</th><th scope="col">Duplicado</th><th scope="col">Fecha</th><th scope="col">Folio / UUID</th><th scope="col">Original</th><th scope="col">Motivo</th><th scope="col" class="num">Total (no suma)</th><th scope="col">Acciones</th></tr></thead>
           <tbody>${duplicadosVista.map((d, i) => { const o = originalDeDup(d); const f = hallazgoDup(d); return `<tr class="summary-duplicate"><td data-label="#">${i + 1}</td>
@@ -1420,12 +1509,12 @@ async function viewDocuments() {
             <td data-label="Folio / UUID">${esc(d.folio || "—")}${d.uuid ? `<br><span class="muted small">${esc(d.uuid)}</span>` : ""}</td>
             <td data-label="Original">${o ? `<strong>${esc(o.issuer_name || o.file_name || "Comprobante original")}</strong>${o.folio ? `<br><span class="muted small">Folio ${esc(o.folio)}</span>` : ""}` : `<span class="muted small">En otro lote${f.duplicate_batch_folio ? `: <strong>${esc(f.duplicate_batch_folio)}</strong>` : ""}${f.duplicate_period ? ` (${esc(periodoHallazgo(f.duplicate_period))})` : ""}</span>`}
               ${d.duplicate_of ? `<br><button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.duplicate_of)}" aria-label="Ver comprobante original">Ver original</button>` : ""}</td>
-            <td data-label="Motivo">Ya estaba subido; no cuenta en los totales.${d.duplicate_review && d.duplicate_review.status === "pendiente" ? `<br><span class="small"><strong>Solicitud “no es duplicado” pendiente</strong> de ${esc(d.duplicate_review.requested_by_name || "—")}: espera decisión contador/admin.</span>` : d.duplicate_review && d.duplicate_review.status === "rechazado" ? `<br><span class="small">Solicitud “no es duplicado” rechazada: sigue duplicado.</span>` : ""}${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "") ? `<br>${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "")}` : ""}</td>
+            <td data-label="Motivo">Ya estaba subido; no cuenta en los totales.${d.duplicate_review && d.duplicate_review.status === "pendiente" ? `<br><span class="small"><strong>Solicitud “no es duplicado” pendiente</strong> de ${esc(d.duplicate_review.requested_by_name || "—")}: espera la decisión del administrador.</span>` : d.duplicate_review && d.duplicate_review.status === "rechazado" ? `<br><span class="small">Solicitud “no es duplicado” rechazada: sigue duplicado.</span>` : ""}${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "") ? `<br>${hallazgosBotonHtml(d, o ? (o.file_name || o.issuer_name || "") : "")}` : ""}</td>
             <td data-label="Total (no suma)" class="num"><span class="dup-total">${money(d.total_cents)}</span><br><span class="muted small">no suma</span></td>
             <td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-doc="${esc(d.id)}" aria-label="Ver duplicado y su archivo">Ver</button><button class="btn btn--ghost btn--sm" type="button" data-hallazgos="${esc(d.id)}" aria-haspopup="dialog">${d.duplicate_review && d.duplicate_review.status === "pendiente" ? "Decidir no duplicado" : "No es duplicado"}</button></td></tr>`; }).join("")}</tbody></table></div>`
         : emptyState(docFilters.dupOf ? "Este comprobante ya no tiene duplicados en el lote" : "Sin duplicados en este lote", "No hay comprobantes repetidos que mostrar. Los originales están en la tabla principal.", `<button class="btn btn--primary" type="button" id="docs-dup-volver">Volver a originales</button>`)}
-        ` : `<h2>Comprobantes del lote (${docs.length})</h2>
-        ${docsRaw.length ? `<p class="muted small">En esta tabla solo van originales: ${conteoPeriodo} del periodo · ${conteoExt} extemporáneo(s) · <strong>total en lista sin duplicados: ${money(totalSinDup)}</strong>.${conteoDup ? ` Hay ${conteoDup} duplicado(s) fuera de la tabla, que no suman.` : " Sin duplicados en este lote."}</p>` : ""}
+        ` : `<h2>Comprobantes del lote (${pagerState("comprobantes").total})</h2>
+        ${conteoOriginales ? `<p class="muted small">En esta tabla solo van originales: ${conteoPeriodo} del periodo · ${conteoExt} extemporáneo(s) · <strong>total en lista sin duplicados: ${money(totalSinDup)}</strong>.${conteoDup ? ` Hay ${conteoDup} duplicado(s) fuera de la tabla, que no suman.` : " Sin duplicados en este lote."}</p>` : ""}
         ${docs.length ? `<div class="table-wrap"><table>
           <thead><tr>${sortHead("escaneo", "#")}${sortHead("emisor", "Emisor")}${sortHead("fecha", "Fecha")}${sortHead("folio", "Folio / UUID")}${sortHead("estado", "Estado")}${sortHead("total", "Total", "num")}<th scope="col">Acciones</th></tr></thead>
           <tbody>${docs.map((d, i) => { const nd = dupCountDe(d); return `<tr><td data-label="#">${i + 1}</td>
@@ -1443,31 +1532,32 @@ async function viewDocuments() {
             </td></tr>`; }).join("")}</tbody></table></div>`
         : emptyState("Sin comprobantes originales con ese filtro", conteoDup ? `No hay originales con ese filtro, pero sí ${conteoDup} duplicado(s) en el lote: míralos en “Ver duplicados”.` : "Sube CFDI o tickets a este lote, o cambia el filtro de estado y la búsqueda.", (docFilters.status || docFilters.q) ? `<button class="btn btn--primary" type="button" id="docs-quitar-filtro">Quitar filtro y ver todos</button>` : "")}
         `}
-      </section>
+      ${pagerHtml("comprobantes")}</section>
       <div id="doc-detalle"></div>`;
 
-    bindBatchSelector("docs-lote", () => { docFilters.dupOf = ""; viewDocuments(); });
+    bindBatchSelector("docs-lote", () => { docFilters.dupOf = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
+    bindPager("comprobantes", viewDocuments);
     const quitarFiltro = $("#docs-quitar-filtro");
-    if (quitarFiltro) quitarFiltro.addEventListener("click", () => { clearDocumentDetail(); docFilters.status = ""; docFilters.q = ""; docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
+    if (quitarFiltro) quitarFiltro.addEventListener("click", () => { clearDocumentDetail(); docFilters.status = ""; docFilters.q = ""; docFilters.dupView = false; docFilters.dupOf = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
     $$("[data-sort]").forEach((b) => b.addEventListener("click", () => {
       if (docFilters.sort === b.dataset.sort) docFilters.dir *= -1;
       else { docFilters.sort = b.dataset.sort; docFilters.dir = 1; }
-      viewDocuments();
+      pagerState("comprobantes").page = 1; viewDocuments();
     }));
     $("#docs-estado").addEventListener("change", (e) => {
       clearDocumentDetail();
       if (e.target.value === "duplicado") { docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; }
       else { docFilters.dupView = false; docFilters.dupOf = ""; docFilters.status = e.target.value; }
-      viewDocuments();
+      pagerState("comprobantes").page = 1; viewDocuments();
     });
     const verOrig = $("#docs-ver-originales"), verDup = $("#docs-ver-duplicados");
-    if (verOrig) verOrig.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
-    if (verDup) verDup.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; viewDocuments(); });
-    $$("[data-dup-of]").forEach((b) => b.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = b.dataset.dupOf; docFilters.status = ""; viewDocuments(); }));
-    const dupTodos = $("#docs-dup-todos"); if (dupTodos) dupTodos.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupOf = ""; viewDocuments(); });
-    const dupVolver = $("#docs-dup-volver"); if (dupVolver) dupVolver.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; viewDocuments(); });
+    if (verOrig) verOrig.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
+    if (verDup) verDup.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = ""; docFilters.status = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
+    $$("[data-dup-of]").forEach((b) => b.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = true; docFilters.dupOf = b.dataset.dupOf; docFilters.status = ""; pagerState("comprobantes").page = 1; viewDocuments(); }));
+    const dupTodos = $("#docs-dup-todos"); if (dupTodos) dupTodos.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupOf = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
+    const dupVolver = $("#docs-dup-volver"); if (dupVolver) dupVolver.addEventListener("click", () => { clearDocumentDetail(); docFilters.dupView = false; docFilters.dupOf = ""; pagerState("comprobantes").page = 1; viewDocuments(); });
     $("#docs-buscar").addEventListener("keydown", (e) => {
-      if (e.key === "Enter") { clearDocumentDetail(); docFilters.q = e.target.value.trim(); viewDocuments(); }
+      if (e.key === "Enter") { clearDocumentDetail(); docFilters.q = e.target.value.trim(); pagerState("comprobantes").page = 1; viewDocuments(); }
     });
     const upload = $("#form-upload");
     if (upload) upload.addEventListener("submit", async (ev) => {
@@ -1532,7 +1622,7 @@ async function viewDocuments() {
             <td data-label="Motivo">${esc(d.status === "duplicado" ? "No cuenta en los totales." : falta.length ? "Incompleto porque falta: " + falta.join(", ") + "." : d.review_reason ? "Requiere revisión: abre Ver hallazgos." : "Datos completos")}${hallazgosBotonHtml(d, byId.get(String(d.duplicate_of)) ? (byId.get(String(d.duplicate_of)).file_name || "") : "") ? `<br>${hallazgosBotonHtml(d, byId.get(String(d.duplicate_of)) ? (byId.get(String(d.duplicate_of)).file_name || "") : "")}` : ""}</td>
             <td data-label="Total" class="num"><strong>${money(d.total_cents)}</strong></td>
             <td data-label="Acción"><button class="btn btn--ghost btn--sm" type="button" data-summary-doc="${esc(d.id)}">Ver y corregir</button></td></tr>`; }).join("")}
-          ${errors.map((e) => { const dup = /ya se había subido|mismo contenido/i.test(e); return `<tr class="${dup ? "summary-duplicate" : ""}"><td data-label="Archivo"><strong>${dup ? "Archivo duplicado" : "Archivo no guardado"}</strong></td><td data-label="Resultado"><span class="badge ${dup ? "badge--warn" : "badge--bad"}">${dup ? "Duplicado" : "Error"}</span></td><td data-label="Motivo" colspan="3">${esc(e)}</td></tr>`; }).join("")}
+          ${errors.map((e) => { const dup = /ya se había subido|mismo contenido/i.test(e); return `<tr class="${dup ? "summary-duplicate" : ""}"><td data-label="Archivo"><strong>${dup ? "Archivo duplicado" : "Archivo no guardado"}</strong></td><td data-label="Resultado"><span class="badge ${dup ? "badge--warn" : "badge--bad"}">${dup ? "Duplicado" : "Error"}</span></td><td data-label="Motivo" class="cell-memo" colspan="3">${memoCeldaHtml({ titulo: "Motivo del archivo no guardado", secciones: [["Motivo", e]] })}</td></tr>`; }).join("")}
           </tbody></table></div>
           <div class="actions" style="margin-top:1rem"><button class="btn btn--primary" type="button" id="upload-refresh">Ver lista actualizada del lote</button></div>`;
         $$("[data-summary-doc]").forEach((b) => b.addEventListener("click", () => showDocument(b.dataset.summaryDoc)));
@@ -1583,6 +1673,9 @@ async function showDocument(id, keepScroll) {
     const editable = canCapture() && d.status !== "conciliado" && d.status !== "duplicado";
     const hallazgos = hallazgosDe(d);
     const hallazgoPeriodo = esExtemporaneo(d);
+    const gastoPropio = !!d.created_by && String(d.created_by) === String((store.user || {}).id || "");
+    const sinFondos = hallazgos.some((f) => f.code === "SIN_FONDOS_FUENTE");
+    const puedeDecidirGasto = isAdmin() && !gastoPropio;
     const dupOf = d.duplicate_of || (hallazgos.find((f) => f.duplicate_of) || {}).duplicate_of || null;
     const motivoYaEnHallazgo = !!(d.review_reason && (hallazgos.some((f) => f.message && (String(f.message).includes(d.review_reason) || d.review_reason.includes(String(f.message)))) || (esDuplicadoDefinido(d) && /duplicado|mismo comprobante|ya (estaba|existe|registrado)/i.test(d.review_reason))));
     const lotePeriodoTxt = [d.batch_folio, (d.batch_period_year ? periodo({ period_year: d.batch_period_year, period_month: d.batch_period_month }) : "")].filter(Boolean).join(" · ") || "—";
@@ -1630,22 +1723,23 @@ async function showDocument(id, keepScroll) {
             <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
             <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
-            <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canApprove() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Datos correctos</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Datos incorrectos</button>` : ""}</dd>
+            <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canSpotCheck() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Datos correctos</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Datos incorrectos</button>` : ""}</dd>
             <dt>Lectura del documento</dt><dd>${esc(d.extraction_status || "—")}</dd>
             <dt>Archivo</dt><dd>${esc(d.file_name || "—")}</dd>
             <dt>Huella del archivo (SHA-256)</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
             </dl>
           </details>
-          ${d.approval_status === "pendiente" && !canApprove() ? `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--warn">
+          ${d.approval_status === "pendiente" && !puedeDecidirGasto ? `<div class="hallazgos" role="status"><div class="hallazgo hallazgo--warn">
             <span class="badge badge--warn">Esperando aprobación</span>
-            <p>${hallazgoPeriodo ? "Este comprobante es de otro periodo y " : "Este comprobante "}queda esperando al contador para su aprobación. No tienes que hacer nada más por ahora.</p>
+            <p>${gastoPropio ? "Lo capturaste tú: nadie aprueba lo suyo. Lo decide otro administrador." : hallazgoPeriodo ? "Este comprobante es de otro periodo y queda esperando al administrador para su aprobación." : "Este comprobante queda esperando al administrador para su aprobación."} No tienes que hacer nada más por ahora.</p>
           </div></div>` : ""}
-          ${canApprove() && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
+          ${puedeDecidirGasto && d.approval_status === "pendiente" ? `<form id="form-approval" style="margin-top:1.2rem">
             <h3>Aprobación del gasto</h3>
-            <p class="muted small">${hallazgoPeriodo ? "Este comprobante es de otro periodo (extemporáneo). Para aprobarlo o rechazarlo escribe el motivo: es obligatorio y quedará registrado." : "Supera el límite de la empresa. No puedes aprobar un gasto que tú capturaste."}</p>
-            <div class="field"><label for="ap-reason">Motivo (${hallazgoPeriodo ? "obligatorio al aprobar o rechazar" : "obligatorio si rechazas"})</label><input id="ap-reason" name="reason" placeholder="Motivo de aprobación o rechazo"></div>
+            <p class="muted small">${hallazgoPeriodo ? "Este comprobante es de otro periodo (extemporáneo)." : "Este gasto espera tu decisión como administrador."} Escribe el motivo: es obligatorio al aprobar y al rechazar, y queda en auditoría. No puedes aprobar un gasto que tú capturaste.</p>
+            <div class="field"><label for="ap-reason">Motivo (obligatorio)</label><input id="ap-reason" name="reason" required placeholder="Motivo de aprobación o rechazo"></div>
+            ${sinFondos ? `<p class="form-error">Sin fondos suficientes en el origen: no se puede aprobar hasta resolverlo. Sí puedes rechazarlo con motivo.</p>` : ""}
             <p class="form-error" id="ap-error" role="alert" hidden></p>
-            <div class="actions"><button class="btn btn--primary" type="submit" data-decision="aprobado">Aprobar</button>
+            <div class="actions"><button class="btn btn--primary" type="submit" data-decision="aprobado" ${sinFondos ? "disabled title=\"Sin fondos suficientes\"" : ""}>Aprobar</button>
             <button class="btn btn--danger" type="submit" data-decision="rechazado">Rechazar</button></div></form>` : ""}
           ${reversalHtml(d)}
           ${editable ? `<form id="form-doc-edit" style="margin-top:1.2rem">
@@ -1730,7 +1824,7 @@ async function showDocument(id, keepScroll) {
       const decision = ev.submitter?.dataset.decision || "aprobado";
       const f = formData(approvalForm), errEl = $("#ap-error"); errEl.hidden = true;
       try {
-        if ((decision === "rechazado" || hallazgoPeriodo) && !f.reason.trim()) throw new Error(hallazgoPeriodo && decision !== "rechazado" ? "Escribe el motivo: en un comprobante de otro periodo es obligatorio también al aprobar." : "Escribe el motivo del rechazo.");
+        if (!f.reason.trim()) throw new Error("Escribe el motivo: es obligatorio al aprobar y al rechazar, y queda en auditoría.");
         await api("/api/documents/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason: f.reason.trim() } });
         toast(decision === "aprobado" ? "Gasto aprobado." : "Gasto rechazado.");
         viewDocuments();
@@ -1822,6 +1916,115 @@ async function loadOriginal(id, doc) {
   }
 }
 
+
+/* ---------- Estado de cuenta original: comparar lado a lado ---------- */
+let statementUrl = null;
+function statementComparisonHtml(st, linked) {
+  const cero = (linked || []).filter((t) => Number(t.amount_cents) === 0).length;
+  const diff = st.balance_difference_cents;
+  const cuadra = diff != null && Number(diff) === 0;
+  const linkedOk = Number(st.linked_count || 0) + Number(st.duplicates_count || 0) >= Number(st.parsed_count || 0);
+  return `<div class="table-wrap"><table>
+    <thead><tr><th scope="col">Comparación</th><th scope="col" class="num">Documento</th><th scope="col" class="num">Importado en BD</th></tr></thead>
+    <tbody>
+      <tr><td>Renglones del documento${cero ? ` (${Number(st.parsed_count || 0) - cero} monetario(s) + ${cero} en $0)` : ""}</td><td class="num">${esc(st.parsed_count ?? 0)}</td><td class="num">${esc(st.linked_count ?? 0)} ligado(s)${Number(st.duplicates_count) ? ` · ${esc(st.duplicates_count)} duplicado(s)` : ""}</td></tr>
+      <tr><td>Abonos / depósitos</td><td class="num pos">${money(st.credits_cents)}</td><td class="num pos">${money(st.linked_credits_cents)}</td></tr>
+      <tr><td>Cargos / retiros</td><td class="num neg">-${money(st.debits_cents).replace(/^-/, "")}</td><td class="num neg">-${money(st.linked_debits_cents).replace(/^-/, "")}</td></tr>
+      <tr><td>Neto</td><td class="num"><strong>${money(st.net_cents)}</strong></td><td class="num"><strong>${money(st.linked_net_cents)}</strong></td></tr>
+      ${st.opening_balance_cents != null ? `<tr><td>Saldo inicial (derivado)</td><td class="num">${money(st.opening_balance_cents)}</td><td class="num">—</td></tr>` : ""}
+      ${st.closing_balance_cents != null ? `<tr><td>Saldo final del documento</td><td class="num">${money(st.closing_balance_cents)}</td><td class="num">—</td></tr>` : ""}
+    </tbody></table></div>
+    <p class="${cuadra && linkedOk ? "form-ok" : "muted"} small">${diff == null
+      ? "El documento no trae saldos por movimiento: compara abonos, cargos y neto contra el original."
+      : cuadra
+        ? "La cadena de saldos cuadra: saldo inicial + neto = saldo final del documento."
+        : `La cadena de saldos NO cuadra: diferencia de ${money(diff)}. Revisa el original contra los movimientos.`}
+    ${st.errors_count ? ` Hubo ${esc(st.errors_count)} error(es) al importar.` : ""}</p>
+    <p class="muted small">Huella SHA-256: <code>${esc(String(st.sha256 || "").slice(0, 16))}…</code> · ${esc(st.file_name || "")}${st.created_by_name ? ` · subido por ${esc(st.created_by_name)}` : ""}</p>`;
+}
+async function openStatementViewer(st) {
+  const box = $("#statement-viewer");
+  if (!box) return;
+  box.hidden = false;
+  box.innerHTML = `<h2>Documento vs importado</h2><p class="muted" role="status">Cargando el documento original…</p>`;
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+  try {
+    const [res, detail] = await Promise.all([
+      fetchBlob(`/api/bank-statements/${encodeURIComponent(st.id)}/original`),
+      api(`/api/bank-statements/${encodeURIComponent(st.id)}/transactions`),
+    ]);
+    if (detail && detail.statement) st = detail.statement;
+    let blob = await res.blob();
+    const isPdf = (st.mime || "").includes("pdf") || String(st.file_name || "").toLowerCase().endsWith(".pdf");
+    if (isPdf && !(blob.type || "").includes("pdf")) blob = new Blob([blob], { type: "application/pdf" });
+    if (statementUrl) URL.revokeObjectURL(statementUrl);
+    statementUrl = URL.createObjectURL(blob);
+    // TODOS los movimientos del documento desde su endpoint dedicado
+    // (sin paginación ni tope), ya en orden del documento. El orden se
+    // respeta tal cual llega; no se reordena en el navegador.
+    const linked = (detail && detail.transactions) || [];
+    const docHtml = isPdf
+      ? `<iframe id="statement-pdf" class="pdf-frame" style="min-height:70vh;width:100%" src="${statementUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF original del estado de cuenta"></iframe>`
+      : `<pre id="statement-text" tabindex="0" aria-label="CSV original del estado de cuenta" style="max-height:70vh;overflow:auto">${esc(await blob.text())}</pre>`;
+    box.innerHTML = `<div class="toolbar"><h2 style="margin:0">Documento vs importado</h2>
+        <span class="muted small">${esc(st.file_name || "")}</span>
+        <button class="btn btn--ghost btn--sm" type="button" id="statement-download">Descargar original</button>
+        <button class="btn btn--ghost btn--sm" type="button" id="statement-close">Cerrar visor</button></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem;align-items:start">
+        <section aria-label="Documento original"><div class="toolbar" style="align-items:center"><h3 style="margin:0">Documento original (intacto)</h3>
+          <span class="zoom-controls" role="group" aria-label="Zoom del documento">
+            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-out" aria-label="Alejar documento">−</button>
+            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-reset" aria-label="Zoom al 100 por ciento">Ajustar ancho</button>
+            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-in" aria-label="Acercar documento">+</button>
+            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-fit">Ajustar ancho</button>
+          </span></div>${docHtml}</section>
+        <section aria-label="Movimientos importados"><h3>Lo importado</h3>
+          ${statementComparisonHtml(st, linked)}
+          <p class="muted small" role="status">Mostrando <strong>${linked.length}</strong> de <strong>${esc(st.parsed_count ?? linked.length)}</strong> renglón(es) del documento, en el orden del estado de cuenta (# = renglón en el documento; incluye renglones en $0 sin cargo ni depósito, que no suman). ${linked.length < Number(st.parsed_count || 0) ? " Los que faltan pueden ser duplicados de una importación anterior o errores al importar; vuelve a subir el mismo archivo para ligarlos sin duplicarlos." : ""}</p>
+          ${linked.length ? `<div class="table-wrap" style="max-height:70vh;overflow:auto"><table>
+            <thead><tr><th scope="col">#</th><th scope="col">Fecha</th><th scope="col">Concepto (como en el documento)</th><th scope="col">Detalle / referencia</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Saldo</th></tr></thead>
+            <tbody>${linked.map((t, i) => `<tr><td>${esc(t.statement_seq || i + 1)}</td><td class="nowrap">${fmtDate(t.txn_date)}</td>
+              <td>${esc(t.description || "—")}${t.status === "ignorado" ? ` <span class="badge">Sin cargo ni depósito · no suma</span>` : ""}</td>
+              <td class="muted small">${esc(t.reference || "—")}</td>
+              <td class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
+              <td class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td></tr>`).join("")}</tbody></table></div>`
+            : `<p class="muted">Este documento no tiene movimientos ligados en este lote (puede ser duplicado de una importación anterior o no se reconoció ninguno).</p>`}
+        </section>
+      </div>`;
+    $("#statement-close").addEventListener("click", () => { box.hidden = true; box.innerHTML = ""; });
+    // Zoom del documento intacto: botones − / 100% / + / Ajustar ancho.
+    // PDF: parámetro zoom del visor del navegador; CSV: tamaño de letra.
+    const zoomLevels = [50, 75, 100, 125, 150, 200, 300];
+    let zoomIdx = 2, zoomFit = true;
+    const zoomLabel = $("#statement-zoom-reset");
+    const applyStatementZoom = () => {
+      const zoom = zoomLevels[zoomIdx];
+      zoomLabel.textContent = zoomFit ? "Ajustar ancho" : zoom + "%";
+      const frame = $("#statement-pdf");
+      if (frame) frame.src = statementUrl + "#toolbar=1&navpanes=0&" + (zoomFit ? "view=FitH" : "zoom=" + zoom);
+      const text = $("#statement-text");
+      if (text) text.style.fontSize = zoomFit ? "" : (zoom / 100) + "rem";
+    };
+    $("#statement-zoom-in").addEventListener("click", () => { zoomFit = false; zoomIdx = Math.min(zoomLevels.length - 1, zoomIdx + 1); applyStatementZoom(); });
+    $("#statement-zoom-out").addEventListener("click", () => { zoomFit = false; zoomIdx = Math.max(0, zoomIdx - 1); applyStatementZoom(); });
+    zoomLabel.addEventListener("click", () => { zoomFit = false; zoomIdx = 2; applyStatementZoom(); });
+    $("#statement-zoom-fit").addEventListener("click", () => { zoomFit = true; applyStatementZoom(); });
+    $("#statement-download").addEventListener("click", async () => {
+      try {
+        const r = await fetchBlob(`/api/bank-statements/${encodeURIComponent(st.id)}/original?download=1`);
+        const b = await r.blob();
+        const url = URL.createObjectURL(b);
+        const a = document.createElement("a");
+        a.href = url; a.download = st.file_name || "estado-de-cuenta";
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+      } catch (err) { toast(err.message, true); }
+    });
+  } catch (err) {
+    box.innerHTML = `<p class="form-error" role="alert">No se pudo cargar el documento original: ${esc(err.message)}</p>`;
+  }
+}
+
 /* ---------- Movimientos ---------- */
 const txnFilter = { status: "" };
 async function viewTransactions() {
@@ -1829,9 +2032,14 @@ async function viewTransactions() {
   try {
     await loadBatches();
     if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
-    const params = new URLSearchParams({ batch_id: store.batchId });
+    const params = new URLSearchParams({ batch_id: store.batchId, sort: "documento", dir: "asc" });
     if (txnFilter.status) params.set("status", txnFilter.status);
-    const txns = asList(await api("/api/transactions?" + params));
+    pageParams("movimientos", params);
+    const txnsResp = await api("/api/transactions?" + params);
+    const txns = asList(txnsResp); pagerMeta("movimientos", txnsResp);
+    let statements = [], statementsError = "";
+    try { statements = asList(await api("/api/bank-statements?batch_id=" + encodeURIComponent(store.batchId))); }
+    catch (e) { statementsError = e.message || "No se pudieron cargar los estados de cuenta en custodia."; }
     const today = new Date().toISOString().slice(0, 10);
     vistaEl().innerHTML = `
       <section class="card"><div class="toolbar">
@@ -1862,15 +2070,26 @@ async function viewTransactions() {
         <p class="form-error" id="tm-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Guardar movimiento</button></form></details>
       </section>` : ""}
-      <section class="card"><h2>Movimientos del lote (${txns.length})</h2>
+      <section class="card"><h2>Estados de cuenta en custodia (${statements.length})</h2>
+        <p class="muted">El documento original queda guardado intacto. Ábrelo para compararlo lado a lado contra los movimientos y totales importados.</p>
+        ${statementsError ? `<p class="form-error" role="alert">No se pudo cargar la custodia: ${esc(statementsError)}</p>`
+          : statements.length ? statements.map((st) => `<div class="toolbar" style="align-items:center">
+          <strong>${esc(st.file_name || "Estado de cuenta")}</strong>
+          <span class="muted small">${st.status === "error" ? "No se reconocieron movimientos" : `${esc(st.parsed_count ?? 0)} movimiento(s) · neto ${money(st.net_cents)}`}${st.first_txn_date ? ` · ${fmtDate(st.first_txn_date)} a ${fmtDate(st.last_txn_date)}` : ""}</span>
+          <button class="btn btn--primary btn--sm" type="button" data-statement-view="${esc(st.id)}">Ver documento y comparar</button>
+        </div>`).join("")
+          : `<p class="muted">Todavía no hay documento en custodia para este lote. Si los movimientos se importaron antes, vuelve a subir el mismo PDF o CSV arriba: los movimientos repetidos se marcan duplicados y el documento queda guardado para comparar.</p>`}
+      </section>
+      <section class="card" id="statement-viewer" hidden></section>
+      <section class="card"><h2>Movimientos del lote (${pagerState("movimientos").total})</h2>
         ${txns.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Fecha</th><th scope="col">Descripción</th><th scope="col">Referencia</th>
           <th scope="col">Estado</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Conciliado</th>
           <th scope="col" class="num">Saldo</th><th scope="col">Acciones</th></tr></thead>
           <tbody>${txns.map((t) => `<tr>
             <td data-label="Fecha" class="nowrap">${fmtDate(t.txn_date)}</td>
-            <td data-label="Descripción">${esc(t.description || "—")}</td>
-            <td data-label="Referencia">${esc(t.reference || "—")}</td>
+            <td data-label="Descripción" class="cell-memo">${memoCeldaHtml({ titulo: "Descripción del movimiento", subtitulo: fmtDate(t.txn_date), secciones: [["Descripción", t.description || "—"]], etiqueta: "Ver descripción" })}</td>
+            <td data-label="Referencia" class="cell-memo">${memoCeldaHtml({ titulo: "Referencia del movimiento", subtitulo: fmtDate(t.txn_date), secciones: [["Referencia", t.reference || "—"]], etiqueta: "Ver referencia" })}</td>
             <td data-label="Estado">${badge(t.status)}</td>
             <td data-label="Monto" class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
             <td data-label="Conciliado" class="num">${money(t.matched_cents)}</td>
@@ -1881,9 +2100,15 @@ async function viewTransactions() {
                 : `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:ignorado" title="Deja de contar para conciliar, sin borrarlo">Ignorar</button>`) : ""}
             </td></tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin movimientos con ese filtro", "Importa arriba el estado de cuenta CSV o PDF del banco, captura un movimiento manual, o cambia el filtro de estado.")}
+        ${pagerHtml("movimientos")}
       </section>`;
-    bindBatchSelector("txn-lote", viewTransactions);
-    $("#txn-estado").addEventListener("change", (e) => { txnFilter.status = e.target.value; viewTransactions(); });
+    bindBatchSelector("txn-lote", () => { pagerState("movimientos").page = 1; viewTransactions(); });
+    bindPager("movimientos", viewTransactions);
+    $$("[data-statement-view]").forEach((b) => b.addEventListener("click", () => {
+      const st = statements.find((x) => String(x.id) === b.dataset.statementView);
+      if (st) openStatementViewer(st);
+    }));
+    $("#txn-estado").addEventListener("change", (e) => { txnFilter.status = e.target.value; pagerState("movimientos").page = 1; viewTransactions(); });
     const imp = $("#form-import");
     if (imp) imp.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -1903,7 +2128,8 @@ async function viewTransactions() {
           Importación terminada: <strong>${esc(r.imported ?? 0)}</strong> movimiento(s) nuevo(s),
           <strong>${esc(r.duplicates ?? 0)}</strong> duplicado(s) omitido(s),
           <strong>${errorCount}</strong> error(es).</p>
-          ${errors.length ? `<ul>${errors.slice(0, 20).map((e) => `<li>${esc(typeof e === "string" ? e : (e.message || JSON.stringify(e)))}</li>`).join("")}</ul>` : ""}`;
+          ${errors.length ? `<ul>${errors.slice(0, 20).map((e) => `<li>${esc(typeof e === "string" ? e : (e.message || JSON.stringify(e)))}</li>`).join("")}</ul>` : ""}
+          ${r.statement ? `<p class="muted small">El documento original quedó en custodia: justo arriba de «Movimientos del lote», en «Estados de cuenta en custodia», puedes verlo y compararlo contra lo importado.</p>` : ""}`;
         toast("Importación terminada.");
         setTimeout(viewTransactions, 1600);
       } catch (err) { result.innerHTML = `<p class="form-error" role="alert"><strong>No se importó el estado de cuenta.</strong> ${esc(err.message)}</p>`; }
@@ -1944,12 +2170,14 @@ async function viewReconciliation() {
     await loadBatches();
     if (!state.batches.length) { vistaEl().innerHTML = noBatchHtml(); bindGoButtons(); return; }
     const batchId = store.batchId;
-    const [docs, txns, matches, suggestions] = await Promise.all([
-      api("/api/documents?batch_id=" + encodeURIComponent(batchId)).then(asList),
-      api("/api/transactions?batch_id=" + encodeURIComponent(batchId)).then(asList),
-      api("/api/matches?batch_id=" + encodeURIComponent(batchId)).then(asList).catch(() => []),
+    const [docsResp, txnsResp, matchesResp, suggestions] = await Promise.all([
+      api("/api/documents?" + pageParams("conciliar-docs", new URLSearchParams({batch_id: batchId, duplicates: "exclude", open: "1", sort: "escaneo", dir: "asc"}))),
+      api("/api/transactions?" + pageParams("conciliar-txns", new URLSearchParams({batch_id: batchId, status: "sin_conciliar", sort: "documento", dir: "asc"}))), 
+      api("/api/matches?" + pageParams("conciliaciones", new URLSearchParams({batch_id: batchId, sort: "fecha", dir: "desc"}))).catch(() => ({items: [], total: 0, total_pages: 1})),
       api("/api/matches/suggestions?batch_id=" + encodeURIComponent(batchId)).then(asList).catch(() => []),
     ]);
+    const docs = asList(docsResp), txns = asList(txnsResp), matches = asList(matchesResp);
+    pagerMeta("conciliar-docs", docsResp); pagerMeta("conciliar-txns", txnsResp); pagerMeta("conciliaciones", matchesResp);
     const docById = Object.fromEntries(docs.map((d) => [String(d.id), d]));
     const txnById = Object.fromEntries(txns.map((t) => [String(t.id), t]));
     const openDocs = docs.filter((d) => ["pendiente", "validado", "requiere_revision"].includes(d.status));
@@ -1997,7 +2225,7 @@ async function viewReconciliation() {
         <p class="muted">Marca uno o más comprobantes <strong>listos</strong> —por ejemplo, varios tickets que se pagaron en un solo cargo— y elige el movimiento. Los que dicen <strong>Requiere revisión</strong> o esperan aprobación no se pueden marcar todavía: abre <strong>«Ver qué revisar»</strong> en su tarjeta, corrige o aprueba, y vuelve aquí.</p>
         ${docsBloqueados.length ? `<p class="form-error" role="status">${docsBloqueados.length} de ${openDocs.length} comprobante(s) no se pueden conciliar todavía por revisión o aprobación pendiente. ${docsListos ? `Hay ${docsListos} listo(s) para conciliar.` : "Primero resuélvelos en Comprobantes."}</p>` : ""}
         <div class="match-grid">
-          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Comprobantes por conciliar (${openDocs.length})</strong></legend>
+          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Comprobantes por conciliar (${pagerState("conciliar-docs").total})</strong></legend>
             <div class="pick-list" id="pick-docs">
             ${openDocs.length ? openDocs.map((d) => { const bloq = bloqueadoParaConciliar(d); const motivo = motivoCortoRevision(d);
               return `<div class="pick${bloq ? " pick--bloqueado" : ""}">
@@ -2010,8 +2238,8 @@ async function viewReconciliation() {
               <strong class="num">${money(d.total_cents)}</strong></div>`; }).join("")
             : `<p class="muted">No hay comprobantes pendientes en este lote. Sube comprobantes en la pantalla Comprobantes.</p>
                <button class="btn btn--ghost" type="button" data-go="comprobantes">Ir a Comprobantes</button>`}
-            </div></fieldset>
-          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Movimientos sin conciliar (${openTxns.length})</strong></legend>
+            </div>${pagerHtml("conciliar-docs")}</fieldset>
+          <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Movimientos sin conciliar (${pagerState("conciliar-txns").total})</strong></legend>
             <div class="pick-list" id="pick-txns">
             ${openTxns.length ? openTxns.map((t) => `<label class="pick">
               <input type="radio" name="pick-txn" value="${esc(t.id)}" data-cents="${Math.trunc(Number(t.amount_cents) || 0)}">
@@ -2021,14 +2249,14 @@ async function viewReconciliation() {
             : `<div class="empty"><h3>Sin movimientos para conciliar</h3>
                <p>Primero importa el estado de cuenta (CSV o PDF) en <strong>Movimientos</strong>. Mientras tanto, revisa y aprueba los comprobantes de la izquierda con «Ver qué revisar».</p>
                <button class="btn btn--primary" type="button" data-go="movimientos">Ir a Movimientos a subir el estado de cuenta</button></div>`}
-            </div></fieldset>
+            </div>${pagerHtml("conciliar-txns")}</fieldset>
         </div>
         <p id="match-summary" class="form-ok" role="status" style="margin-top:1rem">${!openTxns.length ? "Falta el estado de cuenta: impórtalo en Movimientos para poder conciliar." : !docsListos && openDocs.length ? "Ningún comprobante está listo todavía: abre «Ver qué revisar» en cada tarjeta." : "Elige comprobantes listos y un movimiento para ver la suma."}</p>
         <p class="form-error" id="match-error" role="alert" hidden></p>
         <div class="actions"><button class="btn btn--primary" type="button" id="btn-match" ${!openTxns.length || !docsListos ? "disabled" : ""}>Conciliar selección</button></div>
       </section>` : ""}
 
-      <section class="card"><h2>Conciliaciones hechas (${matches.length})</h2>
+      <section class="card"><h2>Conciliaciones hechas (${pagerState("conciliaciones").total})</h2>
         ${matches.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Comprobante(s)</th><th scope="col">Movimiento</th>
           <th scope="col" class="num">Monto</th><th scope="col">Fecha</th><th scope="col">Acciones</th></tr></thead>
@@ -2048,9 +2276,11 @@ async function viewReconciliation() {
               </td></tr>`;
           }).join("")}</tbody></table></div>`
         : emptyState("Todavía no hay conciliaciones", "Acepta una sugerencia, usa la conciliación automática o empareja a mano.")}
+        ${pagerHtml("conciliaciones")}
       </section>`;
 
-    bindBatchSelector("rec-lote", viewReconciliation);
+    bindBatchSelector("rec-lote", () => { ["conciliar-docs","conciliar-txns","conciliaciones"].forEach(k=>pagerState(k).page=1); viewReconciliation(); });
+    bindPager("conciliar-docs", viewReconciliation); bindPager("conciliar-txns", viewReconciliation); bindPager("conciliaciones", viewReconciliation);
     bindGoButtons();
     $$("[data-ver-doc]").forEach((b) => b.addEventListener("click", () => {
       go("comprobantes");
@@ -2150,8 +2380,10 @@ async function viewReconciliation() {
 async function viewSources() {
   loading("Cargando fuentes…");
   try {
-    const sources = await loadSources(true);
-    const editing = sources.find((s) => String(s.id) === String(state.editingSourceId));
+    const allSources = await loadSources(true);
+    const sourcesResp = await api("/api/funding-sources?" + pageParams("fuentes", new URLSearchParams({sort:"nombre",dir:"asc"})));
+    const sources = asList(sourcesResp); pagerMeta("fuentes", sourcesResp);
+    const editing = allSources.find((s) => String(s.id) === String(state.editingSourceId));
     vistaEl().innerHTML = `
       ${isAdmin() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
         <p class="muted">Una fuente es de dónde sale el dinero: banco, caja chica, tarjeta, efectivo de un empleado o anticipo/préstamo interno. Cada comprobante elige su origen; el saldo vivo lo deriva el sistema.</p>
@@ -2188,7 +2420,7 @@ async function viewSources() {
           <button class="btn btn--primary" type="submit">${editing ? "Guardar cambios" : "Crear fuente"}</button>
           ${editing ? `<button class="btn btn--ghost" type="button" id="src-cancel">Cancelar edición</button>` : ""}
         </div></form></section>` : ""}
-      <section class="card"><h2>Fuentes (${sources.length})</h2>
+      <section class="card"><h2>Fuentes (${pagerState("fuentes").total})</h2>
         ${sources.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Nombre</th><th scope="col">Tipo</th><th scope="col">Banco / terminación</th>
           <th scope="col">Estado</th><th scope="col" class="num">Inicial</th><th scope="col" class="num">Entradas</th><th scope="col" class="num">Comprobado</th><th scope="col" class="num">Sin comprobante</th><th scope="col" class="num">Tránsito</th><th scope="col" class="num">Saldo</th><th scope="col" class="num">Disponible</th><th scope="col" class="num">Diferencia</th><th scope="col" class="num">Por reponer / reembolsar</th>
@@ -2211,7 +2443,9 @@ async function viewSources() {
               ${isAdmin() ? `<button class="btn btn--ghost btn--sm" type="button" data-source-edit="${esc(s.id)}">Editar</button>` : ""}
             </td></tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica; luego podrás crear lotes sobre esa fuente.")}
+        ${pagerHtml("fuentes")}
       </section>`;
+    bindPager("fuentes", viewSources);
     const form = $("#form-source");
     if (form) form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -2243,12 +2477,190 @@ async function viewSources() {
   } catch (err) { errorBox(err, "fuentes"); }
 }
 
+/* ---------- Aprobaciones pendientes (solo administrador) ---------- */
+const approvalFilters = { category: "" };
+const APPROVAL_CATEGORIES = [
+  ["", "Todas"], ["extemporaneo", "Extemporáneos"], ["sin_fondos", "Sin fondos"],
+  ["gasto_pendiente", "Gastos por aprobar"], ["no_duplicado", "No es duplicado"],
+  ["reverso", "Reversos"],
+];
+async function viewApprovals() {
+  if (!isAdmin()) { go("panel"); return; }
+  loading("Cargando aprobaciones pendientes…");
+  try {
+    const params = pageParams("aprobaciones", new URLSearchParams({ sort: "fecha", dir: "asc" }));
+    if (approvalFilters.category) params.set("category", approvalFilters.category);
+    const resp = await api("/api/approvals/pending?" + params);
+    const items = asList(resp); pagerMeta("aprobaciones", resp);
+    const pg = pagerState("aprobaciones");
+    const catLabel = (c) => ({ extemporaneo: "Extemporáneo", sin_fondos: "Sin fondos", gasto_pendiente: "Gasto por aprobar", no_duplicado: "No es duplicado", reverso: "Reverso" }[c] || c);
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Bandeja del administrador (${pg.total})</h2>
+        <p class="muted">Aquí decides todo lo pendiente: extemporáneos, sin fondos, gastos por aprobar, «no es duplicado» y reversos. Motivo obligatorio al aprobar y al rechazar; queda en auditoría. Nadie aprueba lo suyo: si lo creaste o solicitaste tú, lo decide otro administrador. Un gasto sin fondos no se puede aprobar hasta resolver los fondos; sí se puede rechazar con motivo.</p>
+        <form id="form-aprobaciones-filtro" class="toolbar" style="align-items:end">
+          <div class="field"><label for="ap-cat">Tipo</label>
+            <select id="ap-cat">${APPROVAL_CATEGORIES.map(([v, label]) =>
+              `<option value="${v}" ${approvalFilters.category === v ? "selected" : ""}>${label}</option>`).join("")}</select></div>
+          <div class="field"><label for="ap-q">Buscar</label>
+            <input id="ap-q" value="${esc(pg.q || "")}" placeholder="Emisor, folio, motivo o quién lo pidió"></div>
+          <button class="btn btn--primary" type="submit">Filtrar</button>
+        </form>
+        ${items.length ? `<div class="table-wrap"><table class="approvals-table">
+          <thead><tr><th scope="col">Tipo</th><th scope="col">Comprobante</th><th scope="col" class="num">Monto</th>
+          <th scope="col">Motivo</th><th scope="col">Lo pidió / capturó</th><th scope="col">Fecha</th><th scope="col">Decisión</th></tr></thead>
+          <tbody>${items.map((it, idx) => {
+            const cats = Array.isArray(it.categories) && it.categories.length ? it.categories : [it.category];
+            const sinFondos = cats.includes("sin_fondos");
+            return `<tr>
+            <td data-label="Tipo">${cats.map((c) => `<span class="badge badge--warn">${esc(it.category === c && it.category_label ? it.category_label : catLabel(c))}</span>`).join(" ")}</td>
+            <td data-label="Comprobante"><strong>${esc(it.title || it.issuer_name || "Comprobante")}</strong>${it.folio ? `<br><span class="muted small">Folio ${esc(it.folio)}</span>` : ""}
+              <br><button class="btn btn--ghost btn--sm" type="button" data-ap-ver="${esc(it.document_id)}">Ver comprobante</button></td>
+            <td data-label="Monto" class="num"><strong>${money(it.total_cents)}</strong> ${esc(it.currency || "MXN")}</td>
+            <td data-label="Motivo" class="cell-memo">${memoCeldaHtml({
+              titulo: "Motivo de la aprobación pendiente",
+              subtitulo: `${it.title || it.issuer_name || "Comprobante"}${it.folio ? " · Folio " + it.folio : ""} · ${money(it.total_cents)} ${it.currency || "MXN"}`,
+              secciones: [["Motivo", it.reason || "Sin motivo registrado."], ...(sinFondos ? [["Sin fondos", "No se aprueba hasta reponer, autorizar o cambiar el origen."]] : [])],
+              resumen: sinFondos ? "Sin fondos suficientes. " + textoCortoTabla(it.reason || "", 72) : undefined,
+              forzarBoton: true,
+            })}</td>
+            <td data-label="Lo pidió / capturó">${esc(it.requested_by_name || "—")}</td>
+            <td data-label="Fecha" class="nowrap">${fmtDateTime(it.created_at)}</td>
+            <td data-label="Decisión" class="cell-actions">${it.can_decide === false
+              ? `<span class="muted small">Lo creaste o solicitaste tú: lo decide otro administrador.</span>`
+              : `<button class="btn btn--primary btn--sm" type="button" data-ap-ok="${idx}" ${sinFondos ? `disabled title="Sin fondos suficientes: primero resuelve los fondos"` : ""}>Aprobar</button>
+                 <button class="btn btn--danger btn--sm" type="button" data-ap-no="${idx}">Rechazar</button>`}</td>
+          </tr>`; }).join("")}</tbody></table></div>`
+        : emptyState("Sin aprobaciones pendientes", approvalFilters.category || pg.q
+            ? "Nada pendiente con ese filtro. Quita el filtro para ver toda la bandeja."
+            : "No hay extemporáneos, sin fondos, no duplicado ni reversos esperando tu decisión.")}
+        ${pagerHtml("aprobaciones")}
+      </section>`;
+    bindPager("aprobaciones", viewApprovals);
+    $("#form-aprobaciones-filtro").addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      approvalFilters.category = $("#ap-cat").value;
+      pg.q = $("#ap-q").value.trim(); pg.page = 1;
+      viewApprovals();
+    });
+    $$("[data-ap-ver]").forEach((b) => b.addEventListener("click", () => {
+      go("comprobantes");
+      let intentos = 0;
+      const t = setInterval(() => {
+        intentos++;
+        if (document.querySelector("#doc-detalle")) { clearInterval(t); showDocument(b.dataset.apVer); }
+        else if (intentos > 40) clearInterval(t);
+      }, 150);
+    }));
+    const decide = async (it, decision) => {
+      const path = it.category === "reverso"
+        ? "/api/period-adjustments/" + encodeURIComponent(it.id) + "/approval"
+        : "/api/documents/" + encodeURIComponent(it.document_id) +
+          (it.category === "no_duplicado" ? "/not-duplicate/approval" : "/approval");
+      const reason = await motivoDialog({
+        titulo: (decision === "aprobado" ? "Aprobar: " : "Rechazar: ") + (it.category_label || catLabel(it.category)),
+        texto: `${it.title || "Comprobante"} por ${money(it.total_cents)}. Tu decisión queda en auditoría con tu nombre y el motivo.`,
+        okLabel: decision === "aprobado" ? "Aprobar" : "Rechazar",
+        placeholder: "Qué revisaste y por qué decides así",
+        onSubmit: (r) => api(path, { method: "POST", body: { decision, reason: r } }),
+      });
+      if (reason == null) return;
+      toast(decision === "aprobado" ? "Aprobado y registrado en auditoría." : "Rechazado y registrado en auditoría.");
+      if (items.length === 1 && pg.page > 1) pg.page--;
+      viewApprovals();
+    };
+    $$("[data-ap-ok]").forEach((b) => b.addEventListener("click", () => decide(items[Number(b.dataset.apOk)], "aprobado")));
+    $$("[data-ap-no]").forEach((b) => b.addEventListener("click", () => decide(items[Number(b.dataset.apNo)], "rechazado")));
+  } catch (err) { errorBox(err, "aprobaciones"); }
+}
+
+/* ---------- Mi perfil (todos los roles) ---------- */
+async function viewProfile() {
+  loading("Cargando tu perfil…");
+  try {
+    const me = await api("/api/me");
+    const u = me.user || {}, t = me.tenant || {};
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Mi perfil</h2>
+        <p class="muted">Aquí editas tu nombre. Tu correo, tu rol y si tu cuenta está activa los decide el administrador en Usuarios.</p>
+        <form id="form-profile"><div class="grid-2">
+          <div class="field"><label for="pf-name">Nombre</label>
+            <input id="pf-name" name="name" required maxlength="200" value="${esc(u.name || "")}" autocomplete="name"></div>
+          <div class="field"><label for="pf-email">Correo (no editable)</label>
+            <input id="pf-email" value="${esc(u.email || "")}" disabled></div>
+          <div class="field"><label for="pf-role">Rol (lo asigna el administrador)</label>
+            <input id="pf-role" value="${esc(roleLabel())}" disabled></div>
+          <div class="field"><label for="pf-company">Empresa</label>
+            <input id="pf-company" value="${esc(t.name || "")}" disabled></div>
+        </div>
+        <p class="form-error" id="pf-error" role="alert" hidden></p>
+        <button class="btn btn--primary" type="submit">Guardar mi nombre</button></form></section>`;
+    $("#form-profile").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const errEl = $("#pf-error"); errEl.hidden = true;
+      try {
+        const name = $("#pf-name").value.trim();
+        if (!name) throw new Error("Escribe tu nombre.");
+        const r = await api("/api/me", { method: "PUT", body: { name } });
+        if (r.user) localStorage.setItem("gr_user", JSON.stringify(r.user));
+        const nu = store.user || {};
+        $("#user-info").innerHTML = `<strong>${esc(nu.name || nu.email || "")}</strong><br><span class="muted">${esc(roleLabel())}</span>`;
+        $("#topbar-user").innerHTML = `${esc(nu.name || "")}<br>${esc(roleLabel())}${(store.tenant && store.tenant.name) ? " · " + esc(store.tenant.name) : ""}`;
+        toast("Perfil actualizado.");
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+  } catch (err) { errorBox(err, "perfil"); }
+}
+
+/* Editar usuario (admin): nombre y rol en modal; desactivar/reactivar va
+   aparte con confirmación. El backend decide; aquí solo se muestra. */
+function editUserDialog(u, onSaved) {
+  const dlg = document.createElement("dialog");
+  dlg.className = "memo-dialog";
+  const esYo = String(u.id) === String((store.user || {}).id || "");
+  const roles = [["digitalizador", "Digitalizador"], ["aprobador", "Aprobador"], ["lectura", "Solo lectura"], ["contador", "Contador"], ["admin", "Administrador"]];
+  dlg.innerHTML = `
+    <h2>Editar usuario</h2>
+    <p class="muted">${esc(u.email || "")} · ${u.active === false ? "Desactivado" : "Activo"}</p>
+    <form id="form-edit-user"><div class="grid-2">
+      <div class="field"><label for="eu-name">Nombre</label>
+        <input id="eu-name" required maxlength="200" value="${esc(u.name || "")}"></div>
+      <div class="field"><label for="eu-role">Rol</label>
+        <select id="eu-role" ${esYo ? "disabled" : ""}>
+          ${roles.map(([v, label]) => `<option value="${v}" ${String(u.role || "").toLowerCase() === v ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        ${esYo ? `<span class="hint">No puedes cambiar tu propio rol; lo hace otro administrador.</span>`
+               : `<span class="hint">Si cambias el rol, sus sesiones abiertas se cierran al instante.</span>`}</div>
+    </div>
+    <p class="form-error" id="eu-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn btn--ghost" type="button" data-eu-cancelar>Cancelar</button>
+      <button class="btn btn--primary" type="submit">Guardar cambios</button>
+    </div></form>`;
+  document.body.appendChild(dlg);
+  const cerrar = () => { if (dlg.open) dlg.close(); dlg.remove(); };
+  dlg.querySelector("[data-eu-cancelar]").addEventListener("click", cerrar);
+  dlg.addEventListener("cancel", () => setTimeout(cerrar, 0));
+  dlg.querySelector("#form-edit-user").addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const errEl = dlg.querySelector("#eu-error"); errEl.hidden = true;
+    try {
+      const body = { name: dlg.querySelector("#eu-name").value.trim() };
+      if (!body.name) throw new Error("Escribe el nombre.");
+      if (!esYo) body.role = dlg.querySelector("#eu-role").value;
+      await api("/api/users/" + encodeURIComponent(u.id), { method: "PUT", body });
+      cerrar(); toast("Usuario actualizado."); onSaved();
+    } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+  });
+  dlg.showModal();
+  dlg.querySelector("#eu-name").focus();
+}
+
 /* ---------- Usuarios (admin) ---------- */
 async function viewUsers() {
   if (!isAdmin()) { go("panel"); return; }
   loading("Cargando usuarios…");
   try {
-    const users = asList(await api("/api/users")); const activation = await api("/api/admin/activation").catch(()=>({items:[]})); const me = await api("/api/me").catch(()=>({user:{}}));
+    const usersResp = await api("/api/users?" + pageParams("usuarios", new URLSearchParams({sort:"nombre",dir:"asc"}))); const users = asList(usersResp); pagerMeta("usuarios", usersResp); const activation = await api("/api/admin/activation").catch(()=>({items:[]})); const me = await api("/api/me").catch(()=>({user:{}}));
     vistaEl().innerHTML = `
       <section class="card"><h2>Empresa</h2>
         <p class="muted">Personaliza el nombre y RFC que se muestran en la aplicación.</p>
@@ -2257,7 +2669,7 @@ async function viewUsers() {
           <div class="field"><label for="co-rfc">RFC</label><input id="co-rfc" name="rfc" required maxlength="13" value="${esc((store.tenant && store.tenant.rfc) || "")}"></div>
           <div class="field"><label for="co-limite">Límite de aprobación (MXN)</label>
             <input id="co-limite" name="approval_limit" inputmode="decimal" value="${centsToInput((store.tenant && store.tenant.approval_limit_cents) ?? 500000)}">
-            <span class="hint">Arriba de este monto, contador/admin aprueba. 0 = todo gasto exige aprobación.</span></div>
+            <span class="hint">Arriba de este monto, solo el administrador aprueba. 0 = todo gasto exige su aprobación.</span></div>
         </div><p class="form-error" id="co-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Guardar empresa</button></form></section>
       <section class="card"><h2>Activación por cliente</h2><p class="muted">Funciones opcionales por empresa (SAT, MFA obligatorio, HTTPS, respaldo). Aquí solo se consulta el estado: <strong>no hay botón para encenderlas en esta pantalla</strong>; las activa quien instala el sistema, por configuración, cuando el cliente las necesita. Todo apagado en desarrollo es lo esperado.</p>
@@ -2266,7 +2678,7 @@ async function viewUsers() {
       <p class="muted small">MFA pide un código de 6 dígitos de una app autenticadora en tu teléfono, además de tu contraseña. Es opcional en uso local; actívalo solo si tienes la app lista y guarda los códigos de recuperación.</p><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
       ${me.user&&me.user.mfa_enabled?`<div class="grid-2"><div class="field"><label for="mfa-disable-password">Tu contraseña</label><input id="mfa-disable-password" type="password" autocomplete="current-password"></div><div class="field"><label for="mfa-disable-code">Código MFA vigente</label><input id="mfa-disable-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="actions"><button class="btn btn--ghost" type="button" id="mfa-disable">Desactivar MFA</button></div>`:`<div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div>`}<div id="mfa-box"></div></section>
       <section class="card"><h2>Invitar / crear usuario</h2>
-        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> aprueba gastos y revisa la muestra de control. <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta. <strong>Administrador:</strong> todo, incluidos usuarios.</p>
+        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> revisa la muestra de control; no decide aprobaciones (solo el administrador). <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta; no decide aprobaciones. <strong>Administrador:</strong> todo, incluidos usuarios y la bandeja de aprobaciones pendientes.</p>
         <form id="form-user"><div class="grid-2">
           <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
           <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
@@ -2281,17 +2693,46 @@ async function viewUsers() {
         </div>
         <p class="form-error" id="usr-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Crear usuario</button></form></section>
-      <section class="card"><h2>Usuarios de la empresa (${users.length})</h2>
+      <section class="card"><h2>Usuarios de la empresa (${pagerState("usuarios").total})</h2>
         ${users.length ? `<div class="table-wrap"><table>
-          <thead><tr><th scope="col">Nombre</th><th scope="col">Correo</th><th scope="col">Rol</th><th scope="col">Estado</th></tr></thead>
+          <thead><tr><th scope="col">Nombre</th><th scope="col">Correo</th><th scope="col">Rol</th><th scope="col">Estado</th><th scope="col">Acciones</th></tr></thead>
           <tbody>${users.map((u) => `<tr>
             <td data-label="Nombre"><strong>${esc(u.name || "—")}</strong></td>
             <td data-label="Correo">${esc(u.email || "—")}</td>
             <td data-label="Rol"><span class="badge badge--info">${esc({ admin: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura" }[String(u.role || "").toLowerCase()] || u.role || "—")}</span></td>
-            <td data-label="Estado">${u.active === false ? `<span class="badge badge--neutral">Inactivo</span>` : `<span class="badge badge--ok">Activo</span>`}</td>
-          </tr>`).join("")}</tbody></table></div>`
+            <td data-label="Estado">${u.active === false ? `<span class="badge badge--neutral">Desactivado</span>` : `<span class="badge badge--ok">Activo</span>`}</td>
+            <td data-label="Acciones" class="cell-actions">
+              <button class="btn btn--ghost btn--sm" type="button" data-user-edit="${esc(u.id)}">Editar</button>
+              ${String(u.id) === String((store.user || {}).id || "")
+                ? `<span class="muted small">Eres tú: no puedes desactivarte.</span>`
+                : u.active === false
+                  ? `<button class="btn btn--ghost btn--sm" type="button" data-user-reactivate="${esc(u.id)}">Reactivar</button>`
+                  : `<button class="btn btn--ghost btn--sm" type="button" data-user-deactivate="${esc(u.id)}">Desactivar</button>`}
+            </td>
+          </tr>`).join("")}</tbody></table></div>
+        <p class="muted small">Desactivar no borra al usuario ni su historial: deja de poder entrar, sus sesiones abiertas se cierran al instante y puedes reactivarlo cuando quieras.</p>`
         : emptyState("Sin usuarios", "Crea el primer usuario de tu equipo.")}
+        ${pagerHtml("usuarios")}
       </section>`;
+    bindPager("usuarios", viewUsers);
+    $$("[data-user-edit]").forEach((b) => b.addEventListener("click", () => {
+      const u = users.find((x) => String(x.id) === String(b.dataset.userEdit));
+      if (u) editUserDialog(u, viewUsers);
+    }));
+    $$("[data-user-deactivate]").forEach((b) => b.addEventListener("click", async () => {
+      const u = users.find((x) => String(x.id) === String(b.dataset.userDeactivate));
+      if (!u) return;
+      if (!await confirmDialog("Desactivar usuario", `¿Desactivar a ${u.name || u.email}? No podrá entrar y sus sesiones abiertas se cerrarán al instante. Su historial se conserva y podrás reactivarlo.`, "Desactivar")) return;
+      try { await api("/api/users/" + encodeURIComponent(u.id), { method: "PUT", body: { active: false } }); toast("Usuario desactivado. Su historial se conserva."); viewUsers(); }
+      catch (err) { toast(err.message, true); }
+    }));
+    $$("[data-user-reactivate]").forEach((b) => b.addEventListener("click", async () => {
+      const u = users.find((x) => String(x.id) === String(b.dataset.userReactivate));
+      if (!u) return;
+      if (!await confirmDialog("Reactivar usuario", `¿Reactivar a ${u.name || u.email}? Podrá entrar de nuevo con su contraseña de siempre.`, "Reactivar")) return;
+      try { await api("/api/users/" + encodeURIComponent(u.id), { method: "PUT", body: { active: true } }); toast("Usuario reactivado."); viewUsers(); }
+      catch (err) { toast(err.message, true); }
+    }));
     const disBtn=$("#mfa-disable"); if(disBtn) disBtn.addEventListener("click",async()=>{try{await api("/api/auth/mfa/disable",{method:"POST",body:{password:$("#mfa-disable-password").value,code:$("#mfa-disable-code").value.trim()}});toast("MFA desactivado.");viewUsers();}catch(e){toast(e.message,true);}});
     const meBtn=$("#mfa-enroll"); if(meBtn) meBtn.addEventListener("click",async()=>{try{const r=await api("/api/auth/mfa/enroll",{method:"POST",body:{}});$("#mfa-box").innerHTML=`<p>1. Agrega esta clave en tu app autenticadora. 2. Escribe abajo el código de 6 dígitos que genere. 3. Confirma y guarda los códigos de recuperación:</p><p><code>${esc(r.secret)}</code></p><p class="muted small">${esc(r.otpauth_url)}</p><div class="field"><label for="mfa-code">Código de 6 dígitos</label><input id="mfa-code" inputmode="numeric"></div><button class="btn btn--primary" type="button" id="mfa-confirm">Confirmar MFA</button>`;$("#mfa-confirm").addEventListener("click",async()=>{try{const c=await api("/api/auth/mfa/confirm",{method:"POST",body:{code:$("#mfa-code").value.trim()}});$("#mfa-box").innerHTML=`<p><strong>MFA activado.</strong> Guarda estos códigos de recuperación fuera del sistema:</p><p><code>${esc((c.recovery_codes||[]).join(" · "))}</code></p>`;toast("MFA activado.");}catch(e){toast(e.message,true);}});}catch(e){toast(e.message,true);}});
     $("#form-company").addEventListener("submit", async (ev) => {
@@ -2321,8 +2762,8 @@ async function viewUsers() {
 async function viewSessions() {
   loading("Cargando tus sesiones…");
   try {
-    const sessions = asList(await api("/api/auth/sessions"));
-    vistaEl().innerHTML = `<section class="card"><h2>Sesiones abiertas (${sessions.length})</h2>
+    const sessionsResp = await api("/api/auth/sessions?" + pageParams("sesiones", new URLSearchParams())); const sessions = asList(sessionsResp); pagerMeta("sesiones", sessionsResp);
+    vistaEl().innerHTML = `<section class="card"><h2>Sesiones abiertas (${pagerState("sesiones").total})</h2>
       <p class="muted">Cada fila es un dispositivo con tu cuenta abierta. Si ves uno que no reconoces, revoca su sesión: ese dispositivo tendrá que iniciar sesión de nuevo. Revocar no borra datos.</p>
       ${sessions.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Dispositivo</th><th scope="col">Creada</th><th scope="col">Último uso</th>
@@ -2338,7 +2779,9 @@ async function viewSessions() {
             <button class="btn btn--ghost btn--sm" type="button" data-revoke="${esc(s.id)}">Revocar sesión</button>
           </td></tr>`).join("")}</tbody></table></div>`
       : emptyState("Sin sesiones registradas", "Cuando inicies sesión en otros dispositivos, aparecerán aquí.")}
+      ${pagerHtml("sesiones")}
     </section>`;
+    bindPager("sesiones", viewSessions);
     $$("[data-revoke]").forEach((b) => b.addEventListener("click", async () => {
       if (!await confirmDialog("Revocar sesión",
         "Ese dispositivo tendrá que iniciar sesión de nuevo. Si es esta sesión, saldrás de la aplicación.", "Revocar")) return;
@@ -2356,40 +2799,46 @@ async function viewSessions() {
 async function viewAudit() {
   loading("Cargando auditoría…");
   try {
-    const rows = asList(await api("/api/audit"));
-    let secEvents = [], secResumen = {};
-    try {
-      const sec = await api("/api/security-events");
-      secEvents = asList(sec.events || sec);
-      secResumen = sec.resumen || {};
-    } catch { /* la auditoría se muestra aunque falle el detector */ }
-    const sevLabel = { alta: "Alta", media: "Media", baja: "Baja" };
-    const secHtml = `<section class="card"><h2>Eventos de seguridad detectados</h2>
-      <p class="muted">Intentos rechazados o patrones sospechosos: login fallido, token alterado, otra empresa, rol sin permiso, payload mal formado o enorme, inyección, XSS, archivo rechazado y límite de peticiones. No trae contraseñas ni tokens. Total reciente: ${esc(secResumen.total ?? secEvents.length)} (alta ${esc(secResumen.alta ?? 0)}, media ${esc(secResumen.media ?? 0)}, baja ${esc(secResumen.baja ?? 0)}).</p>
-      ${secEvents.length ? `<div class="table-wrap"><table>
-        <thead><tr><th scope="col">Severidad</th><th scope="col">Qué se detectó</th><th scope="col">Ruta</th><th scope="col">Veces</th><th scope="col">Cuándo</th></tr></thead>
-        <tbody>${secEvents.map((e) => `<tr>
-          <td data-label="Severidad"><strong>${esc(sevLabel[e.severity] || e.severity || "—")}</strong></td>
-          <td data-label="Qué se detectó">${esc(e.message || e.type || "—")}${e.actor_name ? `<br><span class="muted small">${esc(e.actor_name)}</span>` : ""}</td>
-          <td data-label="Ruta">${esc(e.method || "")} ${esc(e.path || "")} · HTTP ${esc(e.status ?? "")}${e.ip ? `<br><span class="muted small">IP ${esc(e.ip)}</span>` : ""}</td>
-          <td data-label="Veces">${esc(e.count ?? 1)}</td>
-          <td data-label="Cuándo" class="nowrap">${fmtDateTime(e.last_at || e.created_at)}</td>
-        </tr>`).join("")}</tbody></table></div>`
-      : emptyState("Sin eventos de seguridad recientes", "Si alguien intenta entrar sin permiso o mandar datos maliciosos, aparecerá aquí con su severidad.")}
-    </section>`;
-    vistaEl().innerHTML = secHtml + `<section class="card"><h2>Qué ha pasado</h2>
+    const auditResp = await api("/api/audit?" + pageParams("auditoria", new URLSearchParams({sort:"fecha",dir:"desc"}))); const rows = asList(auditResp); pagerMeta("auditoria", auditResp);
+    vistaEl().innerHTML = `<section class="card"><h2>Qué ha pasado</h2>
       <p class="muted">Registro de acciones importantes: quién hizo qué y cuándo. Sirve para explicar cierres, aprobaciones, reversos y conciliaciones. No se edita desde aquí.</p>
       ${rows.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Quién</th><th scope="col">Qué hizo</th><th scope="col">Cuándo</th></tr></thead>
         <tbody>${rows.map((r) => `<tr>
           <td data-label="Quién"><strong>${esc(r.actor_name || "Sistema")}</strong></td>
-          <td data-label="Qué hizo">${esc(r.summary || r.action || "—")}
-            </td>
+          <td data-label="Qué hizo" class="cell-memo">${memoCeldaHtml({ titulo: "Detalle de auditoría", subtitulo: `${r.actor_name || "Sistema"} · ${fmtDateTime(r.created_at)}`, secciones: [["Qué hizo", r.summary || r.action || "—"]], etiqueta: "Ver detalle" })}</td>
           <td data-label="Cuándo" class="nowrap">${fmtDateTime(r.created_at)}</td>
         </tr>`).join("")}</tbody></table></div>`
       : emptyState("Sin movimientos en auditoría", "Las acciones importantes (cierres, conciliaciones, sesiones) aparecerán aquí.")}
+      ${pagerHtml("auditoria")}
     </section>`;
+    bindPager("auditoria", viewAudit);
   } catch (err) { errorBox(err, "auditoria"); }
+}
+
+async function viewSecurityAudit() {
+  loading("Cargando eventos de seguridad…");
+  try {
+    const sec = await api("/api/security-events?" + pageParams("eventos-seguridad", new URLSearchParams({sort:"fecha",dir:"desc"}))); pagerMeta("eventos-seguridad", sec);
+    const secEvents = asList(sec.events || sec);
+    const secResumen = sec.resumen || {};
+    const sevLabel = { alta: "Alta", media: "Media", baja: "Baja" };
+    vistaEl().innerHTML = `<section class="card"><h2>Eventos de seguridad detectados</h2>
+      <p class="muted">Intentos rechazados o patrones sospechosos: login fallido, token alterado, otra empresa, rol sin permiso, payload mal formado o enorme, inyección, XSS, archivo rechazado y límite de peticiones. No trae contraseñas ni tokens. Total reciente: ${esc(secResumen.total ?? secEvents.length)} (alta ${esc(secResumen.alta ?? 0)}, media ${esc(secResumen.media ?? 0)}, baja ${esc(secResumen.baja ?? 0)}).</p>
+      ${secEvents.length ? `<div class="table-wrap"><table>
+        <thead><tr><th scope="col">Severidad</th><th scope="col">Qué se detectó</th><th scope="col">Ruta</th><th scope="col">Veces</th><th scope="col">Cuándo</th></tr></thead>
+        <tbody>${secEvents.map((e) => `<tr>
+          <td data-label="Severidad"><strong>${esc(sevLabel[e.severity] || e.severity || "—")}</strong></td>
+          <td data-label="Qué se detectó" class="cell-memo">${memoCeldaHtml({ titulo: "Evento de seguridad", subtitulo: fmtDateTime(e.last_at || e.created_at), secciones: [["Qué se detectó", e.message || e.type || "—"], ...(e.actor_name ? [["Usuario", e.actor_name]] : [])], etiqueta: "Ver detalle" })}</td>
+          <td data-label="Ruta" class="cell-memo">${memoCeldaHtml({ titulo: "Ruta del evento", subtitulo: fmtDateTime(e.last_at || e.created_at), secciones: [["Ruta", `${e.method || ""} ${e.path || ""} · HTTP ${e.status ?? ""}`], ...(e.ip ? [["IP", e.ip]] : [])], etiqueta: "Ver ruta" })}</td>
+          <td data-label="Veces">${esc(e.count ?? 1)}</td>
+          <td data-label="Cuándo" class="nowrap">${fmtDateTime(e.last_at || e.created_at)}</td>
+        </tr>`).join("")}</tbody></table></div>`
+      : emptyState("Sin eventos de seguridad recientes", "Si alguien intenta entrar sin permiso o mandar datos maliciosos, aparecerá aquí con su severidad.")}
+      ${pagerHtml("eventos-seguridad")}
+    </section>`;
+    bindPager("eventos-seguridad", viewSecurityAudit);
+  } catch (err) { errorBox(err, "seguridad"); }
 }
 
 /* ---------- Inicio ---------- */
@@ -2413,12 +2862,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 async function viewPeriods() {
   loading("Cargando periodos de conciliación…");
   try {
-    const periods = asList(await api("/api/accounting-periods"));
+    const periodsResp = await api("/api/accounting-periods?" + pageParams("periodos", new URLSearchParams({sort:"periodo",dir:"asc"})));
+    const periods = asList(periodsResp); pagerMeta("periodos", periodsResp);
+    const lastResp = await api("/api/accounting-periods?page=1&page_size=1&sort=periodo&dir=desc").catch(()=>({items:[]}));
+    const last = asList(lastResp)[0] || periods[periods.length - 1] || null;
     const now = new Date();
-    const last = periods[periods.length - 1];
     vistaEl().innerHTML = `
       <section class="card"><h2>Cómo funciona</h2>
-        <p><strong>Esto es conciliación de gastos, no contabilidad general.</strong> El cierre ordena el proceso y deja entrega limpia al contador. Un mes cerrado no se modifica. Si en el mes abierto cae un comprobante de un mes anterior, primero se revisa duplicado; si no lo es, queda <strong>extemporáneo</strong> esperando al contador y, si se aprueba, entra como <strong>ajuste separado</strong> en el mes abierto. Al cerrar, se abre el siguiente con <strong>saldos iniciales = saldos finales</strong> (banco, caja, proveedores, IVA y tránsito). Un error ya aprobado o de mes cerrado se corrige con <strong>reverso</strong> en el mes abierto, nunca borrando el original.</p>
+        <p><strong>Esto es conciliación de gastos, no contabilidad general.</strong> El cierre ordena el proceso y deja entrega limpia al contador. Un mes cerrado no se modifica. Si en el mes abierto cae un comprobante de un mes anterior, primero se revisa duplicado; si no lo es, queda <strong>extemporáneo</strong> esperando al administrador y, si se aprueba, entra como <strong>ajuste separado</strong> en el mes abierto. Al cerrar, se abre el siguiente con <strong>saldos iniciales = saldos finales</strong> (banco, caja, proveedores, IVA y tránsito). Un error ya aprobado o de mes cerrado se corrige con <strong>reverso</strong> en el mes abierto, nunca borrando el original.</p>
         ${canCloseExport() ? `<form id="form-periodo"><div class="grid-3">
           <div class="field"><label for="per-mes">Mes a abrir</label>
             <select id="per-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
@@ -2428,7 +2879,7 @@ async function viewPeriods() {
         <p class="form-error" id="per-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Abrir periodo</button></form>` : `<p class="muted">Tu rol puede consultar; abrir/cerrar periodos es de contador o administrador.</p>`}
       </section>
-      <section class="card"><h2>Periodos</h2>
+      <section class="card"><h2>Periodos (${pagerState("periodos").total})</h2>
         ${periods.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">Periodo</th><th scope="col">Estado</th><th scope="col">Cierres</th><th scope="col">Acciones</th></tr></thead>
           <tbody>${periods.map((p) => `<tr>
@@ -2438,10 +2889,11 @@ async function viewPeriods() {
             <td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-period-report="${esc(p.id)}">Ver revisión de cierre y saldos</button></td>
           </tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin periodos todavía", "Abre el primer mes de operación; de ahí los saldos se arrastran en cadena.", "")}
+        ${pagerHtml("periodos")}
         <div id="periodo-detalle"></div>
       </section>
       <section class="card"><h2>Reversos (corrección de errores)</h2>
-        <p class="muted">Reverso total o parcial en el periodo abierto; lo aprueba otra persona. Lo registra el contador o administrador con motivo obligatorio; aquí se aprueba o rechaza. Nunca se borra el documento original.</p>
+        <p class="muted">Reverso total o parcial en el periodo abierto. Lo registra el contador o administrador con motivo obligatorio; lo decide solo el administrador, en «Aprobaciones pendientes» o aquí. Nunca se borra el documento original.</p>
         <div id="reversos-lista"><p class="muted">Cargando reversos…</p></div>
       </section>
       ${last && last.period_month === 12 && last.status === "cerrado" && canCloseExport() ? `
@@ -2459,6 +2911,7 @@ async function viewPeriods() {
         viewPeriods();
       } catch (err) { const el = $("#per-error"); el.hidden = false; el.textContent = err.message || "No se pudo abrir el periodo."; }
     });
+    bindPager("periodos", viewPeriods);
     $$("[data-period-report]").forEach((b) => b.addEventListener("click", () => showPeriodReport(b.dataset.periodReport)));
     const annual = $("#btn-cierre-anual");
     if (annual) annual.addEventListener("click", async () => {
@@ -2484,7 +2937,7 @@ async function loadAdjustments() {
   const el = $("#reversos-lista");
   if (!el) return;
   try {
-    const items = asList(await api("/api/period-adjustments"));
+    const adjResp = await api("/api/period-adjustments?" + pageParams("reversos", new URLSearchParams({sort:"fecha",dir:"desc"}))); const items = asList(adjResp); pagerMeta("reversos", adjResp);
     el.innerHTML = items.length ? `<div class="table-wrap"><table>
       <thead><tr><th scope="col">Tipo</th><th scope="col">Origen → registro</th><th scope="col" class="num">Importe</th><th scope="col">Estado</th><th scope="col">Motivo y efecto</th><th scope="col">Acciones</th></tr></thead>
       <tbody>${items.map((a) => `<tr>
@@ -2492,13 +2945,14 @@ async function loadAdjustments() {
         <td data-label="Origen → registro">${esc(periodoHallazgo(a.origin_period))} → ${esc(periodoHallazgo(a.target_period))}</td>
         <td data-label="Importe" class="num">${money(a.amount_cents)}</td>
         <td data-label="Estado">${badge(a.status)}</td>
-        <td data-label="Motivo y efecto">${esc(a.reason)}<br><span class="muted small">${esc(a.effect || "")}</span></td>
-        <td data-label="Acciones" class="cell-actions">${a.status === "pendiente" && canCloseExport() && String(a.created_by || "") !== String((store.user || {}).id || "") ? `
+        <td data-label="Motivo y efecto" class="cell-memo">${memoCeldaHtml({ titulo: "Motivo y efecto del reverso", subtitulo: `${periodoHallazgo(a.origin_period)} → ${periodoHallazgo(a.target_period)} · ${money(a.amount_cents)}`, secciones: [["Motivo", a.reason || "Sin motivo registrado."], ["Efecto", a.effect || ""]], forzarBoton: true })}</td>
+        <td data-label="Acciones" class="cell-actions">${a.status === "pendiente" && isAdmin() && String(a.created_by || "") !== String((store.user || {}).id || "") ? `
           <button class="btn btn--ghost btn--sm" type="button" data-reversal-ok="${esc(a.id)}">Aprobar</button>
           <button class="btn btn--ghost btn--sm" type="button" data-reversal-no="${esc(a.id)}">Rechazar</button>`
-          : a.status === "pendiente" ? `<span class="muted small">Lo decide otra persona contador/admin${a.created_by_name ? " (lo pidió " + esc(a.created_by_name) + ")" : ""}.</span>` : ""}</td>
+          : a.status === "pendiente" ? `<span class="muted small">Lo decide solo el administrador${a.created_by_name ? " (lo pidió " + esc(a.created_by_name) + ")" : ""}.</span>` : ""}</td>
       </tr>`).join("")}</tbody></table></div>`
       : `<p class="muted">Sin reversos registrados.</p>`;
+    el.innerHTML += pagerHtml("reversos"); bindPager("reversos", loadAdjustments);
     const decide = async (id, decision) => {
       const reason = await motivoDialog({
         titulo: decision === "aprobado" ? "Aprobar reverso" : "Rechazar reverso",

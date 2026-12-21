@@ -2,6 +2,7 @@ package reconciliation_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -217,8 +218,12 @@ func TestReversalParcialSegregacionYExceso(t *testing.T) {
 	if adj.OriginMonth != 3 || adj.TargetMonth != 11 || adj.SignedEffectCents() != -4000 {
 		t.Fatalf("reverso trazable origen/destino: %+v", adj)
 	}
-	if _, err := svc.DecideReversal(context.Background(), contadorActor(), adj.ID, true, "ok"); err == nil {
-		t.Fatal("nadie aprueba su propio reverso")
+	if _, err := svc.DecideReversal(context.Background(), contadorActor(), adj.ID, true, "ok"); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("contador no decide reversos: %v", err)
+	}
+	otroContador := appreconciliation.Actor{ID: "u9", TenantID: "t1", Name: "Conta2", Role: "contador"}
+	if _, err := svc.DecideReversal(context.Background(), otroContador, adj.ID, true, "ok"); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("otro contador tampoco decide reversos: %v", err)
 	}
 	other := appreconciliation.Actor{ID: "u2", TenantID: "t1", Name: "Admin", Role: "admin"}
 	if _, err := svc.DecideReversal(context.Background(), other, adj.ID, true, "revisado contra original"); err != nil {

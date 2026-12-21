@@ -2,6 +2,7 @@ package reconciliation_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -187,26 +188,29 @@ func extempDoc() *rec.Document {
 	d.Extemporaneous = true
 	d.RequiresApproval = true
 	d.ApprovalStatus = "pendiente"
-	d.ReviewReason = "El comprobante es de noviembre 2026 y se está procesando en el lote de diciembre 2026: llegó extemporáneo y requiere aprobación de contador o administrador."
+	d.ReviewReason = "El comprobante es de noviembre 2026 y se está procesando en el lote de diciembre 2026: llegó extemporáneo y requiere aprobación del administrador."
 	return d
 }
 
-func TestApproveExtemporaneoSoloContadorOAdminConMotivo(t *testing.T) {
+func TestApproveExtemporaneoSoloAdminConMotivo(t *testing.T) {
 	repo := &findingsRepo{batch: decBatch("abierto"), doc: extempDoc()}
 	svc := appreconciliation.IngestionService{Repo: repo}
 	if _, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Aprobador", TenantID: "t1", Role: "aprobador"}, "d1", "aprobado", "ok"); err == nil {
 		t.Fatal("aprobador no aprueba extemporáneos")
 	}
-	if _, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", ""); err == nil {
+	if _, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", "ok"); !errors.Is(err, shared.ErrForbidden) {
+		t.Fatalf("contador no decide extemporáneos: %v", err)
+	}
+	if _, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "aprobado", ""); err == nil {
 		t.Fatal("aprobar extemporáneo sin motivo debe fallar")
 	}
-	got, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "aprobado", "Llegó tarde del proveedor, se registra en diciembre")
+	got, err := svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "aprobado", "Llegó tarde del proveedor, se registra en diciembre")
 	if err != nil || got.Status != "validado" || got.ReviewReason != "" || got.ApprovalStatus != "aprobado" {
 		t.Fatalf("aprobado extemporáneo valida: %+v err=%v", got, err)
 	}
 	// Rechazo queda en requiere_revision.
 	repo.doc = extempDoc()
-	got, err = svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}, "d1", "rechazado", "No corresponde a este lote")
+	got, err = svc.ApproveDocument(context.Background(), appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}, "d1", "rechazado", "No corresponde a este lote")
 	if err != nil || got.Status != "requiere_revision" || got.ApprovalStatus != "rechazado" {
 		t.Fatalf("rechazado: %+v err=%v", got, err)
 	}
@@ -219,7 +223,8 @@ func TestLoteCerradoBloqueaMutaciones(t *testing.T) {
 	repo := &findingsRepo{batch: decBatch("cerrado"), doc: doc}
 	svc := appreconciliation.IngestionService{Repo: repo, Storage: fakeStorage{[]byte("x")}}
 	contador := appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}
-	if _, err := svc.ApproveDocument(context.Background(), contador, "d1", "aprobado", "motivo"); err == nil || !strings.Contains(err.Error(), "cerrado") {
+	admin := appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}
+	if _, err := svc.ApproveDocument(context.Background(), admin, "d1", "aprobado", "motivo"); err == nil || !strings.Contains(err.Error(), "cerrado") {
 		t.Fatalf("aprobar en lote cerrado: %v", err)
 	}
 	if _, err := svc.SpotCheck(context.Background(), contador, "d1", "correcto"); err == nil || !strings.Contains(err.Error(), "cerrado") {

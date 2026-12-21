@@ -4,7 +4,7 @@ import "time"
 
 // Reverso / contra-asiento trazable. Nunca se borra ni se edita el
 // documento original ni un mes cerrado: el error se corrige con un ajuste
-// en el periodo abierto donde se detecta, aprobado por otra persona, y su
+// en el periodo abierto donde se detecta, aprobado por el administrador, nunca por quien lo creó, y su
 // efecto entra en saldos de ese periodo y se arrastra al siguiente.
 // Reverso total o parcial; reverso de reverso enlaza al ajuste original.
 const (

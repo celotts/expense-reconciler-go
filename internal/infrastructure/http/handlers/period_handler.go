@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
 	apprec "expense-reconciler-go/internal/application/reconciliation"
+	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
 	"expense-reconciler-go/internal/infrastructure/http/dto"
 	"expense-reconciler-go/internal/infrastructure/http/middleware"
@@ -17,9 +19,32 @@ type PeriodHandler struct {
 }
 
 func (h PeriodHandler) List(w http.ResponseWriter, r *http.Request) {
+	p, paginated, ok := parsePage(w, r, map[string]string{"periodo": "", "estado": "", "fecha": ""}, "periodo", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListAccountingPeriodsPage(ctx context.Context, tenantID string, p shared.PageRequest) ([]rec.AccountingPeriod, int64, error)
+		}
+		if repo, isPager := h.Service.Repo.(pager); isPager {
+			items, total, err := repo.ListAccountingPeriodsPage(r.Context(), middleware.TenantID(r.Context()), p)
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			writePage(w, items, p, total)
+			return
+		}
+	}
 	items, err := h.Service.List(r.Context(), middleware.ActorFrom(r.Context()))
 	if err != nil {
 		WriteError(w, err)
+		return
+	}
+	if paginated {
+		pageItems, total := slicePage(items, p)
+		writePage(w, pageItems, p, total)
 		return
 	}
 	WriteJSON(w, http.StatusOK, items)
@@ -135,9 +160,32 @@ func (h PeriodHandler) CreateReversal(w http.ResponseWriter, r *http.Request) {
 func (h PeriodHandler) ListAdjustments(w http.ResponseWriter, r *http.Request) {
 	year, _ := strconv.Atoi(r.URL.Query().Get("target_year"))
 	month, _ := strconv.Atoi(r.URL.Query().Get("target_month"))
+	p, paginated, ok := parsePage(w, r, map[string]string{"fecha": "", "monto": "", "estado": ""}, "fecha", "desc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListPeriodAdjustmentsPage(ctx context.Context, tenantID string, targetYear, targetMonth int, p shared.PageRequest) ([]rec.PeriodAdjustment, int64, error)
+		}
+		if repo, isPager := h.Service.Repo.(pager); isPager {
+			items, total, err := repo.ListPeriodAdjustmentsPage(r.Context(), middleware.TenantID(r.Context()), year, month, p)
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			writePage(w, items, p, total)
+			return
+		}
+	}
 	items, err := h.Service.ListAdjustments(r.Context(), middleware.ActorFrom(r.Context()), year, month)
 	if err != nil {
 		WriteError(w, err)
+		return
+	}
+	if paginated {
+		pageItems, total := slicePage(items, p)
+		writePage(w, pageItems, p, total)
 		return
 	}
 	WriteJSON(w, http.StatusOK, items)

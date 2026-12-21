@@ -6,7 +6,7 @@
 <meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
 <title>Expense Reconciler · Go</title>
 <!-- Sin fuentes externas: pila del sistema en styles.css, CSP font-src 'self'. -->
-<link rel="stylesheet" href="styles.css?v=20261218-p0-front">
+<link rel="stylesheet" href="styles.css?v=20261219-logo-check-proporcion">
 </head>
 <body>
 <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
@@ -14,7 +14,7 @@
 <!-- ============ AUTENTICACIÓN ============ -->
 <section id="vista-auth" class="auth" aria-labelledby="auth-titulo">
   <div class="auth__panel">
-    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
+    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span class="brand__text"><span class="brand__name">Expense Reconciler</span><span class="go-badge" title="Versión en Go">Go</span></span></div>
     <h1 id="auth-titulo">Concilia tus comprobantes con el banco, sin perder el original.</h1>
     <p class="auth__sub">Sube CFDI y tickets, importa movimientos, concilia por lote y deja la diferencia explicada para el cierre mensual.</p>
 
@@ -81,7 +81,7 @@
 <!-- ============ APLICACIÓN ============ -->
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Navegación principal">
-    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
+    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span class="brand__text"><span class="brand__name">Expense Reconciler</span><span class="go-badge" title="Versión en Go">Go</span></span></div>
     <p class="sidebar__tenant" id="tenant-info"></p>
     <nav id="nav-lateral"></nav>
     <div class="sidebar__user">
@@ -136,6 +136,6 @@
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="app.js?v=20261219-deteccion-ataques" defer></script>
+<script src="app.js?v=20261220-estado-concepto-detalle" defer></script>
 </body>
 </html>
