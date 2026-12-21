@@ -1924,7 +1924,7 @@ function statementComparisonHtml(st, linked) {
   const diff = st.balance_difference_cents;
   const cuadra = diff != null && Number(diff) === 0;
   const linkedOk = Number(st.linked_count || 0) + Number(st.duplicates_count || 0) >= Number(st.parsed_count || 0);
-  return `<div class="table-wrap"><table>
+  return `<div class="table-wrap statement-summary-wrap"><table class="statement-summary">
     <thead><tr><th scope="col">Comparación</th><th scope="col" class="num">Documento</th><th scope="col" class="num">Importado en BD</th></tr></thead>
     <tbody>
       <tr><td>Renglones del documento${cero ? ` (${Number(st.parsed_count || 0) - cero} monetario(s) + ${cero} en $0)` : ""}</td><td class="num">${esc(st.parsed_count ?? 0)}</td><td class="num">${esc(st.linked_count ?? 0)} ligado(s)${Number(st.duplicates_count) ? ` · ${esc(st.duplicates_count)} duplicado(s)` : ""}</td></tr>
@@ -1964,34 +1964,56 @@ async function openStatementViewer(st) {
     // respeta tal cual llega; no se reordena en el navegador.
     const linked = (detail && detail.transactions) || [];
     const docHtml = isPdf
-      ? `<iframe id="statement-pdf" class="pdf-frame" style="min-height:70vh;width:100%" src="${statementUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF original del estado de cuenta"></iframe>`
-      : `<pre id="statement-text" tabindex="0" aria-label="CSV original del estado de cuenta" style="max-height:70vh;overflow:auto">${esc(await blob.text())}</pre>`;
+      ? `<iframe id="statement-pdf" class="pdf-frame statement-pdf" src="${statementUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF original del estado de cuenta"></iframe>`
+      : `<pre id="statement-text" class="statement-text" tabindex="0" aria-label="CSV original del estado de cuenta">${esc(await blob.text())}</pre>`;
     box.innerHTML = `<div class="toolbar"><h2 style="margin:0">Documento vs importado</h2>
         <span class="muted small">${esc(st.file_name || "")}</span>
         <button class="btn btn--ghost btn--sm" type="button" id="statement-download">Descargar original</button>
         <button class="btn btn--ghost btn--sm" type="button" id="statement-close">Cerrar visor</button></div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem;align-items:start">
-        <section aria-label="Documento original"><div class="toolbar" style="align-items:center"><h3 style="margin:0">Documento original (intacto)</h3>
+      <div class="statement-compare-summary">${statementComparisonHtml(st, linked)}</div>
+      <div class="statement-compare">
+        <section class="statement-compare__doc" aria-label="Documento original"><div class="toolbar statement-panel-head" style="align-items:center"><h3 style="margin:0">Documento original (intacto)</h3>
           <span class="zoom-controls" role="group" aria-label="Zoom del documento">
             <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-out" aria-label="Alejar documento">−</button>
-            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-reset" aria-label="Zoom al 100 por ciento">Ajustar ancho</button>
+            <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-reset" aria-label="Zoom al 100 por ciento">100%</button>
             <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-in" aria-label="Acercar documento">+</button>
             <button class="btn btn--ghost btn--sm" type="button" id="statement-zoom-fit">Ajustar ancho</button>
-          </span></div>${docHtml}</section>
-        <section aria-label="Movimientos importados"><h3>Lo importado</h3>
-          ${statementComparisonHtml(st, linked)}
-          <p class="muted small" role="status">Mostrando <strong>${linked.length}</strong> de <strong>${esc(st.parsed_count ?? linked.length)}</strong> renglón(es) del documento, en el orden del estado de cuenta (# = renglón en el documento; incluye renglones en $0 sin cargo ni depósito, que no suman). ${linked.length < Number(st.parsed_count || 0) ? " Los que faltan pueden ser duplicados de una importación anterior o errores al importar; vuelve a subir el mismo archivo para ligarlos sin duplicarlos." : ""}</p>
-          ${linked.length ? `<div class="table-wrap" style="max-height:70vh;overflow:auto"><table>
-            <thead><tr><th scope="col">#</th><th scope="col">Fecha</th><th scope="col">Concepto (como en el documento)</th><th scope="col">Detalle / referencia</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Saldo</th></tr></thead>
+          </span></div><div class="statement-doc-scroll">${docHtml}</div></section>
+        <section class="statement-compare__data" aria-label="Movimientos importados"><div class="toolbar statement-panel-head"><h3 style="margin:0">Movimientos del lote</h3>
+          <label class="statement-sync"><input type="checkbox" id="statement-sync-scroll" ${isPdf ? "disabled title=\"El PDF se desplaza dentro de su visor; la tabla se desplaza aparte\"" : ""}> Desplazar juntos</label></div>
+          <p class="muted small statement-count" role="status">Mostrando <strong>${linked.length}</strong> de <strong>${esc(st.parsed_count ?? linked.length)}</strong> renglón(es) del documento, en el orden del estado de cuenta (# = renglón en el documento; incluye renglones en $0 sin cargo ni depósito, que no suman). ${linked.length < Number(st.parsed_count || 0) ? " Los que faltan pueden ser duplicados de una importación anterior o errores al importar; vuelve a subir el mismo archivo para ligarlos sin duplicarlos." : ""}</p>
+          ${linked.length ? `<div class="table-wrap statement-table-wrap" id="statement-table-scroll" tabindex="0" aria-label="Movimientos importados, desplázate para cotejar"><table class="statement-table">
+            <colgroup><col class="st-col-num"><col class="st-col-fecha"><col class="st-col-concepto"><col class="st-col-detalle"><col class="st-col-monto"><col class="st-col-saldo"></colgroup>
+            <thead><tr><th scope="col">#</th><th scope="col">Fecha</th><th scope="col">Concepto</th><th scope="col">Detalle</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Saldo</th></tr></thead>
             <tbody>${linked.map((t, i) => `<tr><td>${esc(t.statement_seq || i + 1)}</td><td class="nowrap">${fmtDate(t.txn_date)}</td>
-              <td>${esc(t.description || "—")}${t.status === "ignorado" ? ` <span class="badge">Sin cargo ni depósito · no suma</span>` : ""}</td>
-              <td class="muted small">${esc(t.reference || "—")}</td>
+              <td class="statement-concepto"><span class="memo-resumen">${esc(t.description || "—")}</span>${t.status === "ignorado" ? `<span class="badge statement-nosuma" title="Sin cargo ni depósito en el documento; no suma">No suma</span>` : ""}</td>
+              <td class="cell-memo statement-detalle">${memoCeldaHtml({ titulo: "Detalle del movimiento", subtitulo: fmtDate(t.txn_date), resumen: " ", secciones: [["Concepto", t.description || "—"], ["Detalle / referencia", t.reference || ""], ["Monto", money(t.amount_cents)], ["Saldo después", t.balance_cents == null ? "" : money(t.balance_cents)]], etiqueta: "Ver detalle", forzarBoton: !!(t.reference && String(t.reference).trim()) })}</td>
               <td class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
               <td class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td></tr>`).join("")}</tbody></table></div>`
             : `<p class="muted">Este documento no tiene movimientos ligados en este lote (puede ser duplicado de una importación anterior o no se reconoció ninguno).</p>`}
         </section>
       </div>`;
     $("#statement-close").addEventListener("click", () => { box.hidden = true; box.innerHTML = ""; });
+    // Cotejo: cada panel se desplaza por su cuenta; en CSV se puede
+    // sincronizar el avance proporcional con la tabla. El visor PDF del
+    // navegador no expone su desplazamiento, así que ahí quedan aparte.
+    const syncToggle = $("#statement-sync-scroll");
+    const tableScroll = $("#statement-table-scroll");
+    const textScroll = $("#statement-text");
+    if (syncToggle && tableScroll && textScroll) {
+      let syncing = false;
+      const syncFrom = (from, to) => {
+        if (!syncToggle.checked || syncing) return;
+        const fromMax = from.scrollHeight - from.clientHeight;
+        const toMax = to.scrollHeight - to.clientHeight;
+        if (fromMax <= 0 || toMax <= 0) return;
+        syncing = true;
+        to.scrollTop = (from.scrollTop / fromMax) * toMax;
+        requestAnimationFrame(() => { syncing = false; });
+      };
+      tableScroll.addEventListener("scroll", () => syncFrom(tableScroll, textScroll), { passive: true });
+      textScroll.addEventListener("scroll", () => syncFrom(textScroll, tableScroll), { passive: true });
+    }
     // Zoom del documento intacto: botones − / 100% / + / Ajustar ancho.
     // PDF: parámetro zoom del visor del navegador; CSV: tamaño de letra.
     const zoomLevels = [50, 75, 100, 125, 150, 200, 300];
@@ -1999,7 +2021,7 @@ async function openStatementViewer(st) {
     const zoomLabel = $("#statement-zoom-reset");
     const applyStatementZoom = () => {
       const zoom = zoomLevels[zoomIdx];
-      zoomLabel.textContent = zoomFit ? "Ajustar ancho" : zoom + "%";
+      zoomLabel.textContent = zoomFit ? "100%" : zoom + "%";
       const frame = $("#statement-pdf");
       if (frame) frame.src = statementUrl + "#toolbar=1&navpanes=0&" + (zoomFit ? "view=FitH" : "zoom=" + zoom);
       const text = $("#statement-text");
@@ -2041,58 +2063,74 @@ async function viewTransactions() {
     try { statements = asList(await api("/api/bank-statements?batch_id=" + encodeURIComponent(store.batchId))); }
     catch (e) { statementsError = e.message || "No se pudieron cargar los estados de cuenta en custodia."; }
     const today = new Date().toISOString().slice(0, 10);
-    vistaEl().innerHTML = `
-      <section class="card"><div class="toolbar">
-        ${batchSelectorHtml("txn-lote")}
-        <div class="field"><label for="txn-estado">Estado</label>
-          <select id="txn-estado"><option value="">Todos</option>
-            ${["sin_conciliar", "conciliado", "ignorado"].map((s) =>
-              `<option value="${s}" ${txnFilter.status === s ? "selected" : ""}>${STATUS[s][0]}</option>`).join("")}
-          </select></div>
-      </div></section>
-      ${canCapture() ? `<section class="card"><h2>Importar movimientos (CSV o PDF del banco)</h2>
-        <p class="muted">Sube el estado de cuenta en CSV o PDF de tu banco para este lote. Te diremos cuántos entraron, cuántos eran duplicados y si hubo errores. Sin movimientos no se puede conciliar: cada comprobante necesita su cargo.</p>
-        <form id="form-import"><div class="toolbar">
+    vistaEl().innerHTML = `<div class="movimientos-page">
+      <section class="card mov-contexto" aria-label="Lote y filtro">
+        <div class="mov-contexto__campos">
+          ${batchSelectorHtml("txn-lote")}
+          <div class="field"><label for="txn-estado">Estado</label>
+            <select id="txn-estado"><option value="">Todos</option>
+              ${["sin_conciliar", "conciliado", "ignorado"].map((st) =>
+                `<option value="${st}" ${txnFilter.status === st ? "selected" : ""}>${STATUS[st][0]}</option>`).join("")}
+            </select></div>
+        </div>
+        <p class="mov-contexto__nota">El listado sigue el orden del estado de cuenta, renglón por renglón.</p>
+      </section>
+      <div class="mov-grid${canCapture() ? "" : " mov-grid--una"}">
+      ${canCapture() ? `<section class="card mov-paso">
+        <div class="mov-paso__head"><span class="mov-paso__num" aria-hidden="true">1</span>
+          <div><h2>Importar estado de cuenta</h2>
+          <p class="muted small">CSV o PDF del banco, para este lote. El original queda guardado intacto.</p></div></div>
+        <form id="form-import">
           <div class="field"><label for="import-file">Archivo CSV o PDF</label>
             <input id="import-file" type="file" required></div>
-          <button class="btn btn--primary" type="submit" id="import-btn">Importar</button>
-        </div><div id="import-progress" hidden></div><div id="import-result" role="status"></div></form>
-        <details style="margin-top:1rem"><summary><strong>Captura manual</strong> de un movimiento</summary>
-        <form id="form-txn-manual" style="margin-top:1rem"><div class="grid-3">
+          <button class="btn btn--primary btn--block" type="submit" id="import-btn">Importar movimientos</button>
+          <div id="import-progress" hidden></div><div id="import-result" role="status"></div></form>
+        <details class="mov-manual"><summary>Captura manual de un movimiento</summary>
+        <form id="form-txn-manual"><div class="grid-2">
           <div class="field"><label for="tm-fecha">Fecha</label><input id="tm-fecha" name="txn_date" type="date" value="${today}" required></div>
-          <div class="field"><label for="tm-desc">Descripción</label><input id="tm-desc" name="description" required placeholder="Ej. Pago con tarjeta…"></div>
+          <div class="field"><label for="tm-monto">Monto (MXN)</label>
+            <input id="tm-monto" name="amount" inputmode="decimal" required placeholder="-1234.56">
+            <span class="hint">Cargo negativo, abono positivo.</span></div>
+          <div class="field field--full"><label for="tm-desc">Descripción</label><input id="tm-desc" name="description" required placeholder="Ej. Pago con tarjeta…"></div>
           <div class="field"><label for="tm-ref">Referencia</label><input id="tm-ref" name="reference" placeholder="Opcional"></div>
-          <div class="field"><label for="tm-monto">Monto (MXN): cargo negativo, abono positivo</label>
-            <input id="tm-monto" name="amount" inputmode="decimal" required placeholder="-1234.56"></div>
-          <div class="field"><label for="tm-saldo">Saldo después (MXN, opcional)</label>
-            <input id="tm-saldo" name="balance" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="tm-saldo">Saldo después (MXN)</label>
+            <input id="tm-saldo" name="balance" inputmode="decimal" placeholder="Opcional"></div>
         </div>
         <p class="form-error" id="tm-error" role="alert" hidden></p>
-        <button class="btn btn--primary" type="submit">Guardar movimiento</button></form></details>
+        <button class="btn btn--ghost" type="submit">Guardar movimiento</button></form></details>
       </section>` : ""}
-      <section class="card"><h2>Estados de cuenta en custodia (${statements.length})</h2>
-        <p class="muted">El documento original queda guardado intacto. Ábrelo para compararlo lado a lado contra los movimientos y totales importados.</p>
+      <section class="card mov-paso">
+        <div class="mov-paso__head"><span class="mov-paso__num" aria-hidden="true">${canCapture() ? "2" : "1"}</span>
+          <div><h2>Documento en custodia <span class="mov-count">${statements.length}</span></h2>
+          <p class="muted small">Compara el original, lado a lado, contra lo importado.</p></div></div>
         ${statementsError ? `<p class="form-error" role="alert">No se pudo cargar la custodia: ${esc(statementsError)}</p>`
-          : statements.length ? statements.map((st) => `<div class="toolbar" style="align-items:center">
-          <strong>${esc(st.file_name || "Estado de cuenta")}</strong>
-          <span class="muted small">${st.status === "error" ? "No se reconocieron movimientos" : `${esc(st.parsed_count ?? 0)} movimiento(s) · neto ${money(st.net_cents)}`}${st.first_txn_date ? ` · ${fmtDate(st.first_txn_date)} a ${fmtDate(st.last_txn_date)}` : ""}</span>
-          <button class="btn btn--primary btn--sm" type="button" data-statement-view="${esc(st.id)}">Ver documento y comparar</button>
-        </div>`).join("")
-          : `<p class="muted">Todavía no hay documento en custodia para este lote. Si los movimientos se importaron antes, vuelve a subir el mismo PDF o CSV arriba: los movimientos repetidos se marcan duplicados y el documento queda guardado para comparar.</p>`}
+          : statements.length ? `<ul class="mov-docs">${statements.map((st) => `<li class="mov-doc">
+          <div class="mov-doc__main">
+            <strong class="mov-doc__name" title="${esc(st.file_name || "Estado de cuenta")}">${esc(st.file_name || "Estado de cuenta")}</strong>
+            <span class="muted small">${st.status === "error" ? "No se reconocieron movimientos" : `${esc(st.parsed_count ?? 0)} movimiento(s) · neto ${money(st.net_cents)}`}${st.first_txn_date ? ` · ${fmtDate(st.first_txn_date)} a ${fmtDate(st.last_txn_date)}` : ""}</span>
+          </div>
+          <span class="badge ${st.status === "error" ? "badge--bad" : "badge--ok"}">${st.status === "error" ? "Revisar" : "Guardado"}</span>
+          <button class="btn btn--primary btn--sm" type="button" data-statement-view="${esc(st.id)}">Ver y comparar</button>
+        </li>`).join("")}</ul>`
+          : `<p class="mov-vacio">Aún no hay documento para este lote. Importa el estado de cuenta y aquí podrás abrirlo para comparar.</p>`}
       </section>
+      </div>
       <section class="card" id="statement-viewer" hidden></section>
-      <section class="card"><h2>Movimientos del lote (${pagerState("movimientos").total})</h2>
-        ${txns.length ? `<div class="table-wrap"><table>
-          <thead><tr><th scope="col">Fecha</th><th scope="col">Descripción</th><th scope="col">Referencia</th>
+      <section class="card mov-tabla-card">
+        <div class="mov-tabla-head">
+          <h2>Movimientos del lote <span class="mov-count">${pagerState("movimientos").total}</span></h2>
+          <p class="muted small">Concepto corto; el detalle completo está en «Ver detalle».</p>
+        </div>
+        ${txns.length ? `<div class="table-wrap mov-table-wrap" tabindex="0" aria-label="Movimientos del lote, desplázate para cotejar"><table class="mov-table">
+          <thead><tr><th scope="col">Fecha</th><th scope="col">Concepto</th>
           <th scope="col">Estado</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Conciliado</th>
-          <th scope="col" class="num">Saldo</th><th scope="col">Acciones</th></tr></thead>
+          <th scope="col" class="num">Saldo</th><th scope="col"><span class="sr-only">Acciones</span></th></tr></thead>
           <tbody>${txns.map((t) => `<tr>
-            <td data-label="Fecha" class="nowrap">${fmtDate(t.txn_date)}</td>
-            <td data-label="Descripción" class="cell-memo">${memoCeldaHtml({ titulo: "Descripción del movimiento", subtitulo: fmtDate(t.txn_date), secciones: [["Descripción", t.description || "—"]], etiqueta: "Ver descripción" })}</td>
-            <td data-label="Referencia" class="cell-memo">${memoCeldaHtml({ titulo: "Referencia del movimiento", subtitulo: fmtDate(t.txn_date), secciones: [["Referencia", t.reference || "—"]], etiqueta: "Ver referencia" })}</td>
-            <td data-label="Estado">${badge(t.status)}</td>
-            <td data-label="Monto" class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
-            <td data-label="Conciliado" class="num">${money(t.matched_cents)}</td>
+            <td data-label="Fecha" class="mov-fecha"><span class="nowrap">${fmtDate(t.txn_date)}</span>${t.statement_seq ? `<span class="muted small mov-seq">Renglón ${esc(t.statement_seq)}</span>` : ""}</td>
+            <td data-label="Concepto" class="cell-memo mov-concepto">${memoCeldaHtml({ titulo: "Detalle del movimiento", subtitulo: fmtDate(t.txn_date), secciones: [["Concepto", t.description || "—"], ["Detalle / referencia", t.reference || ""], ["Monto", money(t.amount_cents)], ["Saldo después", t.balance_cents == null ? "" : money(t.balance_cents)]], etiqueta: "Ver detalle", forzarBoton: !!(t.reference && String(t.reference).trim()) })}</td>
+            <td data-label="Estado" class="mov-estado">${badge(t.status)}${Number(t.amount_cents) === 0 ? `<span class="muted small mov-nosuma">Sin cargo ni depósito · no suma</span>` : ""}</td>
+            <td data-label="Monto" class="num mov-monto ${Number(t.amount_cents) < 0 ? "neg" : Number(t.amount_cents) > 0 ? "pos" : "muted"}">${money(t.amount_cents)}</td>
+            <td data-label="Conciliado" class="num ${Number(t.matched_cents) ? "" : "muted"}">${Number(t.matched_cents) ? money(t.matched_cents) : "—"}</td>
             <td data-label="Saldo" class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td>
             <td data-label="Acciones" class="cell-actions">
               ${canCapture() && t.status !== "conciliado" ? (t.status === "ignorado"
@@ -2101,7 +2139,7 @@ async function viewTransactions() {
             </td></tr>`).join("")}</tbody></table></div>`
         : emptyState("Sin movimientos con ese filtro", "Importa arriba el estado de cuenta CSV o PDF del banco, captura un movimiento manual, o cambia el filtro de estado.")}
         ${pagerHtml("movimientos")}
-      </section>`;
+      </section></div>`;
     bindBatchSelector("txn-lote", () => { pagerState("movimientos").page = 1; viewTransactions(); });
     bindPager("movimientos", viewTransactions);
     $$("[data-statement-view]").forEach((b) => b.addEventListener("click", () => {
@@ -2129,7 +2167,7 @@ async function viewTransactions() {
           <strong>${esc(r.duplicates ?? 0)}</strong> duplicado(s) omitido(s),
           <strong>${errorCount}</strong> error(es).</p>
           ${errors.length ? `<ul>${errors.slice(0, 20).map((e) => `<li>${esc(typeof e === "string" ? e : (e.message || JSON.stringify(e)))}</li>`).join("")}</ul>` : ""}
-          ${r.statement ? `<p class="muted small">El documento original quedó en custodia: justo arriba de «Movimientos del lote», en «Estados de cuenta en custodia», puedes verlo y compararlo contra lo importado.</p>` : ""}`;
+          ${r.statement ? `<p class="muted small">El documento original quedó en custodia: justo arriba de «Movimientos del lote», en «Documento en custodia», puedes verlo y compararlo contra lo importado.</p>` : ""}`;
         toast("Importación terminada.");
         setTimeout(viewTransactions, 1600);
       } catch (err) { result.innerHTML = `<p class="form-error" role="alert"><strong>No se importó el estado de cuenta.</strong> ${esc(err.message)}</p>`; }
