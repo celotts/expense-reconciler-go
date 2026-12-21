@@ -13,9 +13,6 @@ type RegisterRequest struct {
 	Email       string `json:"email"`
 	Password    string `json:"password"`
 }
-type RefreshRequest struct {
-	RefreshToken string `json:"refresh_token"`
-}
 type FundingRequest struct {
 	Name                string `json:"name"`
 	Type                string `json:"type"`
@@ -24,6 +21,8 @@ type FundingRequest struct {
 	Currency            string `json:"currency"`
 	OpeningBalanceCents int64  `json:"opening_balance_cents"`
 	FixedFundCents      int64  `json:"fixed_fund_cents"`
+	CreditLimitCents    int64  `json:"credit_limit_cents"`
+	ResponsibleName     string `json:"responsible_name"`
 	Active              *bool  `json:"active"`
 }
 type BatchRequest struct {
@@ -43,6 +42,7 @@ type ReasonRequest struct {
 }
 type DocumentRequest struct {
 	BatchID               string  `json:"batch_id"`
+	FundingSourceID       string  `json:"funding_source_id"`
 	Kind                  string  `json:"kind"`
 	IssuerRFC             string  `json:"issuer_rfc"`
 	IssuerName            string  `json:"issuer_name"`
@@ -106,4 +106,35 @@ type CreateUserRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Role     string `json:"role"`
+}
+
+// ProfileRequest: Mi perfil solo edita el nombre propio. Correo, rol y
+// estado los decide el administrador (campos extra = 400 por Decode).
+type ProfileRequest struct {
+	Name string `json:"name"`
+}
+
+// UpdateUserRequest: edición del administrador. Punteros para distinguir
+// "no viene" de un valor; active=false desactiva sin borrar historial.
+type UpdateUserRequest struct {
+	Name   *string `json:"name"`
+	Role   *string `json:"role"`
+	Active *bool   `json:"active"`
+}
+
+type PeriodRequest struct {
+	PeriodYear  int `json:"period_year"`
+	PeriodMonth int `json:"period_month"`
+}
+type AnnualCloseRequest struct {
+	Year   int    `json:"year"`
+	Reason string `json:"reason"`
+}
+type ReversalRequest struct {
+	TargetYear           int    `json:"target_year"`
+	TargetMonth          int    `json:"target_month"`
+	AmountCents          int64  `json:"amount_cents"`
+	IVACents             int64  `json:"iva_cents"`
+	Reason               string `json:"reason"`
+	OriginalAdjustmentID string `json:"original_adjustment_id"`
 }

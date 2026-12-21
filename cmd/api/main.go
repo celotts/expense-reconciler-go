@@ -38,20 +38,20 @@ func main() {
 	if err := app.Migrate(ctx); err != nil {
 		log.Fatalf("migraciones: %v", err)
 	}
-	if cfg.SeedDemo {
+	if cfg.SeedDemo && cfg.DemoAllowed() {
 		if err := app.SeedDemo(ctx); err != nil {
 			log.Fatalf("seed demo: %v", err)
 		}
-		log.Println("demo sembrada (SEED_DEMO=true): acceso demo local disponible en el login")
+		log.Println("demo sembrada (SEED_DEMO=true en local/test): acceso demo disponible en el login")
 	} else {
 		// Sin demo no debe quedar la puerta trasera sembrada de antes:
 		// se desactivan las cuentas demo y se revocan sus sesiones.
 		if n, err := app.DisableDemo(ctx); err != nil {
 			log.Printf("no se pudieron desactivar las cuentas demo: %v", err)
 		} else if n > 0 {
-			log.Printf("demo desactivada (SEED_DEMO=false): %d cuenta(s) demo desactivadas y sesiones revocadas", n)
+			log.Printf("demo desactivada: %d cuenta(s) demo desactivadas y sesiones revocadas", n)
 		} else {
-			log.Println("demo desactivada (SEED_DEMO=false): el login no anuncia credenciales demo")
+			log.Println("demo desactivada: el login no anuncia credenciales demo")
 		}
 	}
 	srv := app.Server()

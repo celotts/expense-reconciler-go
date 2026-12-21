@@ -20,3 +20,4 @@ func (e *AppError) Unwrap() error { return e.Kind }
 func Validation(msg string) error { return &AppError{ErrValidation, msg} }
 func Conflict(msg string) error   { return &AppError{ErrConflict, msg} }
 func NotFound(msg string) error   { return &AppError{ErrNotFound, msg} }
+func Forbidden(msg string) error  { return &AppError{ErrForbidden, msg} }

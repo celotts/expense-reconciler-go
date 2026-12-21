@@ -1,4 +1,4 @@
-.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test vet fmt backup restore limpiar-tickets limpiar-datos
+.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup backup-verify restore restore-test limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
 
 COMPOSE = docker compose --env-file .env -f deployments/docker-compose.yml
 COMPOSE_IA = docker compose --env-file .env -f deployments/docker-compose.yml -f deployments/docker-compose.ia.yml
@@ -8,7 +8,7 @@ COMPOSE_IA = docker compose --env-file .env -f deployments/docker-compose.yml -f
 	@echo "Se creó .env desde .env.example (revisa JWT_SECRET antes de producción)."
 
 up: .env
-	@if grep -qi '^SEED_DEMO=false' .env; then echo "Aviso: SEED_DEMO=false en .env, el acceso demo no existirá ni se anunciará en el login. Para desarrollo local pon SEED_DEMO=true."; fi
+	@if ! grep -qi '^SEED_DEMO=true' .env; then echo "Aviso: SEED_DEMO no está en true en .env (falta o está en false), el acceso demo no existirá y entrarás a tu empresa real. Para la demo local pon SEED_DEMO=true y APP_ENV=local, luego make demo-reset."; fi
 	$(COMPOSE) up --build -d
 	@echo "App en http://localhost:8083  (base de datos en localhost:5436)"
 
@@ -44,8 +44,12 @@ ps:
 ps-ia:
 	$(COMPOSE_IA) ps
 
+# Las pruebas viven en test/ (espejo del proyecto, ver test/README.md).
 test:
 	go test ./...
+
+test-cover:
+	go test -coverpkg=./... ./test/...
 
 vet:
 	go vet ./...
@@ -53,23 +57,49 @@ vet:
 fmt:
 	gofmt -w .
 
+# Respaldo COMPLETO: base de datos + archivos originales + SHA-256.
+# BACKUP_EXTERNAL=/ruta opcional copia la carpeta fuera del proyecto.
 backup: .env
-	mkdir -p backups
-	$(COMPOSE) exec -T postgres pg_dump -U $${POSTGRES_USER:-expense} $${POSTGRES_DB:-expense} > backups/gastos-$$(date +%Y%m%d-%H%M%S).sql
-	@echo "Respaldo guardado en backups/"
+	sh scripts/backup.sh "$(BACKUP_EXTERNAL)"
 
+backup-verify:
+	@test -n "$(BACKUP)" || (echo "Uso: make backup-verify BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	sh scripts/restore-test.sh "$(BACKUP)" --verify-only
+
+# Restauración de prueba AISLADA: no toca base ni archivos reales.
+restore-test:
+	@test -n "$(BACKUP)" || (echo "Uso: make restore-test BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	sh scripts/restore-test.sh "$(BACKUP)"
+
+# Restauración REAL destructiva: exige confirmación y crea respaldo previo.
 restore: .env
-	@test -n "$(FILE)" || (echo "Uso: make restore FILE=backups/gastos-AAAAMMDD-HHMMSS.sql" && exit 1)
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} < $(FILE)
+	@test -n "$(BACKUP)" || (echo "Uso: CONFIRMAR_RESTORE=si make restore BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	CONFIRMAR_RESTORE="$(CONFIRMAR_RESTORE)" sh scripts/restore.sh "$(BACKUP)"
 
-# Solo desarrollo: borra tickets, movimientos, conciliaciones y auditoría.
-# Conserva empresa, usuarios, contraseñas, fuentes y lotes.
+# Solo desarrollo: borra tickets/documentos y lo que solo existe por ellos:
+# conciliaciones, movimientos, hallazgos (000010), reversos (000011) y
+# solicitudes no-duplicado (000012).
+# Lista explícita sin CASCADE para no llevarse lotes, periodos ni saldos.
+# Conserva empresa, usuarios, contraseñas, fuentes, lotes, periodos y saldos.
 limpiar-tickets: .env
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE matches, bank_transactions, documents;"
-	@echo "Tickets limpios. Conservé usuarios, fuentes y lotes."
+	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE duplicate_reviews, period_adjustments, document_findings, matches, bank_transactions, bank_statements, documents;"
+	@echo "Tickets limpios. Conservé empresa, usuarios, fuentes, lotes, periodos y saldos."
 
 # Solo desarrollo: deja la operación vacía para repetir el ejercicio.
-# Conserva empresa, usuarios y contraseñas.
+# Incluye las tablas hijas de 000010/000011/000012 (sin ellas el TRUNCATE
+# fallaba por FK). Conserva empresa, usuarios y contraseñas.
 limpiar-datos: .env
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE matches, bank_transactions, documents, batches, funding_sources;"
+	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE duplicate_reviews, period_adjustments, document_findings, matches, bank_transactions, bank_statements, documents, period_balances, annual_closes, accounting_periods, batches, funding_sources;"
 	@echo "Datos operativos limpios. Conservé empresa, usuarios y contraseñas."
+
+# Demo reiniciable: borra y resiembra SOLO la empresa demo (guardas en el
+# script y el SQL). Exige SEED_DEMO=true; nunca con datos reales.
+demo-reset: .env
+	CONFIRMAR_DEMO=reiniciar-demo sh scripts/demo-reset.sh
+
+demo-reset-dry: .env
+	sh scripts/demo-reset.sh --dry-run
+
+# Antes de entregar a cliente: vulnerabilidades conocidas en dependencias.
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
