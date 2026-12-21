@@ -19,7 +19,7 @@ func (h ActivationHandler) Status(w http.ResponseWriter, r *http.Request) {
 		{"key": "sat", "name": "Validación SAT pública", "enabled": c.SATEnabled, "switch": "SAT_VALIDATION_ENABLED=true", "missing": "Nada para consultar vigencia; descarga masiva sí requiere credenciales del cliente y queda fuera."},
 		{"key": "mfa", "name": "MFA obligatorio por rol", "enabled": c.MFARequiredRoles != "", "switch": "MFA_REQUIRED_ROLES=admin,contador", "missing": "Primero enrolar a cada admin/contador y guardar códigos de recuperación; después encender."},
 		{"key": "https", "name": "HTTPS con dominio", "enabled": c.TLSCertFile != "" && c.TLSKeyFile != "", "switch": "TLS_CERT_FILE y TLS_KEY_FILE (+ FORCE_HTTPS=true)", "missing": "Dominio, certificado y servidor público; en local sigue http://localhost:8083."},
-		{"key": "backup", "name": "Respaldo externo", "enabled": c.BackupExternalDir != "", "switch": "BACKUP_EXTERNAL_DIR=/ruta/externa", "missing": "Contratar o conectar destino externo y probar restore-test."},
+		{"key": "backup", "name": "Respaldo externo", "enabled": c.BackupExternalDir != "", "switch": "BACKUP_EXTERNAL_DIR=/ruta/externa", "missing": "make backup incluye DB+originales; falta destino externo y make restore-test probado."},
 	}})
 }
 func (h ActivationHandler) MFAEnroll(w http.ResponseWriter, r *http.Request) {

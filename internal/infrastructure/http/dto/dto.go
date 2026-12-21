@@ -13,9 +13,6 @@ type RegisterRequest struct {
 	Email       string `json:"email"`
 	Password    string `json:"password"`
 }
-type RefreshRequest struct {
-	RefreshToken string `json:"refresh_token"`
-}
 type FundingRequest struct {
 	Name                string `json:"name"`
 	Type                string `json:"type"`

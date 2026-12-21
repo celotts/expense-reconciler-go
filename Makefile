@@ -1,4 +1,4 @@
-.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup restore limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
+.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup backup-verify restore restore-test limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
 
 COMPOSE = docker compose --env-file .env -f deployments/docker-compose.yml
 COMPOSE_IA = docker compose --env-file .env -f deployments/docker-compose.yml -f deployments/docker-compose.ia.yml
@@ -57,14 +57,24 @@ vet:
 fmt:
 	gofmt -w .
 
+# Respaldo COMPLETO: base de datos + archivos originales + SHA-256.
+# BACKUP_EXTERNAL=/ruta opcional copia la carpeta fuera del proyecto.
 backup: .env
-	mkdir -p backups
-	$(COMPOSE) exec -T postgres pg_dump -U $${POSTGRES_USER:-expense} $${POSTGRES_DB:-expense} > backups/gastos-$$(date +%Y%m%d-%H%M%S).sql
-	@echo "Respaldo guardado en backups/"
+	sh scripts/backup.sh "$(BACKUP_EXTERNAL)"
 
+backup-verify:
+	@test -n "$(BACKUP)" || (echo "Uso: make backup-verify BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	sh scripts/restore-test.sh "$(BACKUP)" --verify-only
+
+# Restauración de prueba AISLADA: no toca base ni archivos reales.
+restore-test:
+	@test -n "$(BACKUP)" || (echo "Uso: make restore-test BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	sh scripts/restore-test.sh "$(BACKUP)"
+
+# Restauración REAL destructiva: exige confirmación y crea respaldo previo.
 restore: .env
-	@test -n "$(FILE)" || (echo "Uso: make restore FILE=backups/gastos-AAAAMMDD-HHMMSS.sql" && exit 1)
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} < $(FILE)
+	@test -n "$(BACKUP)" || (echo "Uso: CONFIRMAR_RESTORE=si make restore BACKUP=backups/expense-AAAAMMDD-HHMMSS" && exit 1)
+	CONFIRMAR_RESTORE="$(CONFIRMAR_RESTORE)" sh scripts/restore.sh "$(BACKUP)"
 
 # Solo desarrollo: borra tickets/documentos y lo que solo existe por ellos:
 # conciliaciones, movimientos, hallazgos (000010), reversos (000011) y

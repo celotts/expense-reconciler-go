@@ -33,8 +33,11 @@ sin autoaprobación.
 - Nunca leer, pedir ni pegar el `.env` real completo ni secretos en el chat.
   `.env.example` es plantilla; el `.env` real es otra cosa.
 - No tocar datos reales (empresa FCQuality) para pruebas: solo Empresa Demo local.
-  Credenciales demo solo con `APP_ENV=local` + `SEED_DEMO=true`; fuera de local no deben verse.
+  Credenciales demo solo con `APP_ENV=local` o `APP_ENV=test` + `SEED_DEMO=true`;
+  fuera de local/test no deben verse ni sembrarse. En test se exige JWT fuerte.
 - Empresa siempre desde el token (JWT), nunca desde el cliente. Roles y auditoría se respetan.
+- Sesión web: access solo en memoria; refresh solo cookie HttpOnly/Secure/SameSite=Strict con CSRF. Nunca tokens en localStorage ni refresh en JSON.
+- Respaldo válido = base de datos + archivos originales + SHA-256; la prueba de restauración es aislada y no toca datos reales.
 - SAT/MFA/HTTPS/respaldo están construidos pero apagados; se activan por cliente vía
   `.env` + `make up` (no hay botón en pantalla). Nunca MFA obligatorio antes de enrolar.
 - Limpiar datos de prueba solo con los comandos del Makefile; con datos reales o de
@@ -60,8 +63,10 @@ sin autoaprobación.
   en español con auditoría para contador/aprobador/digitalizador/lectura). Solo el
   administrador decide extemporáneos, sin fondos, gastos por aprobar, «no es
   duplicado» y reversos, con motivo obligatorio y auditoría; nadie aprueba lo suyo
-  (si lo creó/solicitó el administrador, decide otro administrador). El contador
-  concilia, cierra y exporta, pero no decide aprobaciones.
+  (si lo creó/solicitó el administrador, decide otro administrador). La revisión
+  de muestra (spot-check) también la firma solo el administrador, nunca quien
+  capturó; contador/aprobador reciben 403 auditado. El contador concilia,
+  cierra y exporta, pero no decide aprobaciones ni firma la muestra.
 - Mi perfil: cada quien edita solo su nombre. Editar nombre/rol y
   desactivar/reactivar usuarios es solo del administrador (403 auditado
   para nivel inferior, también por Postman); desactivar revoca sesiones

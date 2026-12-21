@@ -42,3 +42,27 @@ func TestValidateSinAppEnvEsProduccion(t *testing.T) {
 		t.Fatalf("producción con secreto fuerte y sin demo debe pasar: %v", err)
 	}
 }
+
+func TestDemoSoloLocalTest(t *testing.T) {
+	strong := "0123456789abcdef0123456789abcdef"
+	for _, env := range []string{"local", "test", " TEST ", "Local"} {
+		cfg := configs.Config{AppEnv: env, JWTSecret: strong, SeedDemo: true}
+		if !cfg.DemoAllowed() {
+			t.Fatalf("demo debe permitirse en %q", env)
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("demo en %q con secreto fuerte debe pasar: %v", env, err)
+		}
+	}
+	for _, env := range []string{"", "production", "staging", "dev", "testing"} {
+		cfg := configs.Config{AppEnv: env, JWTSecret: strong, SeedDemo: true}
+		if cfg.DemoAllowed() || cfg.Validate() == nil {
+			t.Fatalf("demo debe bloquearse en %q", env)
+		}
+	}
+	// Test permite demo, pero no el secreto conocido de desarrollo:
+	// con él se podría falsificar un token de cualquier empresa.
+	if (configs.Config{AppEnv: "test", JWTSecret: configs.DefaultJWTSecret, SeedDemo: true}).Validate() == nil {
+		t.Fatal("test con secreto de desarrollo debe rechazarse")
+	}
+}

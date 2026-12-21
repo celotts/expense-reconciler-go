@@ -121,7 +121,7 @@ func TestUploadEditarYAprobarSinFondos(t *testing.T) {
 		Type: "anticipo", Currency: "MXN", OpeningBalanceCents: 100000, DisponibleCents: 100000,
 		ResponsibleName: "Luis Demo", Active: true}
 	repo := sinFondosRepo(src)
-	svc := appreconciliation.IngestionService{Repo: repo, Storage: fakeStorage{}}
+	svc := appreconciliation.IngestionService{Repo: repo, Storage: &fakeStorage{}}
 	actor := appreconciliation.Actor{ID: "u1", Name: "Admin Demo", TenantID: "t1", Role: "admin"}
 
 	// CFDI de $1,160 contra anticipo de $1,000.

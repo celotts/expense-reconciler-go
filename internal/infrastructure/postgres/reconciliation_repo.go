@@ -393,7 +393,7 @@ func (r ReconciliationRepo) LinkTransactionStatement(ctx context.Context, tenant
 		SET statement_id=$4,
 		    statement_seq=NULLIF($5,0)
 		WHERE tenant_id=$1 AND batch_id=$2 AND row_hash=$3
-		  AND (statement_id IS NULL OR statement_id=$4)`, 
+		  AND (statement_id IS NULL OR statement_id=$4)`,
 		tenantID, batchID, rowHash, uuidArg(statementID), statementSeq)
 	return mapErr(err)
 }

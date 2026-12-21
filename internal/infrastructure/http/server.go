@@ -97,7 +97,7 @@ func (a *App) Migrate(ctx context.Context) error { return postgres.Migrate(ctx, 
 
 func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditFn apprec.AuditFunc) http.Handler {
 	mux := http.NewServeMux()
-	authH := handlers.AuthHandler{Service: a.authSvc, Users: a.users, Tenants: a.tenants, Audit: auditFn}
+	authH := handlers.AuthHandler{Service: a.authSvc, Users: a.users, Tenants: a.tenants, Audit: auditFn, RefreshTTL: a.Config.RefreshTTL}
 	fundingH := handlers.FundingHandler{Repo: a.repo, Audit: auditFn}
 	batchH := handlers.BatchHandler{Service: a.batchSvc}
 	docH := handlers.DocumentHandler{Service: a.ingest, Storage: store, Audit: auditFn}
@@ -150,7 +150,6 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	}
 	all := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador, domauth.RoleLectura}
 	captura := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador}
-	aprueba := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleAprobador}
 	solicita := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador}
 	contador := []string{domauth.RoleAdmin, domauth.RoleContador}
 	admin := []string{domauth.RoleAdmin}
@@ -162,11 +161,11 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
 	// demo aunque el seed estuviera apagado y el acceso no existía.
 	mux.Handle("GET /api/public-config", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Credenciales demo SOLO en local con SEED_DEMO=true: el front
-		// las necesita para rellenar el login y entrar a la empresa demo.
-		// Fuera de local nunca salen (Validate además impide arrancar
-		// con SEED_DEMO=true en producción).
-		if a.Config.SeedDemo && a.Config.IsLocal() {
+		// Credenciales demo SOLO en local/test con SEED_DEMO=true: el
+		// front las necesita para rellenar el login y entrar a la
+		// empresa demo. Fuera de local/test nunca salen (Validate
+		// además impide arrancar con SEED_DEMO=true en producción).
+		if a.Config.SeedDemo && a.Config.DemoAllowed() {
 			handlers.WriteJSON(w, http.StatusOK, map[string]any{
 				"demo_enabled":           true,
 				"demo_email":             "admin@demo.local",
@@ -176,12 +175,12 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 			})
 			return
 		}
-		if a.Config.IsLocal() {
-			// Local sin demo: avisar en el login por qué no hay caja demo,
-			// en vez de dejar al usuario entrando a su empresa real.
+		if a.Config.DemoAllowed() {
+			// Local/test sin demo: avisar en el login por qué no hay caja
+			// demo, en vez de dejar al usuario entrando a su empresa real.
 			handlers.WriteJSON(w, http.StatusOK, map[string]any{
 				"demo_enabled": false,
-				"demo_hint":    "Demo apagada en esta máquina: pon SEED_DEMO=true y APP_ENV=local en .env, corre make up y luego make demo-reset.",
+				"demo_hint":    "Demo apagada en este ambiente: pon SEED_DEMO=true y APP_ENV=local o APP_ENV=test en .env, corre make up y luego make demo-reset.",
 			})
 			return
 		}
@@ -263,7 +262,9 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/users", protect(admin, authH.ListUsers))
 	mux.Handle("POST /api/users", protect(admin, authH.CreateUser))
 	mux.Handle("PUT /api/users/{id}", protect(admin, authH.UpdateUser))
-	mux.Handle("POST /api/documents/{id}/spot-check", protect(aprueba, docH.SpotCheck))
+	// Revisión de muestra: solo administrador (decisión de Carlos);
+	// contador/aprobador/digitalizador/lectura reciben 403 auditado.
+	mux.Handle("POST /api/documents/{id}/spot-check", protect(admin, docH.SpotCheck))
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
 	mux.Handle("GET /api/security-events", protect(contador, secH.List))

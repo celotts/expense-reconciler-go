@@ -48,11 +48,15 @@ func (s IngestionService) applyCustody(ctx context.Context, d *rec.Document) (ba
 	return batch
 }
 
-// SpotCheck firma el veredicto de la muestra. Quien revisa sale del token,
-// nunca de un campo del cuerpo. Nadie se revisa a sí mismo.
+// SpotCheck firma el veredicto de la muestra de control (5%). NO es una
+// aprobación del gasto: "correcto" solo firma que la lectura coincide con
+// el original y no cambia estado ni aprobación; "incorrecto" manda a
+// requiere_revision. Por decisión de Carlos, solo el administrador firma
+// la muestra. Quien revisa sale del token, nunca de un campo del cuerpo.
+// Nadie se revisa a sí mismo y el veredicto firmado no se sobrescribe.
 func (s IngestionService) SpotCheck(ctx context.Context, a Actor, id, verdict string) (*rec.Document, error) {
-	if a.Role != "admin" && a.Role != "contador" && a.Role != "aprobador" {
-		return nil, shared.Validation("solo contador, aprobador o administrador firma la revisión de muestra")
+	if a.Role != "admin" {
+		return nil, shared.Forbidden("solo el administrador firma la revisión de muestra")
 	}
 	verdict = strings.ToLower(strings.TrimSpace(verdict))
 	if verdict != "correcto" && verdict != "incorrecto" {
@@ -67,6 +71,12 @@ func (s IngestionService) SpotCheck(ctx context.Context, a Actor, id, verdict st
 	}
 	if d.CreatedBy != "" && d.CreatedBy == a.ID {
 		return nil, shared.Validation("no puedes revisar tu propia captura; la muestra la firma otra persona")
+	}
+	if !d.SpotCheckRequired {
+		return nil, shared.Validation("este comprobante no está en la muestra de control; no requiere revisión de muestra")
+	}
+	if d.SpotCheckVerdict != "" {
+		return nil, shared.Validation("la revisión de muestra ya fue firmada y no se sobrescribe")
 	}
 	now := time.Now()
 	d.SpotCheckedBy, d.SpotCheckedByName, d.SpotCheckedAt, d.SpotCheckVerdict = a.ID, a.Name, &now, verdict

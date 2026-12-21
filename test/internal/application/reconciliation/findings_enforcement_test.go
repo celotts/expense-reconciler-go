@@ -221,13 +221,15 @@ func TestLoteCerradoBloqueaMutaciones(t *testing.T) {
 	doc.UUID = "U1"
 	doc.StoragePath = "t1/b1/d1/ticket.jpg"
 	repo := &findingsRepo{batch: decBatch("cerrado"), doc: doc}
-	svc := appreconciliation.IngestionService{Repo: repo, Storage: fakeStorage{[]byte("x")}}
+	svc := appreconciliation.IngestionService{Repo: repo, Storage: &fakeStorage{data: []byte("x")}}
 	contador := appreconciliation.Actor{ID: "u2", Name: "Contador", TenantID: "t1", Role: "contador"}
 	admin := appreconciliation.Actor{ID: "u2", Name: "Admin", TenantID: "t1", Role: "admin"}
 	if _, err := svc.ApproveDocument(context.Background(), admin, "d1", "aprobado", "motivo"); err == nil || !strings.Contains(err.Error(), "cerrado") {
 		t.Fatalf("aprobar en lote cerrado: %v", err)
 	}
-	if _, err := svc.SpotCheck(context.Background(), contador, "d1", "correcto"); err == nil || !strings.Contains(err.Error(), "cerrado") {
+	// Spot-check solo lo firma el admin: con contador el error sería de
+	// rol y no probaría el bloqueo por lote cerrado.
+	if _, err := svc.SpotCheck(context.Background(), admin, "d1", "correcto"); err == nil || !strings.Contains(err.Error(), "cerrado") {
 		t.Fatalf("muestra en lote cerrado: %v", err)
 	}
 	if _, err := svc.VerifySAT(context.Background(), contador, "d1"); err == nil || !strings.Contains(err.Error(), "cerrado") {

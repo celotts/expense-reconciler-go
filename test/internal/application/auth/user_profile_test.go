@@ -101,9 +101,9 @@ func (f *fakeUsers) RevokeByJTI(context.Context, string) error                  
 func (f *fakeUsers) ListSessions(context.Context, string, string) ([]domauth.Session, error) {
 	return nil, nil
 }
-func (f *fakeUsers) TouchSession(context.Context, string) error               { return nil }
+func (f *fakeUsers) TouchSession(context.Context, string) error                { return nil }
 func (f *fakeUsers) RecordFailedLogin(context.Context, string, int, int) error { return nil }
-func (f *fakeUsers) ResetFailedLogins(context.Context, string) error          { return nil }
+func (f *fakeUsers) ResetFailedLogins(context.Context, string) error           { return nil }
 func (f *fakeUsers) UpdateMFA(context.Context, string, string, bool, string) error {
 	return nil
 }

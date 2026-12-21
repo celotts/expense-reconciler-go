@@ -105,7 +105,13 @@ func (f *fakeStatementRepo) ListBankStatements(_ context.Context, _, _ string) (
 	return []rec.BankStatement{*f.stmt}, nil
 }
 
-type fakeStorage struct{ saved map[string][]byte }
+// fakeStorage único del paquete: sirve para todos los usos de las pruebas.
+// data: contenido fijo que Read devuelve para cualquier ruta (reproceso).
+// saved: archivos guardados por Save, leídos por ruta (estados de cuenta).
+type fakeStorage struct {
+	data  []byte
+	saved map[string][]byte
+}
 
 func (f *fakeStorage) Save(_ context.Context, tenantID, batchID, docID, name string, data []byte) (string, error) {
 	if f.saved == nil {
@@ -117,7 +123,12 @@ func (f *fakeStorage) Save(_ context.Context, tenantID, batchID, docID, name str
 	f.saved[path] = cp
 	return path, nil
 }
-func (f *fakeStorage) Read(_ context.Context, path string) ([]byte, error) { return f.saved[path], nil }
+func (f *fakeStorage) Read(_ context.Context, path string) ([]byte, error) {
+	if data, ok := f.saved[path]; ok {
+		return data, nil
+	}
+	return f.data, nil
+}
 func (f *fakeStorage) Delete(_ context.Context, path string) error {
 	delete(f.saved, path)
 	return nil

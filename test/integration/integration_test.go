@@ -70,6 +70,25 @@ func (c client) upload(path, token, batchID, field, fileName string, data []byte
 	_ = json.Unmarshal(raw, &m)
 	return resp.StatusCode, m, raw
 }
+
+func (c client) doCookies(method, path, token string, cookies []*http.Cookie, csrf string) (int, map[string]any, []*http.Cookie) {
+	c.t.Helper()
+	req, _ := http.NewRequest(method, c.base+path, nil)
+	if token != "" { req.Header.Set("Authorization", "Bearer "+token) }
+	for _, cookie := range cookies { req.AddCookie(cookie) }
+	if csrf != "" { req.Header.Set("X-CSRF-Token", csrf) }
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil { c.t.Fatal(err) }
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	return resp.StatusCode, m, resp.Cookies()
+}
+func cookieValue(cookies []*http.Cookie, name string) string {
+	for _, c := range cookies { if c.Name == name { return c.Value } }
+	return ""
+}
 func str(m map[string]any, k string) string  { s, _ := m[k].(string); return s }
 func num(m map[string]any, k string) float64 { n, _ := m[k].(float64); return n }
 
@@ -483,17 +502,32 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("audit %d %s", code, raw[:min(200, len(raw))])
 	}
 
-	// refresh rotativo + logout revoca access
-	code, login, _ := c.do("POST", "/api/auth/login", "", map[string]any{"email": "contador@a.local", "password": "Password123!", "device": "celular"})
-	if code != 200 {
-		t.Fatalf("login refresh %d", code)
+	// refresh rotativo por cookie HttpOnly + CSRF; nunca en JSON.
+	loginBody, _ := json.Marshal(map[string]any{"email": "contador@a.local", "password": "Password123!", "device": "celular"})
+	loginReq, _ := http.NewRequest("POST", c.base+"/api/auth/login", bytes.NewReader(loginBody))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginResp, err := http.DefaultClient.Do(loginReq)
+	if err != nil { t.Fatal(err) }
+	loginRaw, _ := io.ReadAll(loginResp.Body); loginResp.Body.Close()
+	var login map[string]any; _ = json.Unmarshal(loginRaw, &login)
+	code = loginResp.StatusCode
+	if code != 200 || str(login, "refresh_token") != "" {
+		t.Fatalf("login refresh %d %v", code, login)
 	}
-	oldRefresh := str(login, "refresh_token")
-	code, refreshed, _ := c.do("POST", "/api/auth/refresh", "", map[string]any{"refresh_token": oldRefresh})
-	if code != 200 || str(refreshed, "refresh_token") == oldRefresh {
+	loginCookies := loginResp.Cookies()
+	var refreshCookie *http.Cookie
+	for _, cookie := range loginCookies { if cookie.Name == "gr_refresh" { refreshCookie = cookie } }
+	if refreshCookie == nil || !refreshCookie.HttpOnly || !refreshCookie.Secure || refreshCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("cookie refresh insegura: %+v", refreshCookie)
+	}
+	if code, _, _ := c.doCookies("POST", "/api/auth/refresh", "", loginCookies, ""); code != 403 {
+		t.Fatalf("refresh sin CSRF debe ser 403, fue %d", code)
+	}
+	code, refreshed, refreshedCookies := c.doCookies("POST", "/api/auth/refresh", "", loginCookies, cookieValue(loginCookies, "gr_csrf"))
+	if code != 200 || str(refreshed, "refresh_token") != "" || cookieValue(refreshedCookies, "gr_refresh") == refreshCookie.Value {
 		t.Fatalf("refresh %d %v", code, refreshed)
 	}
-	if code, _, _ := c.do("POST", "/api/auth/refresh", "", map[string]any{"refresh_token": oldRefresh}); code != 401 {
+	if code, _, _ := c.doCookies("POST", "/api/auth/refresh", "", loginCookies, cookieValue(loginCookies, "gr_csrf")); code != 401 {
 		t.Fatalf("refresh viejo debe fallar, fue %d", code)
 	}
 	newAccess := str(refreshed, "access_token")
@@ -501,7 +535,7 @@ func TestIntegration(t *testing.T) {
 	if code != 200 || !strings.Contains(string(raw), "celular") {
 		t.Fatalf("sesiones %d %s", code, raw)
 	}
-	if code, _, _ := c.do("POST", "/api/auth/logout", newAccess, nil); code != 200 {
+	if code, _, _ := c.doCookies("POST", "/api/auth/logout", newAccess, refreshedCookies, cookieValue(refreshedCookies, "gr_csrf")); code != 200 {
 		t.Fatalf("logout %d", code)
 	}
 	if code, _, _ := c.do("GET", "/api/me", newAccess, nil); code != 401 {

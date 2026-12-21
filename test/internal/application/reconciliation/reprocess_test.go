@@ -41,14 +41,6 @@ func (f *fakeRepo) GetFunding(_ context.Context, tenantID, id string) (*rec.Fund
 	return &rec.FundingSource{ID: id, TenantID: tenantID, Name: "Banco principal", Type: "banco", Currency: "MXN", OpeningBalanceCents: 1000000, DisponibleCents: 1000000, Active: true}, nil
 }
 
-type fakeStorage struct{ data []byte }
-
-func (f fakeStorage) Save(context.Context, string, string, string, string, []byte) (string, error) {
-	return "path", nil
-}
-func (f fakeStorage) Read(context.Context, string) ([]byte, error) { return f.data, nil }
-func (f fakeStorage) Delete(context.Context, string) error         { return nil }
-
 type fakeExtractor struct {
 	out *ports.Extracted
 	err error
@@ -75,7 +67,7 @@ func TestReprocessUpdatesWhenReadingBringsTotal(t *testing.T) {
 	repo := &fakeRepo{doc: reviewDoc(data)}
 	var audits []string
 	svc := appreconciliation.IngestionService{
-		Repo: repo, Storage: fakeStorage{data},
+		Repo: repo, Storage: &fakeStorage{data: data},
 		Extractor: fakeExtractor{out: &ports.Extracted{
 			Kind: "ticket", IssuerName: "Tienda Demo", IssuerRFC: "ABC010101AA1",
 			Folio: "F1", IssuedAt: "2026-01-15", SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600, Currency: "MXN",
@@ -101,7 +93,7 @@ func TestReprocessFailureKeepsCapturedData(t *testing.T) {
 	data := []byte("fake-jpeg")
 	repo := &fakeRepo{doc: reviewDoc(data)}
 	svc := appreconciliation.IngestionService{
-		Repo: repo, Storage: fakeStorage{data},
+		Repo: repo, Storage: &fakeStorage{data: data},
 		Extractor: fakeExtractor{out: &ports.Extracted{Kind: "ticket", Pending: true, Reason: "No se pudo leer automáticamente; captura los datos del comprobante para validarlo."}},
 	}
 	res, err := svc.ReprocessDocument(context.Background(), appreconciliation.Actor{ID: "u1", Name: "Carlos", TenantID: "t1"}, "doc1")
@@ -121,7 +113,7 @@ func TestReprocessCFDIWithoutExtractor(t *testing.T) {
 	doc := reviewDoc(data)
 	doc.FileName, doc.Mime, doc.Kind = "factura.xml", "application/xml", "cfdi"
 	repo := &fakeRepo{doc: doc}
-	svc := appreconciliation.IngestionService{Repo: repo, Storage: fakeStorage{data}, Extractor: fakeExtractor{err: errors.New("sin IA")}}
+	svc := appreconciliation.IngestionService{Repo: repo, Storage: &fakeStorage{data: data}, Extractor: fakeExtractor{err: errors.New("sin IA")}}
 	res, err := svc.ReprocessDocument(context.Background(), appreconciliation.Actor{ID: "u1", Name: "Carlos", TenantID: "t1"}, "doc1")
 	if err != nil {
 		t.Fatal(err)
@@ -134,7 +126,7 @@ func TestReprocessCFDIWithoutExtractor(t *testing.T) {
 func TestReprocessTenantIsolationAndGuards(t *testing.T) {
 	data := []byte("fake-jpeg")
 	repo := &fakeRepo{doc: reviewDoc(data)}
-	svc := appreconciliation.IngestionService{Repo: repo, Storage: fakeStorage{data}, Extractor: fakeExtractor{}}
+	svc := appreconciliation.IngestionService{Repo: repo, Storage: &fakeStorage{data: data}, Extractor: fakeExtractor{}}
 	if _, err := svc.ReprocessDocument(context.Background(), appreconciliation.Actor{TenantID: "otra-empresa"}, "doc1"); !errors.Is(err, shared.ErrNotFound) {
 		t.Fatalf("tenant ajeno debe dar no encontrado, dio %v", err)
 	}

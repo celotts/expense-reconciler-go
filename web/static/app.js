@@ -5,11 +5,18 @@
 const $ = (sel, root) => (root || document).querySelector(sel);
 const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
+/* Sesión: access SOLO en memoria; refresh en cookie HttpOnly del servidor.
+   Nunca tokens en localStorage. Se purgan los de versiones anteriores. */
+let memoryAccess = "", memoryUser = null, memoryTenant = null;
+["gr_access", "gr_refresh"].forEach((k) => localStorage.removeItem(k));
+function csrfToken() {
+  const m = document.cookie.match(/(?:^|; )gr_csrf=([^;]*)/);
+  return m ? decodeURIComponent(m[1]) : "";
+}
 const store = {
-  get access() { return localStorage.getItem("gr_access") || ""; },
-  get refresh() { return localStorage.getItem("gr_refresh") || ""; },
-  get user() { try { return JSON.parse(localStorage.getItem("gr_user") || "null"); } catch { return null; } },
-  get tenant() { try { return JSON.parse(localStorage.getItem("gr_tenant") || "null"); } catch { return null; } },
+  get access() { return memoryAccess; },
+  get user() { return memoryUser; },
+  get tenant() { return memoryTenant; },
   get batchId() { return localStorage.getItem("gr_batch_id") || ""; },
   set batchId(v) { if (v) localStorage.setItem("gr_batch_id", String(v)); else localStorage.removeItem("gr_batch_id"); },
   saveSession(d) {
@@ -17,12 +24,16 @@ const store = {
     const tenantNuevo = d.tenant || tenantAntes;
     const clave = (t) => t ? String(t.id ?? t.rfc ?? t.name ?? "") : "";
     if (tenantAntes && tenantNuevo && clave(tenantAntes) !== clave(tenantNuevo)) resetDocumentContext();
-    if (d.access_token) localStorage.setItem("gr_access", d.access_token);
-    if (d.refresh_token) localStorage.setItem("gr_refresh", d.refresh_token);
-    if (d.user) localStorage.setItem("gr_user", JSON.stringify(d.user));
-    if (d.tenant) localStorage.setItem("gr_tenant", JSON.stringify(d.tenant));
+    if (d.access_token) memoryAccess = d.access_token;
+    if (d.user) memoryUser = d.user;
+    if (d.tenant) memoryTenant = d.tenant;
+    ["gr_access", "gr_refresh", "gr_user", "gr_tenant"].forEach((k) => localStorage.removeItem(k));
   },
-  clear() { ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k)); resetDocumentContext(); },
+  clear() {
+    memoryAccess = ""; memoryUser = null; memoryTenant = null;
+    ["gr_access", "gr_refresh", "gr_user", "gr_tenant", "gr_batch_id"].forEach((k) => localStorage.removeItem(k));
+    resetDocumentContext();
+  },
 };
 
 const docFilters = { status: "", q: "", sort: "escaneo", dir: 1, dupView: false, dupOf: "" };
@@ -416,11 +427,11 @@ const isAdmin = () => role() === "admin" || role() === "administrador";
 const canCloseExport = () => isAdmin() || role() === "contador";
 const canReconcile = () => isAdmin() || role() === "contador";
 const canCapture = () => ["admin", "administrador", "contador", "operador", "digitalizador"].includes(role());
-/* Decidir aprobaciones (gasto, no duplicado, reverso, bandeja) es solo
-   del administrador; contador/aprobador no deciden. La revisión de
-   muestra (spot-check) sí conserva sus roles. El backend bloquea igual. */
+/* Decidir aprobaciones (gasto, no duplicado, reverso, bandeja) y firmar
+   la revisión de muestra (spot-check) es solo del administrador;
+   contador/aprobador no deciden ni firman muestra. Backend bloquea igual. */
 const canApprove = () => isAdmin();
-const canSpotCheck = () => ["admin", "administrador", "contador", "aprobador"].includes(role());
+const canSpotCheck = () => isAdmin();
 const roleLabel = () => ({ admin: "Administrador", administrador: "Administrador", contador: "Contador", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", digitalizador: "Digitalizador", aprobador: "Aprobador", lectura: "Solo lectura", solo_lectura: "Solo lectura" }[role()] || role() || "—");
 
 let toastTimer = null;
@@ -540,11 +551,11 @@ function bindReversal(d) {
 /* ---------- API con refresh rotativo ---------- */
 let refreshing = null;
 async function doRefresh() {
-  if (!store.refresh) return false;
+  if (!csrfToken()) return false;
   if (!refreshing) {
     refreshing = fetch("/api/auth/refresh", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: store.refresh }),
+      method: "POST", credentials: "same-origin",
+      headers: { "X-CSRF-Token": csrfToken() },
     }).then(async (r) => {
       if (!r.ok) return false;
       store.saveSession(await r.json());
@@ -563,7 +574,7 @@ function accessExpiresAt() {
   } catch { return 0; }
 }
 async function ensureFreshAccess() {
-  if (!store.access || !store.refresh) return false;
+  if (!store.access) return doRefresh();
   const exp = accessExpiresAt();
   if (exp && exp - Date.now() < 90000) return doRefresh();
   return true;
@@ -580,6 +591,7 @@ async function api(path, opts = {}, attempts = 0, refreshed = false) {
   const accessUsed = store.access;
   const headers = Object.assign({}, opts.headers || {});
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
+  if ((opts.method || "GET").toUpperCase() !== "GET" && csrfToken()) headers["X-CSRF-Token"] = csrfToken();
   let body = opts.body;
   if (body && !(body instanceof FormData)) {
     /* Todo cuerpo de esta API es JSON (las subidas van por apiUpload).
@@ -589,13 +601,13 @@ async function api(path, opts = {}, attempts = 0, refreshed = false) {
     if (typeof body !== "string") body = JSON.stringify(body);
   }
   lastServerActivity = Date.now();
-  const res = await fetch(path, { method: opts.method || "GET", headers, body });
+  const res = await fetch(path, { method: opts.method || "GET", headers, body, credentials: "same-origin" });
   if (res.status === 401 && !path.startsWith("/api/auth/")) {
     /* Carrera de rotación: otra petición paralela ya refrescó y el token con
        el que salió esta petición quedó viejo. Reintentar con el token actual
        sin refrescar otra vez (eso invalidaría el acceso recién emitido). */
     if (store.access && store.access !== accessUsed && attempts < 3) return api(path, opts, attempts + 1, refreshed);
-    if (!refreshed && store.refresh && await doRefresh()) return api(path, opts, attempts + 1, true);
+    if (!refreshed && await doRefresh()) return api(path, opts, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) { const err = new Error(await errorMessage(res, path)); err.status = res.status; throw err; }
@@ -611,6 +623,7 @@ async function apiUpload(path, formData, onProgress, attempts = 0, refreshed = f
     const xhr = new XMLHttpRequest();
     xhr.open("POST", path);
     if (accessUsed) xhr.setRequestHeader("Authorization", "Bearer " + accessUsed);
+    if (csrfToken()) xhr.setRequestHeader("X-CSRF-Token", csrfToken());
     lastServerActivity = Date.now();
     xhr.upload.addEventListener("progress", (e) => {
       if (e.lengthComputable && onProgress) onProgress(Math.min(100, Math.round(e.loaded * 100 / e.total)));
@@ -623,7 +636,7 @@ async function apiUpload(path, formData, onProgress, attempts = 0, refreshed = f
         if (store.access && store.access !== accessUsed && attempts < 3) {
           try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, refreshed)); } catch (err) { return reject(err); }
         }
-        if (!refreshed && store.refresh && await doRefresh()) {
+        if (!refreshed && await doRefresh()) {
           try { return resolve(await apiUpload(path, formData, onProgress, attempts + 1, true)); } catch (err) { return reject(err); }
         }
         return reject(sessionExpired());
@@ -667,10 +680,10 @@ async function fetchBlob(path, attempts = 0, refreshed = false) {
   const headers = {};
   if (accessUsed) headers.Authorization = "Bearer " + accessUsed;
   lastServerActivity = Date.now();
-  const res = await fetch(path, { headers });
+  const res = await fetch(path, { headers, credentials: "same-origin" });
   if (res.status === 401) {
     if (store.access && store.access !== accessUsed && attempts < 3) return fetchBlob(path, attempts + 1, refreshed);
-    if (!refreshed && store.refresh && await doRefresh()) return fetchBlob(path, attempts + 1, true);
+    if (!refreshed && await doRefresh()) return fetchBlob(path, attempts + 1, true);
     throw sessionExpired();
   }
   if (!res.ok) { const err = new Error(await errorMessage(res, path)); err.status = res.status; throw err; }
@@ -806,7 +819,7 @@ function pingServerActivity() {
 }
 async function closeForInactivity() {
   stopIdleWatch();
-  try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* servidor ya la revocó */ }
+  try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch { /* servidor ya la revocó */ }
   store.clear(); state.batches = []; state.sources = []; showAuth();
   toast("Tu sesión se cerró por inactividad. Inicia sesión de nuevo.", true);
 }
@@ -947,7 +960,7 @@ function setupAuth() {
   });
   $("#btn-logout").addEventListener("click", async () => {
     if (!await confirmDialog("Cerrar sesión", "¿Quieres cerrar tu sesión en este dispositivo?", "Cerrar sesión")) return;
-    try { await api("/api/auth/logout", { method: "POST", body: { refresh_token: store.refresh } }); } catch { /* cerrar local de todos modos */ }
+    try { await api("/api/auth/logout", { method: "POST", body: {} }); } catch { /* cerrar local de todos modos */ }
     store.clear(); state.batches = []; state.sources = []; stopIdleWatch(); showAuth(); history.replaceState(null, "", location.pathname); });
 }
 
@@ -1723,7 +1736,7 @@ async function showDocument(id, keepScroll) {
             <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
             <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
-            <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canSpotCheck() ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Datos correctos</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Datos incorrectos</button>` : ""}</dd>
+            <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra · no aprueba el gasto</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canSpotCheck() && String(d.created_by || "") !== String((store.user || {}).id || "") ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Lectura correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Lectura incorrecta</button>` : ""}</dd>
             <dt>Lectura del documento</dt><dd>${esc(d.extraction_status || "—")}</dd>
             <dt>Archivo</dt><dd>${esc(d.file_name || "—")}</dd>
             <dt>Huella del archivo (SHA-256)</dt><dd><code>${esc(d.sha256 || "—")}</code></dd>
@@ -2639,7 +2652,7 @@ async function viewProfile() {
         const name = $("#pf-name").value.trim();
         if (!name) throw new Error("Escribe tu nombre.");
         const r = await api("/api/me", { method: "PUT", body: { name } });
-        if (r.user) localStorage.setItem("gr_user", JSON.stringify(r.user));
+        if (r.user) store.saveSession({ user: r.user });
         const nu = store.user || {};
         $("#user-info").innerHTML = `<strong>${esc(nu.name || nu.email || "")}</strong><br><span class="muted">${esc(roleLabel())}</span>`;
         $("#topbar-user").innerHTML = `${esc(nu.name || "")}<br>${esc(roleLabel())}${(store.tenant && store.tenant.name) ? " · " + esc(store.tenant.name) : ""}`;
@@ -2716,7 +2729,7 @@ async function viewUsers() {
       <p class="muted small">MFA pide un código de 6 dígitos de una app autenticadora en tu teléfono, además de tu contraseña. Es opcional en uso local; actívalo solo si tienes la app lista y guarda los códigos de recuperación.</p><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
       ${me.user&&me.user.mfa_enabled?`<div class="grid-2"><div class="field"><label for="mfa-disable-password">Tu contraseña</label><input id="mfa-disable-password" type="password" autocomplete="current-password"></div><div class="field"><label for="mfa-disable-code">Código MFA vigente</label><input id="mfa-disable-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="actions"><button class="btn btn--ghost" type="button" id="mfa-disable">Desactivar MFA</button></div>`:`<div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div>`}<div id="mfa-box"></div></section>
       <section class="card"><h2>Invitar / crear usuario</h2>
-        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> revisa la muestra de control; no decide aprobaciones (solo el administrador). <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta; no decide aprobaciones. <strong>Administrador:</strong> todo, incluidos usuarios y la bandeja de aprobaciones pendientes.</p>
+        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> no decide aprobaciones ni firma la muestra de control (solo el administrador). <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta; no decide aprobaciones ni firma la muestra. <strong>Administrador:</strong> todo, incluidos usuarios, la bandeja de aprobaciones pendientes y la revisión de muestra.</p>
         <form id="form-user"><div class="grid-2">
           <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
           <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
@@ -2778,7 +2791,7 @@ async function viewUsers() {
       const f = formData(ev.target), errEl = $("#co-error"); errEl.hidden = true;
       try {
         const t = await api("/api/company", { method: "PUT", body: { name: f.name.trim(), rfc: f.rfc.trim().toUpperCase(), approval_limit_cents: requireCents(f, "approval_limit", "Límite de aprobación", true) } });
-        localStorage.setItem("gr_tenant", JSON.stringify(t)); $("#tenant-info").textContent = [t.name, t.rfc].filter(Boolean).join(" · ");
+        store.saveSession({ tenant: t }); $("#tenant-info").textContent = [t.name, t.rfc].filter(Boolean).join(" · ");
         toast("Empresa actualizada.");
       } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
     });
@@ -2882,14 +2895,17 @@ async function viewSecurityAudit() {
 /* ---------- Inicio ---------- */
 document.addEventListener("DOMContentLoaded", async () => {
   setupAuth();
-  if (store.access && store.user) {
+  /* Al recargar, el access en memoria se perdió a propósito: se recupera
+     con la cookie HttpOnly de refresh (con CSRF) y luego /api/me. */
+  if (await doRefresh()) {
     try {
       const me = await api("/api/me");
       if (me && (me.user || me.id)) {
         store.saveSession(me.user ? me : { user: me, tenant: me.tenant });
+        showApp(); return;
       }
-    } catch { /* si /api/me falla, el primer 401 con refresh fallido regresa al login */ }
-    if (store.access) { showApp(); return; }
+    } catch { /* sesión vencida: login */ }
+    store.clear();
   }
   showAuth();
 });

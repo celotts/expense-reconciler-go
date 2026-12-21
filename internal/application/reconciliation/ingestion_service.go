@@ -1510,8 +1510,17 @@ func parseBankPDFText(text string) ([]rec.BankTransaction, []string, error) {
 	amountLocs := func(line string) [][]int {
 		var out [][]int
 		for _, loc := range amtRe.FindAllStringIndex(line, -1) {
-			if loc[0] > 0 {
-				r := rune(line[loc[0]-1])
+			// El regex puede incluir el espacio previo al monto (\s? tras
+			// el $ opcional): el borde real es el primer carácter no
+			// espacio. Sin esto, "NOMINA 5000.00" se rechazaba porque el
+			// carácter antes del espacio es una letra, y el saldo tras
+			// otro monto porque es un dígito.
+			start := loc[0]
+			for start < loc[1] && line[start] == ' ' {
+				start++
+			}
+			if start > 0 {
+				r := rune(line[start-1])
 				if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '.' {
 					continue
 				}
