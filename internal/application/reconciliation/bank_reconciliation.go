@@ -24,6 +24,7 @@ type BankReconciliation struct {
 	StatementBalanceCents    *int64                `json:"statement_balance_cents"`
 	BalanceDifferenceCents   *int64                `json:"balance_difference_cents"`
 	DocumentsTotalCents      int64                 `json:"documents_total_cents"`
+	DocumentsExcludedCents   int64                 `json:"documents_excluded_cents"` // duplicado/rechazado/revisión/extemp. pendiente
 	MatchedTotalCents        int64                 `json:"matched_total_cents"`
 	DocumentsDifferenceCents int64                 `json:"documents_difference_cents"`
 	TransitTransactions      []rec.BankTransaction `json:"transit_transactions"`
@@ -75,18 +76,20 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 	byResp := map[string]*ResponsibleBalance{}
 	var respOrder []string
 	for _, d := range docs {
-		if d.Status == "duplicado" {
+		if !countsInTotal(d) {
+			out.DocumentsExcludedCents += d.TotalCents
+			if d.Status == "requiere_revision" || d.Status == "pendiente" {
+				out.PorComprobarCents += d.TotalCents
+				out.TransitDocuments = append(out.TransitDocuments, d)
+			}
 			continue
 		}
 		out.DocumentsTotalCents += d.TotalCents
 		if d.Status == "conciliado" {
 			out.MatchedTotalCents += d.TotalCents
 			out.ComprobadoCents += d.TotalCents
-		} else if d.Status == "validado" {
+		} else { // validado: comprobado, aún sin cargo
 			out.ComprobadoCents += d.TotalCents
-			out.TransitDocuments = append(out.TransitDocuments, d)
-		} else {
-			out.PorComprobarCents += d.TotalCents
 			out.TransitDocuments = append(out.TransitDocuments, d)
 		}
 		name := d.ResponsibleName
@@ -100,11 +103,7 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 			respOrder = append(respOrder, name)
 		}
 		rb.Count++
-		if d.Status == "validado" || d.Status == "conciliado" {
-			rb.ComprobadoCents += d.TotalCents
-		} else {
-			rb.PorComprobarCents += d.TotalCents
-		}
+		rb.ComprobadoCents += d.TotalCents
 	}
 	for _, n := range respOrder {
 		out.PorResponsable = append(out.PorResponsable, *byResp[n])
@@ -116,10 +115,9 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 	}
 	out.DocumentsDifferenceCents = out.DocumentsTotalCents - out.TotalCargosCents
 	if out.FundingType == "caja_chica" {
-		out.PorReponerCents = out.FixedFundCents - out.ComprobadoCents
-		if out.PorReponerCents < 0 {
-			out.PorReponerCents = 0
-		}
+		// Por reponer = comprobado: es lo que restaura el fondo fijo.
+		// (fondo - comprobado es el efectivo esperado, no la reposición.)
+		out.PorReponerCents = out.ComprobadoCents
 	}
 	var parts []string
 	parts = append(parts, fmt.Sprintf("Saldo inicial %s + abonos %s - cargos %s = saldo final calculado %s.",
@@ -137,8 +135,8 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 	parts = append(parts, fmt.Sprintf("Partidas en tránsito: %d movimiento(s) sin conciliar y %d comprobante(s) sin cargo. Diferencia comprobantes vs cargos: %s.",
 		len(out.TransitTransactions), len(out.TransitDocuments), shared.Cents(out.DocumentsDifferenceCents)))
 	if out.FundingType == "caja_chica" {
-		parts = append(parts, fmt.Sprintf("Caja chica: fondo fijo %s - comprobado %s = por reponer %s; por comprobar %s.",
-			shared.Cents(out.FixedFundCents), shared.Cents(out.ComprobadoCents), shared.Cents(out.PorReponerCents), shared.Cents(out.PorComprobarCents)))
+		parts = append(parts, fmt.Sprintf("Caja chica: fondo fijo %s - comprobado %s - por comprobar %s = efectivo esperado %s; por reponer (comprobado) %s.",
+			shared.Cents(out.FixedFundCents), shared.Cents(out.ComprobadoCents), shared.Cents(out.PorComprobarCents), shared.Cents(out.FixedFundCents-out.ComprobadoCents-out.PorComprobarCents), shared.Cents(out.PorReponerCents)))
 	}
 	out.Explanation = strings.Join(parts, " ")
 	return out
@@ -161,4 +159,20 @@ func (s BatchService) BankReconciliation(ctx context.Context, a Actor, batchID s
 		return nil, err
 	}
 	return ComputeBankReconciliation(b, f, docs, txns), nil
+}
+
+// countsInTotal: definición única de comprobante que suma en totales.
+// Espejo SQL en reconciliation_repo.go (batchSelect, Dashboard, fundingCols),
+// period_repo.go y board_repo.go: deben cambiar juntos.
+func countsInTotal(d rec.Document) bool {
+	if d.Status != "validado" && d.Status != "conciliado" {
+		return false
+	}
+	if d.ApprovalStatus == "rechazado" {
+		return false
+	}
+	if d.Extemporaneous && d.ApprovalStatus == "pendiente" {
+		return false
+	}
+	return true
 }

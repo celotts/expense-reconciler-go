@@ -68,7 +68,7 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		}
 		rows := [][]string{{"Tipo", "Fecha", "Descripción", "Emisor/Referencia", "Estado", "Monto"}}
 		for _, d := range docs {
-			if d.Status == "conciliado" || d.Status == "duplicado" {
+			if d.Status == "conciliado" || d.Status == "duplicado" || d.ApprovalStatus == "rechazado" {
 				continue
 			}
 			fecha := ""
@@ -130,8 +130,34 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 				d.PaymentForm, d.PaymentMethod, d.CFDIUse, d.CFDIStatus, falta, d.ResponsibleName, d.ApprovalStatus, d.ApproverName, d.Status})
 		}
 		return "clasificacion-contable", rows, nil
+	case "periodo", "cierre":
+		periods, err := s.Repo.ListAccountingPeriods(ctx, tenantID)
+		if err != nil {
+			return "", nil, err
+		}
+		rows := [][]string{{"Periodo", "Estado periodo", "Cuenta", "Fuente", "Moneda", "Saldo inicial", "Movimientos normales", "Ajustes extemporáneos/reversos", "Saldo final", "Nota"}}
+		for _, p := range periods {
+			balances, err := s.Repo.ListPeriodBalances(ctx, tenantID, p.ID)
+			if err != nil {
+				return "", nil, err
+			}
+			for _, b := range balances {
+				rows = append(rows, []string{rec.PeriodLabel(p.PeriodYear, p.PeriodMonth), p.Status, b.AccountLabel, b.FundingName, b.Currency,
+					shared.Cents(b.OpeningCents).String(), shared.Cents(b.MovementsCents).String(),
+					shared.Cents(b.AdjustmentsCents).String(), shared.Cents(b.ComputedClosing()).String(), b.Note})
+			}
+		}
+		adjs, err := s.Repo.ListPeriodAdjustments(ctx, tenantID, 0, 0)
+		if err == nil {
+			for _, a := range adjs {
+				rows = append(rows, []string{rec.PeriodLabel(a.TargetYear, a.TargetMonth), a.Status, "Reverso " + a.Kind,
+					"Origen " + rec.PeriodLabel(a.OriginYear, a.OriginMonth), "MXN", "", "",
+					shared.Cents(a.SignedEffectCents()).String(), "", a.Reason + " | " + a.Effect})
+			}
+		}
+		return "cierre-periodo", rows, nil
 	default:
-		return "", nil, shared.Validation("el tipo de exportación debe ser reconciliation, pending, differences o accounting")
+		return "", nil, shared.Validation("el tipo de exportación debe ser reconciliation, pending, differences, accounting o periodo")
 	}
 }
 
@@ -244,7 +270,7 @@ func (s ExportService) PolizaRows(ctx context.Context, tenantID, batchID, typ, b
 	var entries []entry
 	var totalCargo, totalAbono int64
 	for _, d := range docs {
-		if d.Status == "duplicado" || d.ApprovalStatus == "rechazado" {
+		if !countsInTotal(d) { // póliza solo con comprobantes que cuentan
 			continue
 		}
 		if d.AccountingAccount == "" {

@@ -34,14 +34,15 @@ type App struct {
 	Pool    *pgxpool.Pool
 	Handler http.Handler
 
-	tenants  tenant.Repository
-	users    domauth.Repository
-	repo     rec.Repository
-	audit    audit.Repository
-	authSvc  appauth.Service
-	batchSvc apprec.BatchService
-	ingest   apprec.IngestionService
-	matching apprec.MatchingService
+	tenants   tenant.Repository
+	users     domauth.Repository
+	repo      rec.Repository
+	audit     audit.Repository
+	authSvc   appauth.Service
+	batchSvc  apprec.BatchService
+	ingest    apprec.IngestionService
+	matching  apprec.MatchingService
+	periodSvc apprec.PeriodService
 }
 
 func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
@@ -71,6 +72,7 @@ func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
 		return r.Status, r.Message, e
 	}}
 	app.matching = apprec.MatchingService{Repo: repo, Audit: auditFn}
+	app.periodSvc = apprec.PeriodService{Repo: repo, Audit: auditFn}
 	app.Handler = app.routes(jwt, store, auditFn)
 	return app
 }
@@ -95,25 +97,34 @@ func (a *App) Migrate(ctx context.Context) error { return postgres.Migrate(ctx, 
 
 func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditFn apprec.AuditFunc) http.Handler {
 	mux := http.NewServeMux()
-	authH := handlers.AuthHandler{Service: a.authSvc, Users: a.users, Tenants: a.tenants, Audit: auditFn}
+	authH := handlers.AuthHandler{Service: a.authSvc, Users: a.users, Tenants: a.tenants, Audit: auditFn, RefreshTTL: a.Config.RefreshTTL}
 	fundingH := handlers.FundingHandler{Repo: a.repo, Audit: auditFn}
 	batchH := handlers.BatchHandler{Service: a.batchSvc}
 	docH := handlers.DocumentHandler{Service: a.ingest, Storage: store, Audit: auditFn}
-	txnH := handlers.TransactionHandler{Service: a.ingest, Audit: auditFn}
+	txnH := handlers.TransactionHandler{Service: a.ingest, Storage: store, Audit: auditFn}
 	matchH := handlers.MatchHandler{
 		Service: a.matching, Export: apprec.ExportService{Repo: a.repo},
 		Audit: a.audit, AuditFn: auditFn,
 	}
 	actH := handlers.ActivationHandler{Config: a.Config, Auth: authH}
+	detector := middleware.NewSecurityDetector(auditFn)
+	secH := handlers.SecurityHandler{Detector: detector}
+	periodH := handlers.PeriodHandler{Service: a.periodSvc}
+	approvalH := handlers.ApprovalHandler{Service: apprec.ApprovalInboxService{Repo: a.repo}}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
 
-	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, jti string) bool {
-		sess, err := a.users.GetSessionByJTI(ctx, jti)
+	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, claims *security.Claims) bool {
+		sess, err := a.users.GetSessionByJTI(ctx, claims.JTI)
 		if err != nil || sess.RevokedAt != nil || !time.Now().Before(sess.ExpiresAt) {
 			return false
 		}
-		// Usuario desactivado = sesión muerta al instante, no al expirar el JWT.
-		if u, uerr := a.users.GetUserByID(ctx, sess.TenantID, sess.UserID); uerr != nil || !u.Active {
+		// La sesión debe ser del mismo tenant/usuario que dice el JWT.
+		if sess.TenantID != claims.TenantID || sess.UserID != claims.Subject {
+			return false
+		}
+		// Usuario desactivado o con rol cambiado = sesión muerta al
+		// instante, no al expirar el JWT.
+		if u, uerr := a.users.GetUserByID(ctx, sess.TenantID, sess.UserID); uerr != nil || !u.Active || u.Role != claims.Role {
 			return false
 		}
 		idle := a.Config.IdleTimeout
@@ -132,31 +143,67 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	protect := func(roles []string, h http.HandlerFunc) http.Handler {
 		var handler http.Handler = h
 		if len(roles) > 0 {
-			handler = middleware.RequireRole(roles...)(handler)
+			// Cada 403 por rol queda en la auditoría de la empresa del actor.
+			handler = middleware.RequireRoleAudited(roles, auditFn)(handler)
 		}
 		return auth.Handler(handler)
 	}
 	all := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador, domauth.RoleLectura}
 	captura := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador}
-	aprueba := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleAprobador}
+	solicita := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador}
 	contador := []string{domauth.RoleAdmin, domauth.RoleContador}
 	admin := []string{domauth.RoleAdmin}
 
 	loginLimit := middleware.NewRateLimiter(30, time.Minute)
+	failedLoginLimit := middleware.NewFailedLoginLimiter()
 	mux.Handle("GET /health", healthH)
 	// Config pública mínima para el login: solo dice si la demo está
 	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
 	// demo aunque el seed estuviera apagado y el acceso no existía.
 	mux.Handle("GET /api/public-config", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": a.Config.SeedDemo})
+		// Credenciales demo SOLO en local/test con SEED_DEMO=true: el
+		// front las necesita para rellenar el login y entrar a la
+		// empresa demo. Fuera de local/test nunca salen (Validate
+		// además impide arrancar con SEED_DEMO=true en producción).
+		if a.Config.SeedDemo && a.Config.DemoAllowed() {
+			handlers.WriteJSON(w, http.StatusOK, map[string]any{
+				"demo_enabled":           true,
+				"demo_email":             "admin@demo.local",
+				"demo_password":          "Admin123!",
+				"demo_operator_email":    "digitalizador@demo.local",
+				"demo_operator_password": "Digital123!",
+			})
+			return
+		}
+		if a.Config.DemoAllowed() {
+			// Local/test sin demo: avisar en el login por qué no hay caja
+			// demo, en vez de dejar al usuario entrando a su empresa real.
+			handlers.WriteJSON(w, http.StatusOK, map[string]any{
+				"demo_enabled": false,
+				"demo_hint":    "Demo apagada en este ambiente: pon SEED_DEMO=true y APP_ENV=local o APP_ENV=test en .env, corre make up y luego make demo-reset.",
+			})
+			return
+		}
+		handlers.WriteJSON(w, http.StatusOK, map[string]bool{"demo_enabled": false})
 	}))
-	mux.Handle("POST /api/auth/login", loginLimit.Handler(http.HandlerFunc(authH.Login)))
-	mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
+	// Solo fallos: un límite global por IP bloquearía el login legítimo
+	// después de un ataque contra otra cuenta desde la misma red.
+	mux.Handle("POST /api/auth/login", failedLoginLimit.Handler(http.HandlerFunc(authH.Login)))
+	if a.Config.AllowPublicRegister {
+		mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(authH.Register)))
+	} else {
+		// Fuera de local el alta de empresas la hace el instalador/admin:
+		// registro público = spam de tenants y ocupación de RFC ajenos.
+		mux.Handle("POST /api/auth/register", loginLimit.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handlers.WriteJSON(w, http.StatusForbidden, map[string]string{"error": "el registro público está cerrado; pide tu empresa al administrador"})
+		})))
+	}
 	mux.Handle("POST /api/auth/refresh", loginLimit.Handler(http.HandlerFunc(authH.Refresh)))
 	mux.Handle("POST /api/auth/logout", protect(all, authH.Logout))
 	mux.Handle("GET /api/auth/sessions", protect(all, authH.Sessions))
 	mux.Handle("DELETE /api/auth/sessions/{id}", protect(all, authH.DeleteSession))
 	mux.Handle("GET /api/me", protect(all, authH.Me))
+	mux.Handle("PUT /api/me", protect(all, authH.UpdateProfile))
 	mux.Handle("GET /api/session-policy", protect(all, func(w http.ResponseWriter, r *http.Request) {
 		handlers.WriteJSON(w, http.StatusOK, map[string]int{"idle_minutes": int(a.Config.IdleTimeout.Minutes()), "warn_before_minutes": 1})
 	}))
@@ -166,6 +213,8 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/auth/mfa/confirm", protect(all, actH.MFAConfirm))
 	mux.Handle("POST /api/auth/mfa/disable", protect(all, actH.MFADisable))
 	mux.Handle("GET /api/dashboard", protect(all, fundingH.Dashboard))
+	boardH := handlers.BoardHandler{Service: apprec.BoardService{Repo: postgres.ReconciliationRepo{Pool: a.Pool}}}
+	mux.Handle("GET /api/board", protect(all, boardH.Board))
 
 	mux.Handle("GET /api/funding-sources", protect(all, fundingH.List))
 	mux.Handle("POST /api/funding-sources", protect(admin, fundingH.Create))
@@ -185,7 +234,13 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/documents/{id}", protect(all, docH.Get))
 	mux.Handle("PUT /api/documents/{id}", protect(captura, docH.Update))
 	mux.Handle("POST /api/documents/{id}/reprocess", protect(captura, docH.Reprocess))
-	mux.Handle("POST /api/documents/{id}/approval", protect(aprueba, docH.Approval))
+	// Decisiones de aprobación: solo administrador (responsable de la
+	// decisión). Contador/aprobador/digitalizador/lectura reciben 403
+	// en español y el intento queda en auditoría (protect audita).
+	mux.Handle("GET /api/approvals/pending", protect(admin, approvalH.List))
+	mux.Handle("POST /api/documents/{id}/approval", protect(admin, docH.Approval))
+	mux.Handle("POST /api/documents/{id}/not-duplicate", protect(solicita, docH.RequestNotDuplicate))
+	mux.Handle("POST /api/documents/{id}/not-duplicate/approval", protect(admin, docH.DecideNotDuplicate))
 	mux.Handle("POST /api/documents/{id}/verify-sat", protect(contador, docH.VerifySAT))
 	mux.Handle("GET /api/documents/{id}/original", protect(all, docH.Original))
 	mux.Handle("GET /api/documents/{id}/preview", protect(all, docH.Preview))
@@ -194,6 +249,9 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/transactions", protect(contador, txnH.Create))
 	mux.Handle("POST /api/transactions/import", protect(contador, txnH.Import))
 	mux.Handle("PUT /api/transactions/{id}", protect(contador, txnH.UpdateStatus))
+	mux.Handle("GET /api/bank-statements", protect(all, txnH.ListStatements))
+	mux.Handle("GET /api/bank-statements/{id}/original", protect(all, txnH.StatementOriginal))
+	mux.Handle("GET /api/bank-statements/{id}/transactions", protect(all, txnH.StatementTransactions))
 
 	mux.Handle("GET /api/matches", protect(all, matchH.List))
 	mux.Handle("GET /api/matches/suggestions", protect(all, matchH.Suggestions))
@@ -203,10 +261,25 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	mux.Handle("GET /api/users", protect(admin, authH.ListUsers))
 	mux.Handle("POST /api/users", protect(admin, authH.CreateUser))
-	mux.Handle("POST /api/documents/{id}/spot-check", protect(aprueba, docH.SpotCheck))
+	mux.Handle("PUT /api/users/{id}", protect(admin, authH.UpdateUser))
+	// Revisión de muestra: solo administrador (decisión de Carlos);
+	// contador/aprobador/digitalizador/lectura reciben 403 auditado.
+	mux.Handle("POST /api/documents/{id}/spot-check", protect(admin, docH.SpotCheck))
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
+	mux.Handle("GET /api/security-events", protect(contador, secH.List))
 	mux.Handle("GET /api/export", protect(contador, matchH.ExportFile))
+
+	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
+	mux.Handle("POST /api/accounting-periods", protect(contador, periodH.Open))
+	mux.Handle("POST /api/accounting-periods/annual-close", protect(contador, periodH.AnnualClose))
+	mux.Handle("GET /api/accounting-periods/{id}", protect(all, periodH.Report))
+	mux.Handle("POST /api/accounting-periods/{id}/review", protect(contador, periodH.Review))
+	mux.Handle("POST /api/accounting-periods/{id}/close", protect(contador, periodH.Close))
+	mux.Handle("POST /api/accounting-periods/{id}/reopen", protect(contador, periodH.Reopen))
+	mux.Handle("POST /api/documents/{id}/reversal", protect(contador, periodH.CreateReversal))
+	mux.Handle("GET /api/period-adjustments", protect(all, periodH.ListAdjustments))
+	mux.Handle("POST /api/period-adjustments/{id}/approval", protect(admin, periodH.DecideReversal))
 
 	// Static front (embedded web/static), SPA fallback to index.html.
 	staticFS, _ := fs.Sub(web.Static, "static")
@@ -241,9 +314,11 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 			return
 		}
-		general.Handler(mux).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
+		general.Handler(middleware.JSONBodyLimit(mux)).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
 	})
-	return middleware.SecurityHeaders(withIP, a.Config.TrustProxy)
+	// Detector fuera de Recovery/rate-limit para ver también 429 y 500;
+	// solo observa y registra, no bloquea peticiones legítimas.
+	return middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy)
 }
 
 func (a *App) Server() *http.Server {
@@ -278,6 +353,14 @@ func (a *App) DisableDemo(ctx context.Context) (int64, error) {
 
 // SeedDemo creates the demo tenant idempotently (safe to run on every boot).
 func (a *App) SeedDemo(ctx context.Context) error {
+	// Si un arranque anterior con SEED_DEMO=false desactivó las cuentas
+	// demo, reactivarlas: si no, el login demo existe en pantalla pero
+	// el acceso rebota por usuario inactivo.
+	if _, err := a.Pool.Exec(ctx, `UPDATE users SET active=true
+		WHERE tenant_id IN (SELECT id FROM tenants WHERE rfc='DEM010101AAA')
+		  AND lower(email) LIKE '%@demo.local' AND NOT active`); err != nil {
+		return err
+	}
 	if existing, err := a.users.GetUserByEmail(ctx, "admin@demo.local"); err == nil && existing != nil {
 		return nil // already seeded
 	}

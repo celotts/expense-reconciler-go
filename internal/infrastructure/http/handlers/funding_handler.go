@@ -26,12 +26,18 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 		req.Type = "banco"
 	}
 	if !rec.ValidFundingType(req.Type) {
-		return nil, shared.Validation("el tipo debe ser banco, caja_chica o tarjeta")
+		return nil, shared.Validation("el tipo debe ser banco, caja_chica, tarjeta, efectivo_empleado o anticipo")
 	}
 	if req.Last4 != "" && (len(req.Last4) != 4 || strings.Trim(req.Last4, "0123456789") != "") {
 		return nil, shared.Validation("los últimos 4 dígitos deben ser exactamente 4 números")
 	}
-	if len(req.Name) > 200 || len(req.Bank) > 100 {
+	if req.OpeningBalanceCents < 0 || req.FixedFundCents < 0 || req.CreditLimitCents < 0 {
+		return nil, shared.Validation("saldo inicial, fondo fijo y límite no pueden ser negativos")
+	}
+	if (req.Type == "anticipo" || req.Type == "efectivo_empleado") && strings.TrimSpace(req.ResponsibleName) == "" {
+		return nil, shared.Validation("escribe el responsable: el anticipo o efectivo es de una persona")
+	}
+	if len(req.Name) > 200 || len(req.Bank) > 100 || len(req.ResponsibleName) > 200 {
 		return nil, shared.Validation("el nombre o el banco es demasiado largo")
 	}
 	cur := strings.ToUpper(strings.TrimSpace(req.Currency))
@@ -48,11 +54,32 @@ func fundingFrom(req dto.FundingRequest, tenantID, id string) (*rec.FundingSourc
 	return &rec.FundingSource{
 		ID: id, TenantID: tenantID, Name: strings.TrimSpace(req.Name), Type: req.Type,
 		Bank: req.Bank, Last4: req.Last4, Currency: cur,
-		OpeningBalanceCents: req.OpeningBalanceCents, FixedFundCents: req.FixedFundCents, Active: active,
+		OpeningBalanceCents: req.OpeningBalanceCents, FixedFundCents: req.FixedFundCents, CreditLimitCents: req.CreditLimitCents, ResponsibleName: strings.TrimSpace(req.ResponsibleName), Active: active,
 	}, nil
 }
 
 func (h FundingHandler) List(w http.ResponseWriter, r *http.Request) {
+	p, paginated, ok := parsePage(w, r, map[string]string{"nombre": "", "tipo": "", "fecha": ""}, "nombre", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListFundingPage(ctx context.Context, tenantID string, p shared.PageRequest) ([]rec.FundingSource, int64, error)
+		}
+		repo, isPager := h.Repo.(pager)
+		if !isPager {
+			WriteError(w, shared.Validation("paginación no disponible"))
+			return
+		}
+		items, total, err := repo.ListFundingPage(r.Context(), middleware.TenantID(r.Context()), p)
+		if err != nil {
+			WriteError(w, err)
+			return
+		}
+		writePage(w, items, p, total)
+		return
+	}
 	items, err := h.Repo.ListFunding(r.Context(), middleware.TenantID(r.Context()))
 	if err != nil {
 		WriteError(w, err)
@@ -89,12 +116,22 @@ func (h FundingHandler) Create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h FundingHandler) Update(w http.ResponseWriter, r *http.Request) {
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
 	var req dto.FundingRequest
 	if !Decode(w, r, &req) {
 		return
 	}
 	actor := middleware.ActorFrom(r.Context())
-	f, err := fundingFrom(req, actor.TenantID, r.PathValue("id"))
+	// Primero que exista en mi empresa: una fuente de otra empresa es 404
+	// y no se actualiza ni se audita como si hubiera pasado.
+	if _, err := h.Repo.GetFunding(r.Context(), actor.TenantID, id); err != nil {
+		WriteError(w, err)
+		return
+	}
+	f, err := fundingFrom(req, actor.TenantID, id)
 	if err != nil {
 		WriteError(w, err)
 		return

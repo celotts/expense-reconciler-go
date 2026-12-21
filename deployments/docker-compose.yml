@@ -20,6 +20,9 @@ services:
       context: ..
       dockerfile: deployments/Dockerfile.api
     environment:
+      # Sin APP_ENV en .env se asume producción; local solo explícito
+      # en la máquina de desarrollo (permite secreto/demo de desarrollo).
+      APP_ENV: ${APP_ENV:-production}
       PORT: "8083"
       DATABASE_URL: ${DATABASE_URL:-postgres://expense:expense@postgres:5432/expense?sslmode=disable}
       JWT_SECRET: ${JWT_SECRET:-dev-secret-cambiar-en-produccion-0123456789}

@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="description" content="Control y conciliación de comprobantes de gasto contra movimientos bancarios.">
 <title>Expense Reconciler · Go</title>
-<link rel="stylesheet" href="styles.css?v=20261216-pdf">
+<!-- Sin fuentes externas: pila del sistema en styles.css, CSP font-src 'self'. -->
+<link rel="stylesheet" href="styles.css?v=20261220-comparacion-sin-solape">
 </head>
 <body>
 <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
@@ -13,7 +14,7 @@
 <!-- ============ AUTENTICACIÓN ============ -->
 <section id="vista-auth" class="auth" aria-labelledby="auth-titulo">
   <div class="auth__panel">
-    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
+    <div class="brand" aria-hidden="true"><span class="brand__mark">✓</span><span class="brand__text"><span class="brand__name">Expense Reconciler</span><span class="go-badge" title="Versión en Go">Go</span></span></div>
     <h1 id="auth-titulo">Concilia tus comprobantes con el banco, sin perder el original.</h1>
     <p class="auth__sub">Sube CFDI y tickets, importa movimientos, concilia por lote y deja la diferencia explicada para el cierre mensual.</p>
 
@@ -31,14 +32,10 @@
         <label for="login-password">Contraseña</label>
         <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="Tu contraseña">
       </div>
-      <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="6 dígitos"></div>
+      <div class="field"><label for="login-mfa">Código MFA (solo si lo activaste; si no, déjalo vacío)</label><input id="login-mfa" name="mfa_code" inputmode="numeric" autocomplete="one-time-code" placeholder="Déjalo vacío si no tienes MFA"></div>
       <p class="form-error" id="login-error" role="alert" hidden></p>
       <button class="btn btn--primary btn--block" type="submit" id="login-submit">Entrar</button>
-      <div class="demo-box" id="demo-box" hidden>
-        <p><strong>Acceso demo local</strong><br>
-        Correo: <code>admin@demo.local</code> · Contraseña: <code>Admin123!</code></p>
-        <button class="btn btn--ghost btn--sm" type="button" id="btn-demo">Usar credenciales demo</button>
-      </div>
+      <div class="demo-box" id="demo-box" hidden></div>
     </form>
 
     <form id="form-registro" novalidate hidden>
@@ -84,7 +81,7 @@
 <!-- ============ APLICACIÓN ============ -->
 <div id="app" class="app" hidden>
   <aside class="sidebar" aria-label="Navegación principal">
-    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span>Expense&nbsp;Reconciler</span> <span class="go-badge" title="Versión en Go">Go</span></div>
+    <div class="brand"><span class="brand__mark" aria-hidden="true">✓</span><span class="brand__text"><span class="brand__name">Expense Reconciler</span><span class="go-badge" title="Versión en Go">Go</span></span></div>
     <p class="sidebar__tenant" id="tenant-info"></p>
     <nav id="nav-lateral"></nav>
     <div class="sidebar__user">
@@ -121,8 +118,24 @@
   </form>
 </dialog>
 
+<dialog id="dialog-motivo" aria-labelledby="motivo-titulo">
+  <form id="form-motivo" class="dialog-box" novalidate>
+    <h2 id="motivo-titulo">Motivo</h2>
+    <p id="motivo-texto" class="muted dialog-texto"></p>
+    <div class="field">
+      <label for="motivo-campo">Motivo (obligatorio, queda en auditoría)</label>
+      <textarea id="motivo-campo" name="reason" rows="3" maxlength="500"></textarea>
+    </div>
+    <p class="form-error" id="motivo-error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button class="btn btn--ghost" type="button" id="motivo-cancelar">Cancelar</button>
+      <button class="btn btn--danger" type="submit" id="motivo-ok">Confirmar</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-<script src="app.js?v=20261216-pdf" defer></script>
+<script src="app.js?v=20261221-cookie-httponly-backup" defer></script>
 </body>
 </html>

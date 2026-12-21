@@ -25,6 +25,9 @@ func mapErr(err error) error {
 		return shared.ErrNotFound
 	}
 	if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+		if strings.Contains(pgErr.Message, "PERIODO_CERRADO") {
+			return shared.Conflict("ese periodo de conciliación está cerrado; registra el ajuste extemporáneo en el periodo abierto o reabre el periodo con motivo y autorización del contador")
+		}
 		return shared.Validation("un dato no cumple las reglas del sistema; revisa la captura")
 	}
 	return err
@@ -95,4 +98,84 @@ func (r UserRepo) UpdateMFA(ctx context.Context, userID, secretEnc string, enabl
 func (r UserRepo) SetMFALastCounter(ctx context.Context, userID string, counter int64) error {
 	_, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_last_counter=$2 WHERE id=$1 AND mfa_last_counter<$2`, userID, counter)
 	return err
+}
+
+// UpdateUserName: Mi perfil, solo el nombre, acotado a la empresa del token.
+func (r UserRepo) UpdateUserName(ctx context.Context, tenantID, id, name string) (*auth.User, error) {
+	return scanUser(r.Pool.QueryRow(ctx,
+		`UPDATE users SET name=$3 WHERE tenant_id=$1 AND id=$2 RETURNING `+userCols,
+		tenantID, id, name))
+}
+
+func (r UserRepo) CountActiveAdmins(ctx context.Context, tenantID string) (int, error) {
+	var n int
+	err := r.Pool.QueryRow(ctx,
+		`SELECT count(*) FROM users WHERE tenant_id=$1 AND role='admin' AND active=true`,
+		tenantID).Scan(&n)
+	return n, mapErr(err)
+}
+
+// UpdateUserAdmin: nombre/rol/activo en una transacción. Si se desactiva o
+// cambia el rol, las sesiones abiertas se revocan en la misma transacción:
+// el acceso se corta al instante, no al expirar el JWT. Desactivar nunca
+// borra al usuario ni su historial; reactivar limpia el bloqueo por
+// intentos fallidos para que pueda entrar de nuevo.
+func (r UserRepo) UpdateUserAdmin(ctx context.Context, tenantID, id, name, role string, active, revokeSessions bool) (*auth.User, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer tx.Rollback(ctx)
+	var curRole string
+	var curActive bool
+	err = tx.QueryRow(ctx,
+		`SELECT role, active FROM users WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+		tenantID, id).Scan(&curRole, &curActive)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, shared.ErrNotFound
+	}
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	// La empresa nunca se queda sin administrador activo, ni en carrera:
+	// se bloquean las filas de administradores activos antes de contar.
+	if curRole == auth.RoleAdmin && curActive && (role != auth.RoleAdmin || !active) {
+		rows, err := tx.Query(ctx,
+			`SELECT id FROM users WHERE tenant_id=$1 AND role='admin' AND active=true FOR UPDATE`,
+			tenantID)
+		if err != nil {
+			return nil, mapErr(err)
+		}
+		n := 0
+		for rows.Next() {
+			n++
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, mapErr(err)
+		}
+		if n <= 1 {
+			return nil, shared.Conflict("la empresa debe conservar al menos un administrador activo")
+		}
+	}
+	u, err := scanUser(tx.QueryRow(ctx,
+		`UPDATE users SET name=$3, role=$4, active=$5,
+			failed_login_attempts=CASE WHEN $5 AND NOT active THEN 0 ELSE failed_login_attempts END,
+			locked_until=CASE WHEN $5 AND NOT active THEN NULL ELSE locked_until END
+		 WHERE tenant_id=$1 AND id=$2 RETURNING `+userCols,
+		tenantID, id, name, role, active))
+	if err != nil {
+		return nil, err
+	}
+	if revokeSessions {
+		if _, err := tx.Exec(ctx,
+			`UPDATE sessions SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL`,
+			tenantID, id); err != nil {
+			return nil, mapErr(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, mapErr(err)
+	}
+	return u, nil
 }

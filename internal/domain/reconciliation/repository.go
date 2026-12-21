@@ -17,14 +17,22 @@ type Dashboard struct {
 	TotalBanco           int64            `json:"total_banco_cents"`
 }
 type FundingBalance struct {
-	ID                string `json:"id"`
-	Name              string `json:"name"`
-	Type              string `json:"type"`
-	BalanceCents      int64  `json:"balance_cents"`
-	FixedFundCents    int64  `json:"fixed_fund_cents"`
-	ComprobadoCents   int64  `json:"comprobado_cents"`
-	PorComprobarCents int64  `json:"por_comprobar_cents"`
-	PorReponerCents   int64  `json:"por_reponer_cents"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	Type                string `json:"type"`
+	BalanceCents        int64  `json:"balance_cents"`
+	FixedFundCents      int64  `json:"fixed_fund_cents"`
+	ComprobadoCents     int64  `json:"comprobado_cents"`
+	PorComprobarCents   int64  `json:"por_comprobar_cents"`
+	PorReponerCents     int64  `json:"por_reponer_cents"`
+	ResponsibleName     string `json:"responsible_name,omitempty"`
+	CreditLimitCents    int64  `json:"credit_limit_cents"`
+	EntradasCents       int64  `json:"entradas_cents"`
+	SinComprobanteCents int64  `json:"sin_comprobante_cents"`
+	TransitoCents       int64  `json:"transito_cents"`
+	DisponibleCents     int64  `json:"disponible_cents"`
+	DiferenciaCents     int64  `json:"diferencia_cents"`
+	PorReembolsarCents  int64  `json:"por_reembolsar_cents"`
 }
 
 type Repository interface {
@@ -62,4 +70,27 @@ type Repository interface {
 	UnmatchedTransactions(ctx context.Context, tenantID, batchID string) ([]BankTransaction, error)
 
 	Dashboard(ctx context.Context, tenantID string) (*Dashboard, error)
+
+	// Periodo contable mensual, cierre y saldos arrastrados.
+	CreateAccountingPeriod(ctx context.Context, p *AccountingPeriod) error
+	ListAccountingPeriods(ctx context.Context, tenantID string) ([]AccountingPeriod, error)
+	GetAccountingPeriod(ctx context.Context, tenantID, id string) (*AccountingPeriod, error)
+	GetAccountingPeriodByYearMonth(ctx context.Context, tenantID string, year, month int) (*AccountingPeriod, error)
+	UpdateAccountingPeriodStatus(ctx context.Context, tenantID, id, status, reason, actorID string) error
+	PeriodStats(ctx context.Context, tenantID string, year, month int) (*PeriodStats, error)
+	PeriodSourceBalances(ctx context.Context, tenantID string, year, month int) ([]PeriodBalance, error)
+	ListPeriodBalances(ctx context.Context, tenantID, periodID string) ([]PeriodBalance, error)
+	// CloseAccountingPeriodTx cierra en una transacción: bloquea la fila,
+	// guarda saldos finales, marca cerrado y abre el siguiente periodo con
+	// saldos iniciales arrastrados. Devuelve el periodo siguiente.
+	CloseAccountingPeriodTx(ctx context.Context, tenantID, periodID, actorID, reason string, balances []PeriodBalance, next *AccountingPeriod, nextOpening []PeriodBalance) (*AccountingPeriod, error)
+
+	// Reversos trazables y cierre anual.
+	CreatePeriodAdjustment(ctx context.Context, adj *PeriodAdjustment) error
+	GetPeriodAdjustment(ctx context.Context, tenantID, id string) (*PeriodAdjustment, error)
+	ListPeriodAdjustments(ctx context.Context, tenantID string, targetYear, targetMonth int) ([]PeriodAdjustment, error)
+	UpdatePeriodAdjustmentApproval(ctx context.Context, tenantID, id, status, approverID, approverName, reason string) error
+	ApprovedReversalCents(ctx context.Context, tenantID, documentID, originalAdjustmentID string) (int64, error)
+	CreateAnnualClose(ctx context.Context, ac *AnnualClose) error
+	GetAnnualClose(ctx context.Context, tenantID string, year int) (*AnnualClose, error)
 }

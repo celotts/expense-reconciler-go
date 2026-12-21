@@ -13,32 +13,50 @@ import (
 // applyCustody: origen, muestra 5% determinista y extemporáneo.
 // Una foto nunca auto-aprueba: la lectura automática de imagen siempre
 // requiere confirmación humana contra el papel.
-func (s IngestionService) applyCustody(ctx context.Context, d *rec.Document) {
-	defer func() { _ = recover() }() // repos de prueba sin GetBatch no rompen la captura
+// applyCustody devuelve el lote (nil si no se pudo leer) para que
+// finalize compare periodos sin volver a consultar.
+func (s IngestionService) applyCustody(ctx context.Context, d *rec.Document) (batch *rec.Batch) {
+	defer func() {
+		if recover() != nil { // repos de prueba sin GetBatch no rompen la captura
+			batch = nil
+		}
+	}()
 	if d.Origin == "" {
 		d.Origin = rec.OriginOf(d.Kind, d.Mime)
 	}
 	if d.ExtractionStatus == "completada" && d.SHA256 != "" {
 		d.SpotCheckRequired = rec.SampleRequired(d.SHA256)
 	}
-	if d.IssuedAt != nil && len(*d.IssuedAt) >= 7 {
-		var y, m int
-		if _, err := fmt.Sscanf((*d.IssuedAt)[:7], "%d-%d", &y, &m); err == nil && y > 0 {
-			d.AccountingPeriodYear, d.AccountingPeriodMonth = y, m
-			if s.Repo != nil && d.BatchID != "" {
-				if b, err := s.Repo.GetBatch(ctx, d.TenantID, d.BatchID); err == nil && b != nil {
-					d.Extemporaneous = b.PeriodYear != y || b.PeriodMonth != m
-				}
-			}
+	if y, m, ok := rec.DocumentPeriod(*d); ok {
+		d.AccountingPeriodYear, d.AccountingPeriodMonth = y, m
+	} else {
+		d.AccountingPeriodYear, d.AccountingPeriodMonth = 0, 0
+	}
+	d.Extemporaneous = false
+	if s.Repo != nil && d.BatchID != "" {
+		if b, err := s.Repo.GetBatch(ctx, d.TenantID, d.BatchID); err == nil && b != nil {
+			batch = b
+			d.BatchFolio = b.Folio
+			d.BatchPeriodYear, d.BatchPeriodMonth = b.PeriodYear, b.PeriodMonth
+			// Extemporáneo = periodo del documento ANTERIOR al del lote.
+			// Un periodo posterior no es extemporáneo (es fecha futura o
+			// periodo posterior, hallazgos aparte).
+			d.Extemporaneous = rec.IsExtemporaneous(*d, b)
 		}
 	}
+	d.Findings = rec.EvaluateFindings(*d, batch, time.Now())
+	return batch
 }
 
-// SpotCheck firma el veredicto de la muestra. Quien revisa sale del token,
-// nunca de un campo del cuerpo. Nadie se revisa a sí mismo.
+// SpotCheck firma el veredicto de la muestra de control (5%). NO es una
+// aprobación del gasto: "correcto" solo firma que la lectura coincide con
+// el original y no cambia estado ni aprobación; "incorrecto" manda a
+// requiere_revision. Por decisión de Carlos, solo el administrador firma
+// la muestra. Quien revisa sale del token, nunca de un campo del cuerpo.
+// Nadie se revisa a sí mismo y el veredicto firmado no se sobrescribe.
 func (s IngestionService) SpotCheck(ctx context.Context, a Actor, id, verdict string) (*rec.Document, error) {
-	if a.Role != "admin" && a.Role != "contador" && a.Role != "aprobador" {
-		return nil, shared.Validation("solo contador, aprobador o administrador firma la revisión de muestra")
+	if a.Role != "admin" {
+		return nil, shared.Forbidden("solo el administrador firma la revisión de muestra")
 	}
 	verdict = strings.ToLower(strings.TrimSpace(verdict))
 	if verdict != "correcto" && verdict != "incorrecto" {
@@ -48,8 +66,17 @@ func (s IngestionService) SpotCheck(ctx context.Context, a Actor, id, verdict st
 	if err != nil {
 		return nil, err
 	}
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
+		return nil, err
+	}
 	if d.CreatedBy != "" && d.CreatedBy == a.ID {
 		return nil, shared.Validation("no puedes revisar tu propia captura; la muestra la firma otra persona")
+	}
+	if !d.SpotCheckRequired {
+		return nil, shared.Validation("este comprobante no está en la muestra de control; no requiere revisión de muestra")
+	}
+	if d.SpotCheckVerdict != "" {
+		return nil, shared.Validation("la revisión de muestra ya fue firmada y no se sobrescribe")
 	}
 	now := time.Now()
 	d.SpotCheckedBy, d.SpotCheckedByName, d.SpotCheckedAt, d.SpotCheckVerdict = a.ID, a.Name, &now, verdict

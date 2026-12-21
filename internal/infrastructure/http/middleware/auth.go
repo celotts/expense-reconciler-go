@@ -29,13 +29,20 @@ type Authenticator struct {
 	JWT security.JWTManager
 	// SessionActive reports whether the access token's session is still
 	// alive (not revoked by logout). Nil means signature-only.
-	SessionActive func(ctx context.Context, jti string) bool
+	SessionActive func(ctx context.Context, claims *security.Claims) bool
 }
 
 func (a Authenticator) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-		if token == "" || len(token) > 4096 || token == r.Header.Get("Authorization") {
+		// Solo el JWT manda: tenant/rol nunca se leen de headers, query ni body.
+		// El esquema Bearer no distingue mayúsculas (RFC 7235); el token sí.
+		header := strings.TrimSpace(r.Header.Get("Authorization"))
+		if len(header) < 8 || !strings.EqualFold(header[:7], "Bearer ") {
+			unauthorized(w)
+			return
+		}
+		token := strings.TrimSpace(header[7:])
+		if token == "" || len(token) > 4096 || strings.ContainsAny(token, " \t") {
 			unauthorized(w)
 			return
 		}
@@ -44,7 +51,12 @@ func (a Authenticator) Handler(next http.Handler) http.Handler {
 			unauthorized(w)
 			return
 		}
-		if a.SessionActive != nil && !a.SessionActive(r.Context(), claims.JTI) {
+		if h := holderFrom(r.Context()); h != nil {
+			// Para que el detector atribuya el evento a la empresa del
+			// JWT ya verificado, nunca a datos que mande el cliente.
+			h.tenantID, h.actorID, h.actorName, h.role = claims.TenantID, claims.Subject, claims.Name, claims.Role
+		}
+		if a.SessionActive != nil && !a.SessionActive(r.Context(), claims) {
 			unauthorized(w)
 			return
 		}
@@ -54,6 +66,7 @@ func (a Authenticator) Handler(next http.Handler) http.Handler {
 }
 
 func unauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", "Bearer")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": "tu sesión no es válida o expiró, inicia sesión de nuevo"})
