@@ -76,7 +76,7 @@ func OperationLimits() []string {
 		"El documento original se guarda intacto; corregir datos no lo altera y cada decisión queda en auditoría con motivo.",
 		"Solo el administrador decide aprobaciones y firma la revisión de muestra. El contador prepara, concilia, cierra y exporta, pero no decide; nadie aprueba lo suyo.",
 		"Un gasto sin fondos no se aprueba hasta resolver el origen del dinero; el lote seguro no salta esa regla.",
-		"Lote seguro: máximo 20 gastos por aprobar puros, con motivo común y revalidación uno por uno. Extemporáneos, sin fondos, no duplicado y reversos se deciden uno por uno.",
+		"Lote seguro: máximo 20 gastos por aprobar, sin condiciones especiales y con un motivo común; cada gasto se revalida individualmente. Los extemporáneos, casos sin fondos, solicitudes de no duplicado y reversos requieren una decisión individual.",
 		"Los recordatorios de esta pantalla son en la app al entrar; no se envía correo ni WhatsApp automático.",
 		"Sin certificación SAT/NOM ni promesa de cero errores: lo que no cuadra se ve, no se esconde.",
 	}
@@ -398,7 +398,7 @@ func (s OperationService) BatchApprove(ctx context.Context, a Actor, items []Bat
 		}
 	}
 	if blocked > 0 {
-		return results, shared.Validation(fmt.Sprintf("lote no aplicado: %d de %d gasto(s) no son elegibles para lote seguro; no se aprobó ninguno. Decide esos uno por uno o quítalos del lote", blocked, len(items)))
+		return results, shared.Validation(fmt.Sprintf("lote no aplicado: %d de %d gasto(s) no son elegibles para lote seguro; no se aprobó ninguno. Resuélvelos individualmente o quítalos del lote", blocked, len(items)))
 	}
 	for i, it := range items {
 		if err := decide(ctx, a, it.DocumentID, reason, it.ExpectedTotalCents); err != nil {
@@ -411,7 +411,7 @@ func (s OperationService) BatchApprove(ctx context.Context, a Actor, items []Bat
 			return results, shared.Conflict(fmt.Sprintf("el lote se detuvo: %d gasto(s) ya quedaron aprobados y el resto no se decidió; recarga la bandeja y revisa el motivo", i))
 		}
 		results[i].Status = "aprobado"
-		results[i].Detail = "aprobado con motivo y auditoría, revalidado uno por uno"
+		results[i].Detail = "aprobado con motivo y auditoría, revalidado individualmente"
 	}
 	if s.Audit != nil {
 		s.Audit(ctx, a.TenantID, a.ID, a.Name, "aprobacion_lote_seguro",

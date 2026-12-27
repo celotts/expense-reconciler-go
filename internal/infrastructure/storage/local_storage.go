@@ -11,6 +11,13 @@ import (
 
 type LocalStorage struct{ Dir string }
 
+type StagedFile struct {
+	root      string
+	original  string
+	temporary string
+	directory string
+}
+
 func SafeName(name string) string {
 	name = filepath.Base(strings.TrimSpace(name))
 	var b strings.Builder
@@ -113,6 +120,83 @@ func (s LocalStorage) Delete(_ context.Context, path string) error {
 		return nil
 	}
 	return err
+}
+
+func (s LocalStorage) StageDelete(_ context.Context, path string) (StagedFile, bool, error) {
+	full, err := s.resolve(path)
+	if err != nil {
+		return StagedFile{}, false, err
+	}
+	info, err := os.Lstat(full)
+	if os.IsNotExist(err) {
+		return StagedFile{}, false, nil
+	}
+	if err != nil {
+		return StagedFile{}, false, err
+	}
+	if !info.Mode().IsRegular() {
+		return StagedFile{}, false, shared.ErrValidation
+	}
+
+	base, err := filepath.Abs(s.Dir)
+	if err != nil {
+		return StagedFile{}, false, err
+	}
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		return StagedFile{}, false, err
+	}
+	directory, err := os.MkdirTemp(base, ".pending-delete-")
+	if err != nil {
+		return StagedFile{}, false, err
+	}
+	temporary := filepath.Join(directory, "original")
+	if err := os.Rename(full, temporary); err != nil {
+		_ = os.Remove(directory)
+		return StagedFile{}, false, err
+	}
+	return StagedFile{root: base, original: full, temporary: temporary, directory: directory}, true, nil
+}
+
+func (s LocalStorage) Restore(staged StagedFile) error {
+	if staged.temporary == "" {
+		return nil
+	}
+	base, err := filepath.Abs(s.Dir)
+	if err != nil {
+		return err
+	}
+	base, err = filepath.EvalSymlinks(base)
+	if err != nil {
+		return err
+	}
+	if base != staged.root {
+		return shared.ErrValidation
+	}
+	parent, err := s.resolveExisting(filepath.Dir(staged.original))
+	if err != nil {
+		return err
+	}
+	original := filepath.Join(parent, filepath.Base(staged.original))
+	if _, err := os.Lstat(original); err == nil {
+		return os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Rename(staged.temporary, original); err != nil {
+		return err
+	}
+	return os.Remove(staged.directory)
+}
+
+func (f StagedFile) Finalize() error {
+	if f.temporary == "" {
+		return nil
+	}
+	if err := os.Remove(f.temporary); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.Remove(f.directory)
 }
 
 // resolve: contención léxica (../) y real (symlinks). Un symlink dentro

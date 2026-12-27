@@ -86,21 +86,21 @@ func PriorityForApproval(it PendingApproval, now time.Time) (priority, reason st
 // BatchApprovalBlockReason dice por qué una fila NO puede ir en lote
 // seguro ("" = sí puede). Fail-closed: solo gasto_pendiente puro, que el
 // administrador que consulta sí puede decidir (no es suyo). Extemporáneo,
-// sin fondos, no duplicado y reverso siempre se deciden uno por uno,
+// sin fondos, no duplicado y reverso siempre requieren decisión individual,
 // viendo el original y con su motivo propio.
 func BatchApprovalBlockReason(it PendingApproval) string {
 	if !it.CanDecide {
-		return "lo creaste o solicitaste tú: lo decide otro administrador, tampoco en lote"
+		return "La solicitaste o capturaste tú; debe decidirla otro administrador y no se puede incluir en un lote."
 	}
 	cats := it.Categories
 	if len(cats) == 0 && it.Category != "" {
 		cats = []string{it.Category}
 	}
 	if len(cats) != 1 || cats[0] != ApprovalCategoryGasto {
-		return "solo entran en lote los gastos por aprobar sin extemporáneo, sin fondos, no duplicado ni reverso; este se decide uno por uno"
+		return "La aprobación por lote se limita a gastos simples, sin condiciones especiales. Este caso requiere decisión individual."
 	}
 	if strings.TrimSpace(it.DocumentID) == "" {
-		return "fila sin comprobante ligado: se decide uno por uno"
+		return "No hay un comprobante asociado; revisa la fila y decide individualmente."
 	}
 	if it.TotalCents <= 0 {
 		return "sin total capturado: corrígelo contra el original antes de aprobar"

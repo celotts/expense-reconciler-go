@@ -26,6 +26,16 @@ func main() {
 		log.Println("AVISO: JWT_SECRET es el conocido de desarrollo. Solo para local; cámbialo antes de exponer el sistema.")
 	}
 	ctx := context.Background()
+	if len(os.Args) > 1 && os.Args[1] == "limpiar-tickets-demo" {
+		dryRun := len(os.Args) == 3 && os.Args[2] == "--dry-run"
+		if len(os.Args) > 3 || (len(os.Args) == 3 && !dryRun) {
+			log.Fatal("uso: api limpiar-tickets-demo [--dry-run]")
+		}
+		if err := runDemoTicketCleanup(ctx, cfg, dryRun); err != nil {
+			log.Fatalf("limpieza de tickets demo: %v", err)
+		}
+		return
+	}
 	pool, err := postgres.NewPool(ctx, cfg.DatabaseURL)
 	if err != nil {
 		log.Fatalf("no se pudo conectar a la base de datos: %v", err)

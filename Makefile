@@ -1,4 +1,4 @@
-.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup backup-verify restore restore-test limpiar-tickets limpiar-datos demo-reset demo-reset-dry vuln
+.PHONY: up up-ia cliente down down-ia logs logs-ia ps ps-ia test test-cover vet fmt backup backup-verify restore restore-test limpiar-tickets limpiar-datos demo-reset demo-reset-dry demo-limpiar-tickets demo-limpiar-tickets-dry vuln
 
 COMPOSE = docker compose --env-file .env -f deployments/docker-compose.yml
 COMPOSE_IA = docker compose --env-file .env -f deployments/docker-compose.yml -f deployments/docker-compose.ia.yml
@@ -101,6 +101,17 @@ demo-reset: .env
 
 demo-reset-dry: .env
 	sh scripts/demo-reset.sh --dry-run
+
+# Borra solo comprobantes tipo ticket y sus relaciones/archivos de Empresa Demo.
+# Conserva otros comprobantes, movimientos bancarios, estados de cuenta y periodos.
+demo-limpiar-tickets-dry:
+	@test -f .env || (echo "Falta .env. No hago nada." && exit 1)
+	$(COMPOSE) run --rm --no-deps --build api limpiar-tickets-demo --dry-run
+
+demo-limpiar-tickets:
+	@test -f .env || (echo "Falta .env. No hago nada." && exit 1)
+	@test "$(CONFIRMAR_DEMO_TICKETS)" = "si" || (echo "Para borrar tickets de Empresa Demo: CONFIRMAR_DEMO_TICKETS=si make demo-limpiar-tickets" && exit 1)
+	$(COMPOSE) run --rm --no-deps --build api limpiar-tickets-demo
 
 # Antes de entregar a cliente: vulnerabilidades conocidas en dependencias.
 vuln:

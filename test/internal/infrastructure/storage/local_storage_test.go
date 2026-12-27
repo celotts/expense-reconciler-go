@@ -43,3 +43,38 @@ func TestP0StorageTraversalYSymlink(t *testing.T) {
 		t.Fatalf("original legítimo no vuelve intacto: %q %v", got, err)
 	}
 }
+
+func TestStagedDeleteRestoresOrFinalizesOriginal(t *testing.T) {
+	s := storage.LocalStorage{Dir: t.TempDir()}
+	ctx := context.Background()
+	path, err := s.Save(ctx, "tenant1", "lote1", "doc1", "ticket.pdf", []byte("original"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	staged, exists, err := s.StageDelete(ctx, path)
+	if err != nil || !exists {
+		t.Fatalf("StageDelete() = exists %v, error %v", exists, err)
+	}
+	if _, err := s.Read(ctx, path); err == nil {
+		t.Fatal("el archivo debe quedar apartado durante la transacción")
+	}
+	if err := s.Restore(staged); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Read(ctx, path)
+	if err != nil || string(got) != "original" {
+		t.Fatalf("el archivo restaurado no conserva el original: %q, %v", got, err)
+	}
+
+	staged, exists, err = s.StageDelete(ctx, path)
+	if err != nil || !exists {
+		t.Fatalf("segundo StageDelete() = exists %v, error %v", exists, err)
+	}
+	if err := staged.Finalize(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Read(ctx, path); err == nil {
+		t.Fatal("Finalize() debe eliminar el original")
+	}
+}

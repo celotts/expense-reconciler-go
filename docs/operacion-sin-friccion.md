@@ -50,7 +50,7 @@ del backend; el front solo muestra.
 `POST /api/approvals/batch-approve` (solo administrador, 403 auditado
 para los demás):
 
-- Solo **aprueba**; rechazar sigue uno por uno con su motivo.
+- Solo **aprueba**; cada rechazo sigue siendo una decisión individual con su motivo.
 - Máximo **20** gastos por vez, motivo común de 10 a 500 caracteres.
 - Solo entran **gastos por aprobar puros y ajenos**: sin extemporáneo,
   sin fondos, no duplicado ni reverso, y nunca lo capturado por el propio

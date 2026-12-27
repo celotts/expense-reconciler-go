@@ -87,6 +87,10 @@ input[type="checkbox"],input[type="radio"]{width:22px;height:22px;min-height:22p
 .nav-group{margin-bottom:1.1rem}
 .nav-group__title{font-size:.78rem;text-transform:uppercase;letter-spacing:.12em;color:var(--muted);
   font-weight:800;margin:0 0 .45rem .6rem}
+.nav-group--more>summary{cursor:pointer;list-style:none}
+.nav-group--more>summary::-webkit-details-marker{display:none}
+.nav-group--more>summary::after{content:"+";float:right}
+.nav-group--more[open]>summary::after{content:"-"}
 .nav-item{display:flex;align-items:center;gap:.65rem;width:100%;min-height:48px;padding:.55rem .8rem;
   border:0;border-radius:999px;background:transparent;font:inherit;font-weight:600;color:var(--ink);
   cursor:pointer;text-align:left}
@@ -98,6 +102,9 @@ input[type="checkbox"],input[type="radio"]{width:22px;height:22px;min-height:22p
 .main-wrap{min-width:0;display:flex;flex-direction:column}
 .topbar{display:flex;justify-content:space-between;align-items:start;gap:1rem;
   padding:1.4rem 1.6rem .4rem;max-width:1240px;width:100%;margin:0 auto}
+.view-help{margin-top:.35rem;font-size:.9rem}
+.view-help summary{color:var(--green);font-weight:700;cursor:pointer}
+.view-help p{margin:.35rem 0 0;color:var(--muted);max-width:70ch}
 .topbar h1{font-size:1.75rem;margin:0}
 .topbar__sub{color:var(--muted);margin:.2rem 0 0}
 .topbar__user{color:var(--muted);font-size:.92rem;text-align:right;margin:0}

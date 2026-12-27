@@ -427,6 +427,7 @@ const isAdmin = () => role() === "admin" || role() === "administrador";
 const canCloseExport = () => isAdmin() || role() === "contador";
 const canReconcile = () => isAdmin() || role() === "contador";
 const canCapture = () => ["admin", "administrador", "contador", "operador", "digitalizador"].includes(role());
+const canManageTransactions = () => isAdmin() || role() === "contador";
 /* Decidir aprobaciones (gasto, no duplicado, reverso, bandeja) y firmar
    la revisión de muestra (spot-check) es solo del administrador;
    contador/aprobador no deciden ni firman muestra. Backend bloquea igual. */
@@ -1004,43 +1005,55 @@ const NAV = [
   ] },
 ];
 const TITLES = {
-  panel: ["Panel", "Cómo va la conciliación de tu empresa."],
-  tablero: ["Tablero banco y caja", "Saldo de cada banco y caja chica, y cuánto falta por comprobar o reponer. Solo consulta."],
-  lotes: ["Lotes", "Agrupa comprobantes y movimientos por periodo y fuente."],
-  comprobantes: ["Comprobantes", "CFDI y tickets: el original se guarda intacto junto a sus datos."],
-  movimientos: ["Movimientos", "Cargos y abonos del banco o la caja."],
-  conciliacion: ["Conciliación", "Empareja comprobantes con movimientos y deja la diferencia explicada."],
-  cierres: ["Cierre de conciliación", "Cierra el proceso de conciliación del mes en orden, arrastra saldos de control y corrige errores con reverso trazable. No es contabilidad general: la entrega limpia va al contador o sistema contable externo."],
-  fuentes: ["Fuentes de fondos", "Bancos, tarjetas y caja chica de donde sale el dinero."],
-  catalogos: ["Catálogos y 69-B", "Cuentas, categorías, centros de costo y proveedores de tu empresa, y la lista 69-B para revisar emisores. Importar lo hace solo el administrador."],
-  aprobaciones: ["Aprobaciones pendientes", "Solo el administrador decide: extemporáneos, sin fondos, no duplicado y reversos, con motivo y auditoría. Nadie aprueba lo suyo."],
-  perfil: ["Mi perfil", "Tu nombre en el sistema. El correo y el rol los administra el administrador."],
-  usuarios: ["Usuarios", "Quién puede entrar y con qué rol. Editar, desactivar y reactivar sin borrar historial."],
-  sesiones: ["Sesiones", "Dispositivos con sesión abierta en tu cuenta."],
-  auditoria: ["Auditoría", "Qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
-  seguridad: ["Eventos de seguridad", "Intentos rechazados o patrones sospechosos detectados por la API."],
-  piloto: ["Piloto y salida", "Checklist del piloto, paquete completo para llevarte tus datos y diagnóstico seguro para soporte. Solo administrador y contador."],
+  panel: ["Panel", "Pendientes y avances de tu empresa.", "Consulta cómo va la conciliación y qué tareas siguen."],
+  tablero: ["Tablero banco y caja", "Consulta saldos y pendientes.", "Muestra el saldo de cada banco y caja chica, y cuánto falta por comprobar o reponer. Es una pantalla de consulta."],
+  lotes: ["Lotes", "Organiza comprobantes por periodo y origen.", "Agrupa comprobantes y movimientos por periodo y fuente."],
+  comprobantes: ["Comprobantes", "Sube y revisa tus comprobantes.", "CFDI y tickets: el original se conserva intacto junto a sus datos."],
+  movimientos: ["Movimientos", "Importa y consulta movimientos.", "Consulta cargos y abonos del banco o la caja."],
+  conciliacion: ["Conciliación", "Relaciona comprobantes con cargos bancarios.", "Empareja comprobantes con movimientos y explica las diferencias."],
+  cierres: ["Cierre de conciliación", "Revisa y cierra el periodo.", "El cierre ordena la conciliación mensual, arrastra saldos y corrige errores con reversos trazables. No es contabilidad general: la entrega limpia va al contador o sistema contable externo."],
+  fuentes: ["Fuentes de fondos", "Administra bancos, cajas y anticipos.", "Registra de dónde sale el dinero: bancos, tarjetas, caja chica, efectivo de empleados y anticipos."],
+  catalogos: ["Catálogos y 69-B", "Consulta categorías, proveedores y emisores.", "Incluye cuentas, categorías, centros de costo, proveedores y la lista 69-B. La importación la hace solo el administrador."],
+  aprobaciones: ["Aprobaciones pendientes", "Solicitudes que esperan decisión.", "Solo el administrador decide extemporáneos, casos sin fondos, solicitudes de no duplicado y reversos. El motivo es obligatorio y queda en auditoría. Nadie aprueba lo suyo."],
+  perfil: ["Mi perfil", "Actualiza tu nombre.", "El correo y el rol los administra el administrador."],
+  usuarios: ["Usuarios", "Administra cuentas y perfiles.", "El administrador puede crear, editar, desactivar y reactivar usuarios sin borrar su historial."],
+  sesiones: ["Sesiones", "Consulta los dispositivos con sesión abierta.", "Revoca una sesión si no reconoces el dispositivo. Los datos no se borran."],
+  auditoria: ["Auditoría", "Consulta las acciones registradas.", "Muestra qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
+  seguridad: ["Eventos de seguridad", "Consulta accesos rechazados y alertas.", "Muestra intentos rechazados y patrones sospechosos detectados por la API."],
+  piloto: ["Piloto y salida", "Prepara la entrega de datos y el diagnóstico.", "Incluye el checklist del piloto, el paquete de datos y un diagnóstico seguro para soporte. Disponible para administrador y contador."],
 };
 function visibleNavItems() {
   return NAV.flatMap((g) => g.items).filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
 }
+function primaryNavIds() {
+  if (isAdmin()) return ["panel", "aprobaciones", "comprobantes", "lotes"];
+  if (role() === "contador") return ["panel", "lotes", "comprobantes", "conciliacion"];
+  if (role() === "digitalizador" || role() === "aprobador") return ["panel", "comprobantes"];
+  return ["panel", "tablero"];
+}
+function navButtons(items) {
+  return items.map((i) =>
+    `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}" aria-current="${state.view === i.id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`
+  ).join("");
+}
 function renderNav() {
-  $("#nav-lateral").innerHTML = NAV.map((g) => {
-    const items = g.items.filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
-    if (!items.length) return "";
-    return `<div class="nav-group"><p class="nav-group__title">${esc(g.group)}</p>` +
-      items.map((i) => `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}" aria-current="${state.view === i.id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("") +
-      `</div>`;
-  }).join("");
-  const primary = ["panel", "lotes", "comprobantes", "conciliacion"];
   const all = visibleNavItems();
+  const primaryIds = primaryNavIds();
+  const primary = primaryIds.map((id) => all.find((i) => i.id === id)).filter(Boolean);
+  const primarySet = new Set(primary.map((i) => i.id));
+  const rest = all.filter((i) => !primarySet.has(i.id));
+  const activeInRest = rest.some((i) => i.id === state.view);
+  $("#nav-lateral").innerHTML =
+    `<div class="nav-group"><p class="nav-group__title">Tu trabajo</p>${navButtons(primary)}</div>` +
+    (rest.length ? `<details class="nav-group nav-group--more" ${activeInRest ? "open" : ""}>
+      <summary class="nav-group__title">Más opciones</summary>${navButtons(rest)}</details>` : "");
   $("#nav-inferior").innerHTML =
-    primary.map((id) => { const i = all.find((x) => x.id === id);
-      return `<button type="button" data-view="${id}" class="${state.view === id ? "is-active" : ""}" aria-current="${state.view === id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`; }).join("") +
+    primary.map((i) =>
+      `<button type="button" data-view="${i.id}" class="${state.view === i.id ? "is-active" : ""}" aria-current="${state.view === i.id ? "page" : "false"}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`
+    ).join("") +
     `<button type="button" id="btn-mas" aria-expanded="false" aria-controls="more-menu"><span class="nav-item__ico" aria-hidden="true">•••</span>Más</button>`;
-  const rest = all.filter((i) => !primary.includes(i.id));
-  $("#more-menu").innerHTML = rest.map((i) =>
-    `<button type="button" class="nav-item ${state.view === i.id ? "is-active" : ""}" data-view="${i.id}"><span class="nav-item__ico" aria-hidden="true">${i.icon}</span>${esc(i.label)}</button>`).join("");
+  $("#nav-inferior").style.gridTemplateColumns = `repeat(${primary.length + 1}, minmax(0, 1fr))`;
+  $("#more-menu").innerHTML = navButtons(rest);
   $$("[data-view]").forEach((b) => b.addEventListener("click", () => { $("#more-menu").hidden = true; go(b.dataset.view, { resetDocuments: b.dataset.view === "comprobantes" }); }));
   const mas = $("#btn-mas");
   if (mas) mas.addEventListener("click", () => {
@@ -1054,9 +1067,13 @@ function go(view, opts = {}) {
   if (opts.resetDocuments) resetDocumentContext();
   else if (view !== "comprobantes") clearDocumentDetail();
   state.view = view;
-  const [title, sub] = TITLES[view] || [view, ""];
+  const [title, sub, help = ""] = TITLES[view] || [view, ""];
   $("#vista-titulo").textContent = title;
   $("#vista-subtitulo").textContent = sub;
+  $("#vista-ayuda-texto").textContent = help;
+  const ayuda = $("#vista-ayuda");
+  ayuda.open = false;
+  ayuda.hidden = !help;
   renderNav();
   if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
   ({ panel: viewDashboard, tablero: viewTablero, lotes: viewBatches, comprobantes: viewDocuments,
@@ -1078,7 +1095,10 @@ function operationChecklistHtml(check) {
   const steps = asList(check.steps);
   const estado = { listo: ["Listo", "ok"], pendiente: ["Pendiente", "info"], atencion: ["Atención", "warn"] };
   return `<section class="card"><h2>Puesta en marcha y operación (${esc(check.progress_pct ?? 0)}%)</h2>
-    <p class="muted">${esc(check.role_note || "")} Estado calculado con los datos reales de tu empresa, no con casillas marcadas a mano.</p>
+    <p class="muted">${esc(check.role_note || "Avance según los datos registrados de tu empresa.")}</p>
+    <details><summary>¿Cómo se calcula el avance?</summary>
+      <p>El estado se calcula con los datos reales de tu empresa, no con casillas marcadas manualmente.</p>
+    </details>
     <div class="progress" role="progressbar" aria-valuenow="${esc(check.progress_pct ?? 0)}" aria-valuemin="0" aria-valuemax="100" aria-label="Avance de puesta en marcha"><div class="progress__bar" style="width:${Math.max(0, Math.min(100, Number(check.progress_pct) || 0))}%"></div></div>
     <div class="table-wrap"><table><thead><tr><th scope="col">Paso</th><th scope="col">Estado</th><th scope="col">Detalle real</th><th scope="col">Siguiente acción</th><th scope="col"></th></tr></thead>
     <tbody>${steps.map((st) => { const [label, tone] = estado[st.status] || [st.status, "neutral"]; return `<tr>
@@ -1097,13 +1117,18 @@ function operationSummaryHtml(sum) {
   const cats = sum.by_category || {};
   return `<section class="card"><h2>Resumen de operación y recordatorios</h2>
     <p class="muted">${esc(sum.delegation_note || "")}</p>
-    <p><strong>${esc(sum.pending_approvals ?? 0)} decisión(es)</strong> esperando al administrador por <strong>${money(sum.pending_total_cents)}</strong>
-    · Extemporáneos ${esc(cats.extemporaneo ?? 0)} · Sin fondos ${esc(cats.sin_fondos ?? 0)} · Gastos por aprobar ${esc(cats.gasto_pendiente ?? 0)}
-    · No duplicado ${esc(cats.no_duplicado ?? 0)} · Reversos ${esc(cats.reverso ?? 0)}
-    <span class="muted small">(un gasto extemporáneo y sin fondos cuenta en ambos tipos)</span></p>
+    <p><strong>${esc(sum.pending_approvals ?? 0)} decisión(es)</strong> esperan al administrador · Total ${money(sum.pending_total_cents)}.</p>
+    <details><summary>Ver solicitudes por tipo</summary>
+      <p>Extemporáneos ${esc(cats.extemporaneo ?? 0)} · Sin fondos ${esc(cats.sin_fondos ?? 0)} · Gastos por aprobar ${esc(cats.gasto_pendiente ?? 0)} · No duplicado ${esc(cats.no_duplicado ?? 0)} · Reversos ${esc(cats.reverso ?? 0)}.</p>
+      <p class="muted small">Un mismo gasto puede aparecer en más de una categoría.</p>
+    </details>
     <ul>${asList(sum.reminders).map((r) => `<li><span class="badge badge--${r.level === "alta" ? "bad" : r.level === "media" ? "warn" : "ok"}">${esc(r.level)}</span> ${esc(r.text)} <button class="btn btn--ghost btn--sm" type="button" data-go="${esc(r.view === "aprobaciones" && !isAdmin() ? "comprobantes" : (r.view || "panel"))}">Ver</button></li>`).join("")}</ul>
-    <p class="muted small"><strong>Preparación (contador/digitalizador, sin decidir):</strong> ${asList(sum.preparation).map((x) => esc(x)).join(" ")}</p>
-    <p class="muted small">Recordatorios solo en la app al entrar: no se envía correo ni WhatsApp automático.</p>
+    <details><summary>Preparación para contador y digitalizador</summary>
+      <p class="muted small">${asList(sum.preparation).map((x) => esc(x)).join(" ")}</p>
+    </details>
+    <details><summary>¿Cómo recibo los recordatorios?</summary>
+      <p>Los recordatorios aparecen en la app al entrar. No se envían por correo ni WhatsApp.</p>
+    </details>
   </section>`;
 }
 
@@ -1162,7 +1187,9 @@ async function viewDashboard() {
             <td data-label="Por comprobar" class="num">${money(s.por_comprobar_cents)}</td>
             <td data-label="Disponible" class="num"><strong>${s.type === "tarjeta" && !(Number(s.credit_limit_cents) > 0) ? "sin límite" : money(s.disponible_cents)}</strong></td>
             <td data-label="Por reponer / reembolsar" class="num"><strong>${money(Number(s.por_reponer_cents || 0) + Number(s.por_reembolsar_cents || 0))}</strong></td></tr>`).join("")}</tbody></table>
-          <p class="muted small">Saldos vivos del backend por origen del dinero. Por comprobar es gasto aún en revisión o sin validar.</p></div>`
+          <details><summary>¿Qué significa «por comprobar»?</summary>
+            <p class="muted small">Los saldos se calculan con el origen del dinero. «Por comprobar» es el gasto que sigue en revisión o sin validar.</p>
+          </details></div>`
         : emptyState("Sin fuentes todavía", "Crea tu primer banco, tarjeta o caja chica para empezar.", `<button class="btn btn--primary" type="button" data-go="fuentes">Crear fuente</button>`)}
       </section>`;
     bindGoButtons();
@@ -1552,10 +1579,16 @@ async function viewDocuments() {
         <div class="field"><label for="docs-buscar">Buscar (emisor, folio, RFC, UUID)</label>
           <input id="docs-buscar" type="search" value="${esc(docFilters.q)}" placeholder="Escribe y pulsa Enter"></div>
       </div>
-      <p class="muted small"><strong>Estados:</strong> Pendiente = falta validar o aprobar · Validado = listo para conciliar · Requiere revisión = abre «Ver hallazgos» en su fila para ver qué corregir · Conciliado = ya emparejado con un movimiento. Los duplicados viven en «Ver duplicados» y no suman.</p></section>
+      <p class="muted small">Consulta el estado para saber qué sigue. Los duplicados no suman.</p>
+      <details><summary>¿Qué significa cada estado?</summary>
+        <p class="muted small"><strong>Estados:</strong> Pendiente = falta validar o aprobar · Validado = listo para conciliar · Requiere revisión = abre «Ver hallazgos» en su fila para ver qué corregir · Conciliado = ya emparejado con un movimiento. Los duplicados viven en «Ver duplicados» y no suman.</p>
+      </details></section>
 
       ${canCapture() ? `<section class="card"><h2>Subir comprobantes</h2>
-        <p class="muted">Puedes subir varios a la vez: CFDI en XML, PDF o foto del ticket. El original se guarda intacto; si algo ya existe, se marcará como duplicado: no saldrá en la tabla principal, quedará en “Ver duplicados” y su original llevará una marca.</p>
+        <p class="muted">Sube CFDI y tickets. El original se conserva; los duplicados no suman.</p>
+        <details><summary>¿Qué pasa con el original y los duplicados?</summary>
+          <p>Puedes subir varios CFDI en XML, PDF o fotos de tickets. El original se guarda intacto. Si un comprobante ya existe, se marca como duplicado, se muestra en «Ver duplicados» y se conserva junto a su original.</p>
+        </details>
         <form id="form-upload"><div class="toolbar">
           <div class="field"><label for="upload-files">Archivos (XML, PDF, JPG, PNG, HEIC, HEIF, AVIF, WEBP, TIFF, BMP, GIF)</label>
             <input id="upload-files" type="file" multiple required accept=".xml,.pdf,.jpg,.jpeg,.png,.webp,.heic,.heif,.avif,.tif,.tiff,.bmp,.gif,application/xml,text/xml,application/pdf,image/*"></div>
@@ -1591,7 +1624,10 @@ async function viewDocuments() {
           <button class="btn ${docFilters.dupView ? "btn--primary" : "btn--ghost"}" type="button" id="docs-ver-duplicados" aria-pressed="${docFilters.dupView}">Ver duplicados (${conteoDup})</button>
         </div>
         ${docFilters.dupView ? `<h2>Duplicados del lote (${pagerState("comprobantes").total}${docFilters.dupOf ? " de un comprobante" : ""})</h2>
-        <p class="muted small">Estos comprobantes ya existían: <strong>no suman en los totales</strong> y no se borraron; quedan guardados con su original para auditoría y para la entrega al contador como excluidos. Ojo: dos compras legítimas iguales el mismo día, mismo proveedor y total, pueden caer aquí por parecido; revísalas contra el original: con «No es duplicado» las marcas con motivo y solo el administrador decide si regresan sumando. ${docFilters.dupOf ? `Estás viendo solo los duplicados de <strong>${esc(originalDeDup(duplicadosVista[0] || {})?.issuer_name || originalDeDup(duplicadosVista[0] || {})?.file_name || "un comprobante")}</strong>. <button class="btn btn--ghost btn--sm" type="button" id="docs-dup-todos">Ver todos los duplicados</button>` : ""}</p>
+        <p class="muted small">Los duplicados no suman y se conservan con su original. Si una compra válida se marcó por error, solicita revisión al administrador.</p>
+        <details><summary>¿Por qué aparece como duplicado?</summary>
+          <p class="muted small">Dos compras legítimas del mismo día, proveedor y total pueden parecer duplicadas. Revisa el original; solicita «No es duplicado» con motivo y solo el administrador decide si vuelve a contar. ${docFilters.dupOf ? `Estás viendo los duplicados de <strong>${esc(originalDeDup(duplicadosVista[0] || {})?.issuer_name || originalDeDup(duplicadosVista[0] || {})?.file_name || "un comprobante")}</strong>. <button class="btn btn--ghost btn--sm" type="button" id="docs-dup-todos">Ver todos los duplicados</button>` : ""}</p>
+        </details>
         ${duplicadosVista.length ? `<div class="table-wrap"><table>
           <thead><tr><th scope="col">#</th><th scope="col">Duplicado</th><th scope="col">Fecha</th><th scope="col">Folio / UUID</th><th scope="col">Original</th><th scope="col">Motivo</th><th scope="col" class="num">Total (no suma)</th><th scope="col">Acciones</th></tr></thead>
           <tbody>${duplicadosVista.map((d, i) => { const o = originalDeDup(d); const f = hallazgoDup(d); return `<tr class="summary-duplicate"><td data-label="#">${i + 1}</td>
@@ -2183,8 +2219,8 @@ async function viewTransactions() {
         </div>
         <p class="mov-contexto__nota">El listado sigue el orden del estado de cuenta, renglón por renglón.</p>
       </section>
-      <div class="mov-grid${canCapture() ? "" : " mov-grid--una"}">
-      ${canCapture() ? `<section class="card mov-paso">
+      <div class="mov-grid${canManageTransactions() ? "" : " mov-grid--una"}">
+      ${canManageTransactions() ? `<section class="card mov-paso">
         <div class="mov-paso__head"><span class="mov-paso__num" aria-hidden="true">1</span>
           <div><h2>Importar estado de cuenta</h2>
           <p class="muted small">CSV o PDF del banco, para este lote. El original queda guardado intacto.</p></div></div>
@@ -2208,7 +2244,7 @@ async function viewTransactions() {
         <button class="btn btn--ghost" type="submit">Guardar movimiento</button></form></details>
       </section>` : ""}
       <section class="card mov-paso">
-        <div class="mov-paso__head"><span class="mov-paso__num" aria-hidden="true">${canCapture() ? "2" : "1"}</span>
+        <div class="mov-paso__head"><span class="mov-paso__num" aria-hidden="true">${canManageTransactions() ? "2" : "1"}</span>
           <div><h2>Documento en custodia <span class="mov-count">${statements.length}</span></h2>
           <p class="muted small">Compara el original, lado a lado, contra lo importado.</p></div></div>
         ${statementsError ? `<p class="form-error" role="alert">No se pudo cargar la custodia: ${esc(statementsError)}</p>`
@@ -2241,11 +2277,13 @@ async function viewTransactions() {
             <td data-label="Conciliado" class="num ${Number(t.matched_cents) ? "" : "muted"}">${Number(t.matched_cents) ? money(t.matched_cents) : "—"}</td>
             <td data-label="Saldo" class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td>
             <td data-label="Acciones" class="cell-actions">
-              ${canCapture() && t.status !== "conciliado" ? (t.status === "ignorado"
+              ${canManageTransactions() && t.status !== "conciliado" ? (t.status === "ignorado"
                 ? `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:sin_conciliar">Dejar de ignorar</button>`
                 : `<button class="btn btn--ghost btn--sm" type="button" data-txn-status="${esc(t.id)}:ignorado" title="Deja de contar para conciliar, sin borrarlo">Ignorar</button>`) : ""}
             </td></tr>`).join("")}</tbody></table></div>`
-        : emptyState("Sin movimientos con ese filtro", "Importa arriba el estado de cuenta CSV o PDF del banco, captura un movimiento manual, o cambia el filtro de estado.")}
+        : emptyState("Sin movimientos con ese filtro", canManageTransactions()
+          ? "Importa arriba el estado de cuenta CSV o PDF del banco, captura un movimiento manual, o cambia el filtro de estado."
+          : "Pide al contador o administrador que importe el estado de cuenta, o cambia el filtro de estado.")}
         ${pagerHtml("movimientos")}
       </section></div>`;
     bindBatchSelector("txn-lote", () => { pagerState("movimientos").page = 1; viewTransactions(); });
@@ -2334,7 +2372,10 @@ async function viewReconciliation() {
     const txnLabel = (t) => t ? `${t.description || "Movimiento"} · ${money(t.amount_cents)} · ${fmtDate(t.txn_date)}` : "Movimiento";
 
     vistaEl().innerHTML = `
-      <section class="card"><p class="muted small"><strong>Orden de trabajo:</strong> 1) revisa o aprueba los comprobantes que lo pidan, 2) importa el estado de cuenta en <strong>Movimientos</strong>, 3) concilia aquí. Exportar y las pólizas son la entrega de información para el contador, al final.</p>
+      <section class="card"><p class="muted small">Revisa comprobantes, importa movimientos y concilia.</p>
+      <details><summary>Ver orden recomendado</summary>
+        <p>1) Revisa o aprueba los comprobantes que lo pidan. 2) Importa el estado de cuenta en «Movimientos». 3) Concilia aquí. Al final, exporta la información y las pólizas para el contador.</p>
+      </details>
       <div class="toolbar">${batchSelectorHtml("rec-lote")}
         ${canCloseExport() ? `<button class="btn btn--ghost" type="button" id="rec-export">Exportar conciliación CSV</button>
         <button class="btn btn--ghost" type="button" data-poliza="poliza-contpaqi" title="Archivo de póliza para importar en CONTPAQi">Póliza CONTPAQi</button>
@@ -2342,7 +2383,10 @@ async function viewReconciliation() {
         <button class="btn btn--ghost" type="button" data-poliza="manifiesto" title="Qué entró y qué quedó excluido, con motivo; archivo separado de la póliza">Manifiesto de exportación CSV</button>` : ""}
       </div>
       ${canReconcile() ? `<form id="form-auto"><h2>Conciliación automática</h2>
-        <p class="muted">Empareja comprobantes validados y aprobados con cargos del banco del mismo monto (con la tolerancia que elijas) y fecha cercana. No concilia duplicados, cancelados, en revisión ni con aprobación pendiente: esos se resuelven primero.</p>
+        <p class="muted">Busca coincidencias entre comprobantes aprobados y cargos del banco.</p>
+        <details><summary>¿Qué comprobantes se pueden conciliar?</summary>
+          <p>El sistema compara monto y fecha, según las tolerancias elegidas. No concilia duplicados, cancelados, en revisión ni pendientes de aprobación; resuélvelos primero.</p>
+        </details>
         <div class="toolbar">
           <div class="field"><label for="auto-tol-monto">Tolerancia de monto (MXN)</label><span class="hint">Diferencia máxima aceptada al emparejar. 0 = monto exacto.</span>
             <input id="auto-tol-monto" name="tolerance" inputmode="decimal" value="0.00"></div>
@@ -2368,8 +2412,11 @@ async function viewReconciliation() {
         : emptyState("Sin sugerencias por ahora", !openTxns.length ? "Primero importa el estado de cuenta en Movimientos; sin movimientos no hay contra qué emparejar." : docsBloqueados.length && !docsListos ? "Los comprobantes de este lote están en revisión o esperando aprobación: resuélvelos en Comprobantes y vuelve aquí." : "Cuando haya comprobantes listos y movimientos parecidos, aparecerán aquí con su explicación. También puedes conciliar a mano abajo.")}
       </section>
 
-      ${canReconcile() ? `<section class="card"><h2>Conciliar a mano (uno o varios comprobantes contra un movimiento)</h2>
-        <p class="muted">Marca uno o más comprobantes <strong>listos</strong> —por ejemplo, varios tickets que se pagaron en un solo cargo— y elige el movimiento. Los que dicen <strong>Requiere revisión</strong> o esperan aprobación no se pueden marcar todavía: abre <strong>«Ver qué revisar»</strong> en su tarjeta, corrige o aprueba, y vuelve aquí.</p>
+      ${canReconcile() ? `<section class="card"><h2>Conciliar a mano</h2>
+        <p class="muted">Selecciona los comprobantes y el movimiento que los pagó.</p>
+        <details><summary>¿Cómo concilio varios comprobantes?</summary>
+          <p>Marca uno o más comprobantes listos —por ejemplo, varios tickets pagados en un solo cargo— y elige el movimiento. No puedes conciliar comprobantes en revisión o pendientes de aprobación; abre «Ver qué revisar», resuélvelos y vuelve aquí.</p>
+        </details>
         ${docsBloqueados.length ? `<p class="form-error" role="status">${docsBloqueados.length} de ${openDocs.length} comprobante(s) no se pueden conciliar todavía por revisión o aprobación pendiente. ${docsListos ? `Hay ${docsListos} listo(s) para conciliar.` : "Primero resuélvelos en Comprobantes."}</p>` : ""}
         <div class="match-grid">
           <fieldset style="border:0;padding:0;margin:0;min-width:0"><legend><strong>Comprobantes por conciliar (${pagerState("conciliar-docs").total})</strong></legend>
@@ -2553,7 +2600,10 @@ async function viewCatalogs() {
     const byKind = (kind) => items.filter((i) => i.kind === kind);
     vistaEl().innerHTML = `
       <section class="card"><h2>Lista 69-B / EFOS</h2>
-        <p class="muted">Revisa si el RFC emisor de un CFDI está en la lista 69-B del SAT. El sistema no inventa la fuente: el administrador importa el archivo oficial que descargó, o refresca desde la fuente que el operador configuró. Sin lista vigente, ningún emisor se marca limpio.</p>
+        <p class="muted">Consulta si el RFC del emisor aparece en la lista 69-B del SAT.</p>
+        <details><summary>¿Cómo se actualiza la lista?</summary>
+          <p>El administrador importa el archivo oficial descargado o actualiza la fuente configurada. Sin una lista vigente, ningún emisor se marca como limpio.</p>
+        </details>
         ${efos ? `<p class="${efos.configured && !efos.stale ? "form-ok" : "form-error"}" role="status">${esc(efos.message)}${efos.configured ? ` Registros: ${esc(efos.entries_count)}.` : ""}${efos.required ? " Revisión obligatoria en esta instalación: sin lista limpia y vigente el CFDI no es deducible." : ""}</p>` : `<p class="form-error" role="status">No se pudo leer el estado de la lista 69-B.</p>`}
         ${isAdmin() ? `<div class="toolbar">
           <label class="btn btn--ghost">Importar lista 69-B (CSV)<input type="file" id="efos-file" accept=".csv,text/csv" hidden></label>
@@ -2653,7 +2703,10 @@ async function viewSources() {
     const editing = allSources.find((s) => String(s.id) === String(state.editingSourceId));
     vistaEl().innerHTML = `
       ${isAdmin() ? `<section class="card"><h2>${editing ? "Editar fuente" : "Nueva fuente de fondos"}</h2>
-        <p class="muted">Una fuente es de dónde sale el dinero: banco, caja chica, tarjeta, efectivo de un empleado o anticipo/préstamo interno. Cada comprobante elige su origen; el saldo vivo lo deriva el sistema.</p>
+        <p class="muted">Registra de dónde sale el dinero. Cada comprobante elige una fuente y el sistema calcula el saldo.</p>
+        <details><summary>Tipos de fuente</summary>
+          <p>Banco, caja chica, tarjeta, efectivo de un empleado o anticipo/préstamo interno.</p>
+        </details>
         <form id="form-source"><div class="grid-3">
           <div class="field"><label for="src-name">Nombre</label>
             <input id="src-name" name="name" required value="${esc(editing?.name || "")}" placeholder="Ej. BBVA nómina, Caja chica oficina"></div>
@@ -2763,7 +2816,10 @@ async function viewApprovals() {
     const catLabel = (c) => ({ extemporaneo: "Extemporáneo", sin_fondos: "Sin fondos", gasto_pendiente: "Gasto por aprobar", no_duplicado: "No es duplicado", reverso: "Reverso" }[c] || c);
     vistaEl().innerHTML = `
       <section class="card"><h2>Bandeja del administrador (${pg.total})</h2>
-        <p class="muted">Cola en orden de prioridad (bloqueos y lo más viejo primero). Aquí decides todo lo pendiente: extemporáneos, sin fondos, gastos por aprobar, «no es duplicado» y reversos. Motivo obligatorio al aprobar y al rechazar; queda en auditoría. Nadie aprueba lo suyo: si lo creaste o solicitaste tú, lo decide otro administrador. Un gasto sin fondos no se puede aprobar hasta resolver los fondos; sí se puede rechazar con motivo.</p>
+        <p class="muted">Revisa las solicitudes pendientes. Solo el administrador decide; cada decisión requiere motivo y queda auditada.</p>
+        <details><summary>Reglas de aprobación</summary>
+          <p>La bandeja ordena primero los bloqueos y las solicitudes más antiguas. Incluye extemporáneos, casos sin fondos, gastos por aprobar, solicitudes de no duplicado y reversos. No puedes decidir una solicitud propia: debe hacerlo otro administrador. Los gastos sin fondos no se aprueban hasta resolver su origen; sí se pueden rechazar con motivo.</p>
+        </details>
         <form id="form-aprobaciones-filtro" class="toolbar" style="align-items:end">
           <div class="field"><label for="ap-cat">Tipo</label>
             <select id="ap-cat">${APPROVAL_CATEGORIES.map(([v, label]) =>
@@ -2772,8 +2828,11 @@ async function viewApprovals() {
             <input id="ap-q" value="${esc(pg.q || "")}" placeholder="Emisor, folio, motivo o quién lo pidió"></div>
           <button class="btn btn--primary" type="submit">Filtrar</button>
         </form>
-        <div class="actions"><button class="btn btn--primary" type="button" id="ap-lote" disabled>Aprobar seleccionados en lote seguro (0/20)</button>
-        <span class="muted small">Solo gastos por aprobar puros y ajenos, máximo 20, con motivo común y revalidación uno por uno. Extemporáneos, sin fondos, no duplicado y reversos se deciden uno por uno.</span></div>
+        <div class="actions"><button class="btn btn--primary" type="button" id="ap-lote" disabled>Aprobar seleccionados (0/20)</button>
+        <span class="muted small">Hasta 20 gastos elegibles, con un motivo común.</span></div>
+        <details><summary>¿Qué gastos entran en el lote?</summary>
+          <p>Solo gastos por aprobar sin condiciones especiales y que no hayas solicitado ni capturado. Cada gasto se revalida antes de aprobarse. Los extemporáneos, casos sin fondos, solicitudes de no duplicado y reversos requieren una decisión individual.</p>
+        </details>
         ${items.length ? `<div class="table-wrap"><table class="approvals-table">
           <thead><tr><th scope="col">Lote</th><th scope="col">Prioridad</th><th scope="col">Tipo</th><th scope="col">Comprobante</th><th scope="col" class="num">Monto</th>
           <th scope="col">Motivo</th><th scope="col">Lo pidió / capturó</th><th scope="col">Fecha</th><th scope="col">Decisión</th></tr></thead>
@@ -2784,7 +2843,7 @@ async function viewApprovals() {
             return `<tr>
             <td data-label="Lote">${it.batch_eligible
               ? `<input type="checkbox" data-ap-lote="${idx}" aria-label="Seleccionar para lote seguro">`
-              : `<span class="muted small" title="${esc(it.batch_block_reason || "Se decide uno por uno")}">Uno por uno</span>`}</td>
+              : `<span class="muted small" title="${esc(it.batch_block_reason || "Decisión individual")}" aria-label="Decisión individual">IND</span>`}</td>
             <td data-label="Prioridad"><span class="badge badge--${prioTone}">${esc(it.priority || "baja")}</span><br><span class="muted small">${esc(it.age_days ?? 0)} día(s) esperando</span></td>
             <td data-label="Tipo">${cats.map((c) => `<span class="badge badge--warn">${esc(it.category === c && it.category_label ? it.category_label : catLabel(c))}</span>`).join(" ")}</td>
             <td data-label="Comprobante"><strong>${esc(it.title || it.issuer_name || "Comprobante")}</strong>${it.folio ? `<br><span class="muted small">Folio ${esc(it.folio)}</span>` : ""}
@@ -2839,7 +2898,7 @@ async function viewApprovals() {
       const total = sel.reduce((a, it) => a + (Number(it.total_cents) || 0), 0);
       const reason = await motivoDialog({
         titulo: `Aprobar ${sel.length} gasto(s) en lote seguro`,
-        texto: `Total ${money(total)}. Cada gasto se revalida uno por uno (fondos, periodo, total visto y que no sea tuyo); si uno no es elegible, no se aprueba ninguno. Tu motivo queda en auditoría en cada gasto.`,
+        texto: `Total ${money(total)}. Revisaremos fondos, periodo, total y autoría de cada gasto. Si alguno no cumple, no se aprueba ninguno. El motivo quedará auditado.`,
         okLabel: "Aprobar lote",
         placeholder: "Qué revisaste en estos gastos (mínimo 10 caracteres)",
         onSubmit: (r) => api("/api/approvals/batch-approve", { method: "POST", body: { reason: r, items: sel.map((it) => ({ document_id: it.document_id, expected_total_cents: it.total_cents })) } }),
@@ -3120,7 +3179,10 @@ async function viewSecurityAudit() {
     const secResumen = sec.resumen || {};
     const sevLabel = { alta: "Alta", media: "Media", baja: "Baja" };
     vistaEl().innerHTML = `<section class="card"><h2>Eventos de seguridad detectados</h2>
-      <p class="muted">Intentos rechazados o patrones sospechosos: login fallido, token alterado, otra empresa, rol sin permiso, payload mal formado o enorme, inyección, XSS, archivo rechazado y límite de peticiones. No trae contraseñas ni tokens. Total reciente: ${esc(secResumen.total ?? secEvents.length)} (alta ${esc(secResumen.alta ?? 0)}, media ${esc(secResumen.media ?? 0)}, baja ${esc(secResumen.baja ?? 0)}).</p>
+      <p class="muted">Accesos rechazados y solicitudes bloqueadas. Eventos recientes: ${esc(secResumen.total ?? secEvents.length)}.</p>
+      <details><summary>¿Qué eventos se registran?</summary>
+        <p>Inicios de sesión fallidos, tokens alterados, intentos de acceder a otra empresa, permisos insuficientes, solicitudes mal formadas o demasiado grandes, inyecciones, XSS, archivos rechazados y límites de peticiones. No se incluyen contraseñas ni tokens. Severidad: alta ${esc(secResumen.alta ?? 0)}, media ${esc(secResumen.media ?? 0)}, baja ${esc(secResumen.baja ?? 0)}.</p>
+      </details>
       ${secEvents.length ? `<div class="table-wrap"><table>
         <thead><tr><th scope="col">Severidad</th><th scope="col">Qué se detectó</th><th scope="col">Ruta</th><th scope="col">Veces</th><th scope="col">Cuándo</th></tr></thead>
         <tbody>${secEvents.map((e) => `<tr>
@@ -3147,13 +3209,19 @@ async function viewPilot() {
     const conteos = diag.conteos || {};
     vistaEl().innerHTML = `
       <section class="card"><h2>Salida fácil: llévate todo</h2>
-        <p class="muted">El <strong>paquete de salida (ZIP)</strong> trae los originales intactos verificados por huella SHA-256, los datos en CSV y Excel, el manifiesto con cada excluido y su motivo, la auditoría reciente y este checklist. Es tuyo: con eso sigues en tu sistema contable o con otro proveedor sin pedirnos los datos. No trae contraseñas ni secretos, y no sustituye el respaldo completo de base de datos + originales.</p>
-        <p class="muted small">Límites del paquete: hasta 10,000 comprobantes, 5,000 originales y 200 MB de originales. Si tu empresa los supera, descarga el paquete por lote desde <strong>Lotes</strong>; nunca se entrega truncado en silencio.</p>
+        <p class="muted">Descarga tus datos para continuar en otro sistema o con otro proveedor.</p>
+        <details><summary>¿Qué incluye el paquete?</summary>
+          <p>El ZIP incluye los originales verificados con SHA-256, datos en CSV y Excel, manifiesto de excluidos con sus motivos, auditoría reciente y checklist. No incluye contraseñas ni secretos y no sustituye el respaldo completo de la base de datos y originales.</p>
+          <p class="muted small">Límite: 10,000 comprobantes, 5,000 originales y 200 MB de originales. Si necesitas más, descarga por lote desde «Lotes»; el paquete nunca se entrega truncado en silencio.</p>
+        </details>
         <div class="actions">
           <button class="btn btn--primary" type="button" id="btn-paquete-empresa">Paquete de salida empresa completa (ZIP)</button>
           <button class="btn btn--ghost" type="button" id="btn-diagnostico">Diagnóstico seguro para soporte (TXT)</button>
         </div>
-        <p class="muted small">Comprobantes: ${esc(conteos.comprobantes ?? 0)} · Que cuentan: ${esc(conteos.comprobantes_que_cuentan ?? 0)} · Requiere revisión: ${esc(conteos.requiere_revision ?? 0)} · Movimientos sin conciliar: ${esc(conteos.movimientos_sin_conciliar ?? 0)}. El diagnóstico solo trae conteos e interruptores sí/no: nunca mandes tu archivo de configuración ni contraseñas a soporte.</p>
+        <p class="muted small">El diagnóstico no incluye contraseñas ni secretos.</p>
+        <details><summary>¿Qué contiene el diagnóstico?</summary>
+          <p>Comprobantes: ${esc(conteos.comprobantes ?? 0)} · Que cuentan: ${esc(conteos.comprobantes_que_cuentan ?? 0)} · Requiere revisión: ${esc(conteos.requiere_revision ?? 0)} · Movimientos sin conciliar: ${esc(conteos.movimientos_sin_conciliar ?? 0)}. Solo incluye conteos y estados; nunca compartas el archivo de configuración ni contraseñas con soporte.</p>
+        </details>
       </section>
       <section class="card"><h2>Checklist del piloto</h2>
         <p class="muted">Estado calculado con tus datos de hoy. «Revisar» es lo que el sistema no puede comprobar solo, como tu respaldo externo.</p>
@@ -3164,7 +3232,9 @@ async function viewPilot() {
           <td data-label="Detalle" class="cell-memo">${memoCeldaHtml({ titulo: i.titulo, subtitulo: estadoBadge[i.estado] || i.estado, secciones: [["Detalle", i.detalle || "—"]], etiqueta: "Ver detalle" })}</td>
           <td data-label="Qué hacer">${esc(i.accion || "")}</td>
         </tr>`).join("")}</tbody></table></div>
-        <p class="muted small">Esto es conciliación de gastos y entrega limpia a contabilidad: no es contabilidad general, ERP, declaración ni certificación SAT. La clasificación la confirma tu contador.</p>
+        <details><summary>Alcance del sistema</summary>
+          <p class="muted small">Es conciliación de gastos y entrega limpia a contabilidad; no sustituye contabilidad general, ERP, declaraciones ni certificación SAT. La clasificación la confirma tu contador.</p>
+        </details>
       </section>`;
     const paquete = $("#btn-paquete-empresa");
     paquete.addEventListener("click", async () => {
@@ -3213,14 +3283,17 @@ async function viewPeriods() {
     const last = asList(lastResp)[0] || periods[periods.length - 1] || null;
     const now = new Date();
     vistaEl().innerHTML = `
-      <section class="card"><h2>Cómo funciona</h2>
-        <p><strong>Esto es conciliación de gastos, no contabilidad general.</strong> El cierre ordena el proceso y deja entrega limpia al contador. Un mes cerrado no se modifica. Si en el mes abierto cae un comprobante de un mes anterior, primero se revisa duplicado; si no lo es, queda <strong>extemporáneo</strong> esperando al administrador y, si se aprueba, entra como <strong>ajuste separado</strong> en el mes abierto. Al cerrar, se abre el siguiente con <strong>saldos iniciales = saldos finales</strong> (banco, caja, proveedores, IVA y tránsito). Un error ya aprobado o de mes cerrado se corrige con <strong>reverso</strong> en el mes abierto, nunca borrando el original.</p>
+      <section class="card"><h2>Cierre del periodo</h2>
+        <p>Revisa los pendientes antes de cerrar. Un periodo cerrado no se modifica.</p>
+        <details><summary>¿Qué pasa con los casos especiales?</summary>
+          <p>Esto es conciliación de gastos, no contabilidad general. El cierre deja una entrega limpia al contador. Si llega un comprobante de un mes anterior, se revisa si es duplicado; si no lo es, queda como extemporáneo y espera la aprobación del administrador. Si se aprueba, entra como ajuste separado en el periodo abierto. Al cerrar, se abre el siguiente con saldos iniciales iguales a los finales (banco, caja, proveedores, IVA y tránsito). Los errores aprobados o de meses cerrados se corrigen con un reverso trazable en el periodo abierto; el original no se borra.</p>
+        </details>
         ${canCloseExport() ? `<form id="form-periodo"><div class="grid-3">
           <div class="field"><label for="per-mes">Mes a abrir</label>
             <select id="per-mes" name="period_month">${MESES.map((m, i) => `<option value="${i + 1}" ${i === now.getMonth() ? "selected" : ""}>${m}</option>`).join("")}</select></div>
           <div class="field"><label for="per-anio">Año</label>
             <input id="per-anio" name="period_year" type="number" min="2000" max="2100" value="${now.getFullYear()}" required></div>
-        </div><p class="hint">Solo el primer periodo o el siguiente en secuencia; no se salta mes. Al cerrar un mes, el siguiente se abre solo.</p>
+        </div><p class="hint">Solo puedes abrir el primer periodo o el siguiente mes. Al cerrar, el sistema abre el siguiente.</p>
         <p class="form-error" id="per-error" role="alert" hidden></p>
         <button class="btn btn--primary" type="submit">Abrir periodo</button></form>` : `<p class="muted">Tu rol puede consultar; abrir/cerrar periodos es de contador o administrador.</p>`}
       </section>
@@ -3238,12 +3311,18 @@ async function viewPeriods() {
         <div id="periodo-detalle"></div>
       </section>
       <section class="card"><h2>Reversos (corrección de errores)</h2>
-        <p class="muted">Reverso total o parcial en el periodo abierto. Lo registra el contador o administrador con motivo obligatorio; lo decide solo el administrador, en «Aprobaciones pendientes» o aquí. Nunca se borra el documento original.</p>
+        <p class="muted">El contador registra el reverso con motivo; solo el administrador lo aprueba. El comprobante original se conserva.</p>
+        <details><summary>¿Cómo funciona un reverso?</summary>
+          <p>El reverso puede ser total o parcial y se registra en el periodo abierto. Lo registra el contador o administrador con motivo obligatorio; lo decide solo el administrador en «Aprobaciones pendientes» o aquí. Nunca se borra el documento original.</p>
+        </details>
         <div id="reversos-lista"><p class="muted">Cargando reversos…</p></div>
       </section>
       ${last && last.period_month === 12 && last.status === "cerrado" && canCloseExport() ? `
       <section class="card"><h2>Cierre anual de conciliación del ejercicio ${esc(last.period_year)}</h2>
-        <p>Diciembre ya cerró. El cierre anual de conciliación bloquea el ejercicio en este proceso, arrastra saldos de control a enero y reinicia el gasto acumulado. No sustituye el cierre contable del contador. Un documento del año cerrado entra después solo como ajuste extemporáneo de ejercicio anterior aprobado.</p>
+        <p>Bloquea el ejercicio, reinicia el gasto acumulado y arrastra saldos a enero. No sustituye el cierre contable.</p>
+        <details><summary>¿Qué pasa con documentos del ejercicio cerrado?</summary>
+          <p>Un documento del año cerrado entra después como ajuste extemporáneo y requiere aprobación del administrador.</p>
+        </details>
         <button class="btn btn--primary" type="button" id="btn-cierre-anual" data-year="${esc(last.period_year)}">Cerrar ejercicio ${esc(last.period_year)}</button>
       </section>` : ""}`;
     const form = $("#form-periodo");
