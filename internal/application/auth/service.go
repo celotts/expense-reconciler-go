@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/subtle"
 	"fmt"
 	"regexp"
 	"strings"
@@ -186,20 +185,27 @@ func (s Service) LoginMFA(ctx context.Context, email, password, device, mfaCode 
 	if u.MFAEnabled {
 		secret, derr := security.DecryptSecret(s.MFASecretKey, u.MFASecretEnc)
 		counter, totpOK := security.ValidTOTPCounter(secret, mfaCode)
-		ok := derr == nil && totpOK && counter > u.MFALastCounter
-		if ok {
-			_ = s.Users.SetMFALastCounter(ctx, u.ID, counter)
+		// Consumo atómico: el código solo vale si la UPDATE condicional
+		// tocó 1 fila. Si el mismo código ya se gastó (repetición o
+		// carrera), no se emite sesión; si la base falla, tampoco
+		// (cerrado, no abierto).
+		ok := false
+		if derr == nil && totpOK && counter > u.MFALastCounter {
+			consumed, cerr := s.Users.SetMFALastCounter(ctx, u.ID, counter)
+			if cerr != nil {
+				return nil, nil, nil, cerr
+			}
+			ok = consumed
 		}
 		if !ok && mfaCode != "" {
-			hashes := strings.Split(u.MFARecoveryHashes, ",")
-			for i, h := range hashes {
-				if subtle.ConstantTimeCompare([]byte(h), []byte(security.HashToken(strings.ToUpper(strings.TrimSpace(mfaCode))))) == 1 {
-					ok = true
-					hashes = append(hashes[:i], hashes[i+1:]...)
-					_ = s.Users.UpdateMFA(ctx, u.ID, u.MFASecretEnc, true, strings.Join(hashes, ","))
-					break
-				}
+			// Recovery también atómico: se gasta en la misma UPDATE que
+			// exige que el hash siga presente; nada de leer la lista,
+			// quitar uno en memoria y reescribirla (resucitaba códigos).
+			consumed, cerr := s.Users.ConsumeMFARecoveryCode(ctx, u.ID, security.HashToken(strings.ToUpper(strings.TrimSpace(mfaCode))))
+			if cerr != nil {
+				return nil, nil, nil, cerr
 			}
+			ok = consumed
 		}
 		if !ok {
 			return nil, nil, nil, fmt.Errorf("%w: falta el código MFA de 6 dígitos o un código de recuperación", shared.ErrUnauthorized)
@@ -232,11 +238,12 @@ func deviceOr(d string) string {
 
 // Refresh rotates the refresh token: the old one stops working immediately.
 func (s Service) Refresh(ctx context.Context, refreshToken string) (*SessionTokens, error) {
-	sess, err := s.Users.GetSessionByRefreshHash(ctx, security.HashToken(refreshToken))
+	oldHash := security.HashToken(refreshToken)
+	sess, err := s.Users.GetSessionByRefreshHash(ctx, oldHash)
 	if err != nil {
 		// Reuso de un refresh ya rotado = posible robo: se revoca la sesión.
 		// Gracia de 30s: dos pestañas refrescando a la vez no es robo.
-		if prev, perr := s.Users.GetSessionByPrevRefreshHash(ctx, security.HashToken(refreshToken)); perr == nil && prev != nil && time.Since(prev.LastUsedAt) > 30*time.Second {
+		if prev, perr := s.Users.GetSessionByPrevRefreshHash(ctx, oldHash); perr == nil && prev != nil && time.Since(prev.LastUsedAt) > 30*time.Second {
 			_ = s.Users.RevokeSession(ctx, prev.TenantID, prev.UserID, prev.ID)
 			s.audit(ctx, prev.TenantID, prev.UserID, "", "sesion_revocada_reuso_refresh", "Se detectó el reuso de un token de sesión ya rotado y la sesión se revocó por seguridad.")
 		}
@@ -255,8 +262,18 @@ func (s Service) Refresh(ctx context.Context, refreshToken string) (*SessionToke
 	}
 	newRefresh := security.RandomToken()
 	jti := security.NewID()
-	if err := s.Users.UpdateSessionTokens(ctx, sess.ID, security.HashToken(newRefresh), jti); err != nil {
+	// Consumo atómico del refresh presentado: solo se emite si la
+	// rotación tocó exactamente 1 fila exigiendo el hash viejo. Si otro
+	// refresh ya ganó la carrera (o la sesión se revocó/expiró entre la
+	// lectura y la UPDATE), este token ya no es el vigente y no emite.
+	// No se revoca aquí: puede ser la segunda pestaña dentro de la
+	// gracia de 30s; el reuso posterior lo detecta prev_refresh_hash.
+	rotated, err := s.Users.UpdateSessionTokens(ctx, sess.ID, oldHash, security.HashToken(newRefresh), jti)
+	if err != nil {
 		return nil, err
+	}
+	if !rotated {
+		return nil, fmt.Errorf("%w: la sesión expiró, inicia sesión de nuevo", shared.ErrUnauthorized)
 	}
 	access, err := s.JWT.Issue(security.Claims{
 		Subject: u.ID, TenantID: u.TenantID, Role: u.Role, Email: u.Email, Name: u.Name, JTI: jti,

@@ -34,15 +34,16 @@ type App struct {
 	Pool    *pgxpool.Pool
 	Handler http.Handler
 
-	tenants   tenant.Repository
-	users     domauth.Repository
-	repo      rec.Repository
-	audit     audit.Repository
-	authSvc   appauth.Service
-	batchSvc  apprec.BatchService
-	ingest    apprec.IngestionService
-	matching  apprec.MatchingService
-	periodSvc apprec.PeriodService
+	tenants    tenant.Repository
+	users      domauth.Repository
+	repo       rec.Repository
+	audit      audit.Repository
+	authSvc    appauth.Service
+	batchSvc   apprec.BatchService
+	ingest     apprec.IngestionService
+	matching   apprec.MatchingService
+	catalogSvc apprec.CatalogService
+	periodSvc  apprec.PeriodService
 }
 
 func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
@@ -74,6 +75,9 @@ func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
 		return r.Status, r.Message, e
 	}}
 	app.matching = apprec.MatchingService{Repo: repo, Audit: auditFn}
+	catalogSvc := apprec.CatalogService{Repo: repo, Audit: auditFn, EFOSRequired: cfg.EFOSRequired, EFOSMaxAgeDays: cfg.EFOSMaxAgeDays}
+	app.ingest.Catalog = &catalogSvc
+	app.catalogSvc = catalogSvc
 	app.periodSvc = apprec.PeriodService{Repo: repo, Audit: auditFn}
 	app.Handler = app.routes(jwt, store, auditFn)
 	return app
@@ -112,8 +116,35 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	detector := middleware.NewSecurityDetector(auditFn)
 	secH := handlers.SecurityHandler{Detector: detector}
 	periodH := handlers.PeriodHandler{Service: a.periodSvc}
+	catalogH := handlers.CatalogHandler{Service: a.catalogSvc}
 	approvalH := handlers.ApprovalHandler{Service: apprec.ApprovalInboxService{Repo: a.repo}}
+	operationH := handlers.OperationHandler{
+		Service: apprec.OperationService{Repo: a.repo, Audit: auditFn},
+		Decide: func(ctx context.Context, actor apprec.Actor, documentID, reason string, expectedTotalCents *int64) error {
+			_, err := docH.DecideApproval(ctx, actor, documentID, handlers.ApprovalDecisionRequest(reason, expectedTotalCents))
+			return err
+		},
+	}
 	healthH := handlers.HealthHandler{Ping: func(ctx context.Context) error { return a.Pool.Ping(ctx) }}
+	ambiente := "produccion"
+	if a.Config.DemoAllowed() {
+		ambiente = strings.ToLower(strings.TrimSpace(a.Config.AppEnv))
+	}
+	pilotH := handlers.PilotHandler{
+		Service: apprec.PilotPackageService{
+			Repo: a.repo, Storage: store, Audit: postgres.AuditRepo{Pool: a.Pool},
+			Users: a.users, Tenants: a.tenants,
+			Config: apprec.PilotConfigSummary{
+				Ambiente: ambiente, DemoActiva: a.Config.SeedDemo && a.Config.DemoAllowed(),
+				SATActivo: a.Config.SATEnabled, HTTPSForzado: a.Config.ForceHTTPS,
+				LecturaIAConfigurada: a.Config.OllamaURL != "" && !strings.EqualFold(a.Config.OllamaURL, "off"),
+				RespaldoExternoConf:  a.Config.BackupExternalDir != "",
+				RegistroPublico:      a.Config.AllowPublicRegister,
+				MFARequeridoAlgunRol: strings.TrimSpace(a.Config.MFARequiredRoles) != "",
+			},
+		},
+		Audit: auditFn,
+	}
 
 	auth := middleware.Authenticator{JWT: jwt, SessionActive: func(ctx context.Context, claims *security.Claims) bool {
 		sess, err := a.users.GetSessionByJTI(ctx, claims.JTI)
@@ -233,6 +264,12 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/dashboard", protect(all, fundingH.Dashboard))
 	boardH := handlers.BoardHandler{Service: apprec.BoardService{Repo: postgres.ReconciliationRepo{Pool: a.Pool}}}
 	mux.Handle("GET /api/board", protect(all, boardH.Board))
+	// Operación sin fricción: checklist con estado real para todos;
+	// resumen/recordatorios admin+contador (contador prepara, no decide;
+	// el servicio repite la barrera); lote seguro solo administrador.
+	mux.Handle("GET /api/operation/checklist", protect(all, operationH.Checklist))
+	mux.Handle("GET /api/operation/summary", protect(contador, operationH.Summary))
+	mux.Handle("POST /api/approvals/batch-approve", protect(admin, operationH.BatchApprove))
 
 	mux.Handle("GET /api/funding-sources", protect(all, fundingH.List))
 	mux.Handle("POST /api/funding-sources", protect(admin, fundingH.Create))
@@ -277,6 +314,19 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/matches/auto", protectExpensive(contador, 30, 0, matchH.Auto))
 	mux.Handle("DELETE /api/matches/{id}", protect(contador, matchH.Delete))
 
+	// Catálogos de onboarding y lista 69-B: lectura para todos,
+	// importar/editar solo administrador (403 auditado para el resto).
+	mux.Handle("GET /api/catalogs", protect(all, catalogH.List))
+	mux.Handle("POST /api/catalogs", protect(admin, catalogH.Create))
+	mux.Handle("PUT /api/catalogs/{id}", protect(admin, catalogH.Update))
+	mux.Handle("POST /api/catalogs/import", protectExpensive(admin, 10, 1, catalogH.Import))
+	mux.Handle("GET /api/catalogs/template", protect(all, catalogH.Template))
+	mux.Handle("GET /api/fiscal/efos", protect(all, catalogH.EFOSStatus))
+	mux.Handle("POST /api/fiscal/efos/import", protectExpensive(admin, 5, 1, catalogH.EFOSImport))
+	mux.Handle("POST /api/fiscal/efos/refresh", protectExpensive(admin, 5, 1, func(w http.ResponseWriter, r *http.Request) {
+		catalogH.EFOSRefresh(w, r, a.Config.EFOSSourceURL)
+	}))
+
 	mux.Handle("GET /api/users", protect(admin, authH.ListUsers))
 	mux.Handle("POST /api/users", protect(admin, authH.CreateUser))
 	mux.Handle("PUT /api/users/{id}", protect(admin, authH.UpdateUser))
@@ -287,6 +337,12 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
 	mux.Handle("GET /api/security-events", protect(contador, secH.List))
 	mux.Handle("GET /api/export", protectExpensive(contador, 30, 0, matchH.ExportFile))
+	// Piloto real: salida completa ZIP + diagnóstico sin secretos +
+	// checklist. Solo admin/contador (contador exporta); demás roles 403
+	// auditado. Paquete caro: límite bajo y una descarga a la vez.
+	mux.Handle("GET /api/pilot/package", protectExpensive(contador, 6, 1, pilotH.Package))
+	mux.Handle("GET /api/pilot/diagnostics", protect(contador, pilotH.Diagnostics))
+	mux.Handle("GET /api/pilot/checklist", protect(contador, pilotH.Checklist))
 
 	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
 	mux.Handle("POST /api/accounting-periods", protect(contador, periodH.Open))
@@ -466,6 +522,19 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		}
 	}
 	actor := apprec.Actor{ID: adminUser.ID, Name: adminUser.Name, TenantID: t.ID, Role: domauth.RoleAdmin}
+	// Catálogos demo idempotentes (mismos que demo-reset): si ya existen
+	// no se duplican ni se reactivan los que el admin desactivó. Sin
+	// lista 69-B demo: ningún emisor se marca limpio con datos inventados.
+	if _, err := a.Pool.Exec(ctx, `INSERT INTO catalog_items(id,tenant_id,kind,code,name,rfc,active) VALUES
+		('d0000000-0000-4000-8000-000000000301',$1,'cuenta_contable','601-01','Servicios profesionales','',true),
+		('d0000000-0000-4000-8000-000000000302',$1,'cuenta_contable','602-01','Papelería y oficina','',true),
+		('d0000000-0000-4000-8000-000000000303',$1,'categoria','servicios','Servicios','',true),
+		('d0000000-0000-4000-8000-000000000304',$1,'categoria','oficina','Oficina','',true),
+		('d0000000-0000-4000-8000-000000000305',$1,'centro_costo','administracion','Administración','',true),
+		('d0000000-0000-4000-8000-000000000306',$1,'proveedor','ABC010101AA1','Proveedor Demo SA de CV','ABC010101AA1',true)
+		ON CONFLICT (tenant_id, kind, lower(code)) DO NOTHING`, t.ID); err != nil {
+		return err
+	}
 	fundings, _ := a.repo.ListFunding(ctx, t.ID)
 	var banco *rec.FundingSource
 	hasCaja := false

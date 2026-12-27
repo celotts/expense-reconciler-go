@@ -37,6 +37,28 @@ func (r AuditRepo) Create(ctx context.Context, l *audit.Log) error {
 	}
 	return tx.Commit(ctx)
 }
+
+// ListForExport: auditoría reciente para el paquete de salida, con tope
+// explícito mayor que el de pantalla. El manifiesto dice si se alcanzó.
+func (r AuditRepo) ListForExport(ctx context.Context, tenantID string, limit int) ([]audit.Log, error) {
+	if limit <= 0 || limit > 5000 {
+		limit = 5000
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT id,tenant_id,COALESCE(actor_id::text,''),actor_name,action,summary,COALESCE(ip_address,''),COALESCE(entry_hash,''),created_at FROM audit_logs WHERE tenant_id=$1 ORDER BY created_at DESC, id DESC LIMIT $2`, tenantID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []audit.Log{}
+	for rows.Next() {
+		var l audit.Log
+		if err := rows.Scan(&l.ID, &l.TenantID, &l.ActorID, &l.ActorName, &l.Action, &l.Summary, &l.IPAddress, &l.EntryHash, &l.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
 func (r AuditRepo) List(ctx context.Context, tenantID string, limit int) ([]audit.Log, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 200

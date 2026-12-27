@@ -171,7 +171,15 @@ func ollamaStub(t *testing.T, responses []string, calls *atomic.Int32) *httptest
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if len(req.Messages) == 0 || len(req.Messages[0].Images) == 0 {
+		// El primer mensaje es system (anti prompt-injection, sin
+		// imágenes); las imágenes van en el mensaje user.
+		withImages := false
+		for _, m := range req.Messages {
+			if len(m.Images) > 0 {
+				withImages = true
+			}
+		}
+		if !withImages {
 			t.Error("la petición a Ollama no llevó imágenes")
 		}
 		i := int(calls.Add(1)) - 1

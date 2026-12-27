@@ -702,6 +702,22 @@ async function downloadExport(batchId, format, type) {
   setTimeout(() => URL.revokeObjectURL(url), 4000);
   toast("Archivo descargado: " + name);
 }
+async function downloadBlob(path, fallbackName) {
+  const res = await fetchBlob(path);
+  const blob = await res.blob();
+  const cd = res.headers.get("content-disposition") || "";
+  const m = cd.match(/filename="?([^";]+)"?/);
+  const name = m ? m[1] : fallbackName;
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  toast("Archivo descargado: " + name);
+}
+async function downloadPilotPackage(batchId) {
+  await downloadBlob("/api/pilot/package" + (batchId ? "?batch_id=" + encodeURIComponent(batchId) : ""), "salida-empresa-completa.zip");
+}
 const asList = (d) => Array.isArray(d) ? d : (d && (d.items || d.data || d.results)) || [];
 /* Paginación de servidor: cada tabla pide solo su página (10/25/50/100). */
 const pagers = {};
@@ -977,12 +993,14 @@ const NAV = [
   ] },
   { group: "Administración", items: [
     { id: "fuentes", label: "Fuentes de fondos", icon: "◎" },
+    { id: "catalogos", label: "Catálogos y 69-B", icon: "▦" },
     { id: "aprobaciones", label: "Aprobaciones pendientes", icon: "◐", adminOnly: true },
     { id: "perfil", label: "Mi perfil", icon: "◍" },
     { id: "usuarios", label: "Usuarios", icon: "☺", adminOnly: true },
     { id: "sesiones", label: "Sesiones", icon: "⬢" },
     { id: "auditoria", label: "Auditoría", icon: "☰", contadorOnly: true },
     { id: "seguridad", label: "Eventos de seguridad", icon: "⚠", contadorOnly: true },
+    { id: "piloto", label: "Piloto y salida", icon: "⇪", contadorOnly: true },
   ] },
 ];
 const TITLES = {
@@ -994,12 +1012,14 @@ const TITLES = {
   conciliacion: ["Conciliación", "Empareja comprobantes con movimientos y deja la diferencia explicada."],
   cierres: ["Cierre de conciliación", "Cierra el proceso de conciliación del mes en orden, arrastra saldos de control y corrige errores con reverso trazable. No es contabilidad general: la entrega limpia va al contador o sistema contable externo."],
   fuentes: ["Fuentes de fondos", "Bancos, tarjetas y caja chica de donde sale el dinero."],
+  catalogos: ["Catálogos y 69-B", "Cuentas, categorías, centros de costo y proveedores de tu empresa, y la lista 69-B para revisar emisores. Importar lo hace solo el administrador."],
   aprobaciones: ["Aprobaciones pendientes", "Solo el administrador decide: extemporáneos, sin fondos, no duplicado y reversos, con motivo y auditoría. Nadie aprueba lo suyo."],
   perfil: ["Mi perfil", "Tu nombre en el sistema. El correo y el rol los administra el administrador."],
   usuarios: ["Usuarios", "Quién puede entrar y con qué rol. Editar, desactivar y reactivar sin borrar historial."],
   sesiones: ["Sesiones", "Dispositivos con sesión abierta en tu cuenta."],
   auditoria: ["Auditoría", "Qué pasó, quién lo hizo y cuándo, en lenguaje claro."],
   seguridad: ["Eventos de seguridad", "Intentos rechazados o patrones sospechosos detectados por la API."],
+  piloto: ["Piloto y salida", "Checklist del piloto, paquete completo para llevarte tus datos y diagnóstico seguro para soporte. Solo administrador y contador."],
 };
 function visibleNavItems() {
   return NAV.flatMap((g) => g.items).filter((i) => (!i.adminOnly || isAdmin()) && (!i.contadorOnly || canCloseExport()));
@@ -1030,7 +1050,7 @@ function renderNav() {
   });
 }
 function go(view, opts = {}) {
-  if (((view === "usuarios" || view === "aprobaciones") && !isAdmin()) || ((view === "auditoria" || view === "seguridad") && !canCloseExport())) view = "panel";
+  if (((view === "usuarios" || view === "aprobaciones") && !isAdmin()) || ((view === "auditoria" || view === "seguridad" || view === "piloto") && !canCloseExport())) view = "panel";
   if (opts.resetDocuments) resetDocumentContext();
   else if (view !== "comprobantes") clearDocumentDetail();
   state.view = view;
@@ -1040,8 +1060,51 @@ function go(view, opts = {}) {
   renderNav();
   if (state.originalUrl) { URL.revokeObjectURL(state.originalUrl); state.originalUrl = null; }
   ({ panel: viewDashboard, tablero: viewTablero, lotes: viewBatches, comprobantes: viewDocuments,
-     movimientos: viewTransactions, conciliacion: viewReconciliation, cierres: viewPeriods, fuentes: viewSources,
-     aprobaciones: viewApprovals, perfil: viewProfile, usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit, seguridad: viewSecurityAudit }[view] || viewDashboard)();
+     movimientos: viewTransactions, conciliacion: viewReconciliation, cierres: viewPeriods, fuentes: viewSources, catalogos: viewCatalogs,
+     aprobaciones: viewApprovals, perfil: viewProfile, usuarios: viewUsers, sesiones: viewSessions, auditoria: viewAudit, seguridad: viewSecurityAudit, piloto: viewPilot }[view] || viewDashboard)();
+}
+
+/* ---------- Operación sin fricción: checklist, resumen y límites ----------
+   Estado real del backend (/api/operation/*). El front solo muestra:
+   solo el administrador decide; el contador prepara, no decide. */
+function operationStepView(st) {
+  let view = st.view || "panel";
+  if (view === "aprobaciones" && !isAdmin()) view = "comprobantes";
+  if (view === "usuarios" && !isAdmin()) view = "perfil";
+  return view;
+}
+function operationChecklistHtml(check) {
+  if (!check) return "";
+  const steps = asList(check.steps);
+  const estado = { listo: ["Listo", "ok"], pendiente: ["Pendiente", "info"], atencion: ["Atención", "warn"] };
+  return `<section class="card"><h2>Puesta en marcha y operación (${esc(check.progress_pct ?? 0)}%)</h2>
+    <p class="muted">${esc(check.role_note || "")} Estado calculado con los datos reales de tu empresa, no con casillas marcadas a mano.</p>
+    <div class="progress" role="progressbar" aria-valuenow="${esc(check.progress_pct ?? 0)}" aria-valuemin="0" aria-valuemax="100" aria-label="Avance de puesta en marcha"><div class="progress__bar" style="width:${Math.max(0, Math.min(100, Number(check.progress_pct) || 0))}%"></div></div>
+    <div class="table-wrap"><table><thead><tr><th scope="col">Paso</th><th scope="col">Estado</th><th scope="col">Detalle real</th><th scope="col">Siguiente acción</th><th scope="col"></th></tr></thead>
+    <tbody>${steps.map((st) => { const [label, tone] = estado[st.status] || [st.status, "neutral"]; return `<tr>
+      <td data-label="Paso"><strong>${esc(st.title)}</strong><br><span class="muted small">Responsable: ${esc(st.owner_role || "")}</span></td>
+      <td data-label="Estado"><span class="badge badge--${tone}">${esc(label)}</span></td>
+      <td data-label="Detalle real" class="cell-memo">${memoCeldaHtml({ titulo: st.title, subtitulo: label, secciones: [["Detalle", st.detail || "—"]], resumen: textoCortoTabla(st.detail || "", 72), forzarBoton: true })}</td>
+      <td data-label="Siguiente acción">${esc(st.next_action || "")}</td>
+      <td data-label=""><button class="btn btn--ghost btn--sm" type="button" data-go="${esc(operationStepView(st))}">Ir</button></td>
+    </tr>`; }).join("")}</tbody></table></div>
+    <details><summary><strong>Límites claros del producto</strong></summary>
+      <ul>${asList(check.limits).map((l) => `<li>${esc(l)}</li>`).join("")}</ul></details>
+  </section>`;
+}
+function operationSummaryHtml(sum) {
+  if (!sum) return "";
+  const cats = sum.by_category || {};
+  return `<section class="card"><h2>Resumen de operación y recordatorios</h2>
+    <p class="muted">${esc(sum.delegation_note || "")}</p>
+    <p><strong>${esc(sum.pending_approvals ?? 0)} decisión(es)</strong> esperando al administrador por <strong>${money(sum.pending_total_cents)}</strong>
+    · Extemporáneos ${esc(cats.extemporaneo ?? 0)} · Sin fondos ${esc(cats.sin_fondos ?? 0)} · Gastos por aprobar ${esc(cats.gasto_pendiente ?? 0)}
+    · No duplicado ${esc(cats.no_duplicado ?? 0)} · Reversos ${esc(cats.reverso ?? 0)}
+    <span class="muted small">(un gasto extemporáneo y sin fondos cuenta en ambos tipos)</span></p>
+    <ul>${asList(sum.reminders).map((r) => `<li><span class="badge badge--${r.level === "alta" ? "bad" : r.level === "media" ? "warn" : "ok"}">${esc(r.level)}</span> ${esc(r.text)} <button class="btn btn--ghost btn--sm" type="button" data-go="${esc(r.view === "aprobaciones" && !isAdmin() ? "comprobantes" : (r.view || "panel"))}">Ver</button></li>`).join("")}</ul>
+    <p class="muted small"><strong>Preparación (contador/digitalizador, sin decidir):</strong> ${asList(sum.preparation).map((x) => esc(x)).join(" ")}</p>
+    <p class="muted small">Recordatorios solo en la app al entrar: no se envía correo ni WhatsApp automático.</p>
+  </section>`;
 }
 
 /* ---------- Panel ---------- */
@@ -1049,6 +1112,9 @@ async function viewDashboard() {
   loading("Cargando tu panel…");
   try {
     const d = await api("/api/dashboard");
+    let opCheck = null, opSummary = null;
+    try { opCheck = await api("/api/operation/checklist"); } catch { opCheck = null; }
+    if (canCloseExport()) { try { opSummary = await api("/api/operation/summary"); } catch { opSummary = null; } }
     let pct = Number(d.porcentaje_conciliado) || 0;
     if (pct > 0 && pct <= 1) pct = pct * 100;
     pct = Math.max(0, Math.min(100, Math.round(pct)));
@@ -1073,6 +1139,8 @@ async function viewDashboard() {
           <p class="metric__value">${esc(d.lotes_abiertos ?? 0)}</p><p class="metric__note">Periodos aún sin cerrar</p></article>
       </section>
       <p class="muted small">Toca una tarjeta para ir directo a lo que falta: primero <strong>Requiere revisión</strong> y <strong>Aprobación pendiente</strong>, después conciliar.</p>
+      ${operationSummaryHtml(opSummary)}
+      ${operationChecklistHtml(opCheck)}
       <section class="card"><h2>Totales</h2>
         <div class="totales">
           <div class="total total--click" data-detail="comprobantes" tabindex="0" role="button" aria-label="Ver comprobantes"><p class="total__label">Total comprobantes</p><p class="total__value">${money(d.total_comprobantes_cents)}</p></div>
@@ -1320,7 +1388,8 @@ function batchDetailHtml(b) {
         <button class="btn btn--ghost" type="button" data-export="csv:pending">Pendientes CSV</button>
         <button class="btn btn--ghost" type="button" data-export="csv:differences">Diferencias CSV</button>
         <button class="btn btn--ghost" type="button" data-export="xlsx:accounting">Clasificación contable Excel</button>
-        <button class="btn btn--ghost" type="button" data-export="csv:manifiesto" title="Qué entró y qué quedó excluido, con motivo">Manifiesto de exportación CSV</button>` : ""}
+        <button class="btn btn--ghost" type="button" data-export="csv:manifiesto" title="Qué entró y qué quedó excluido, con motivo">Manifiesto de exportación CSV</button>
+        <button class="btn btn--primary" type="button" id="btn-paquete-lote" title="ZIP con originales intactos, datos CSV/Excel y manifiesto con huellas">Paquete de salida del lote (ZIP)</button>` : ""}
       <button class="btn btn--ghost" type="button" id="btn-bank-rec">Conciliación bancaria formal</button>
     </div>
     <div id="bank-rec"></div>
@@ -1386,6 +1455,13 @@ function bindBatchDetail(b) {
     catch (err) { toast(err.message, true); }
     finally { setBusy(btn, false); }
   }));
+  const paqueteBtn = $("#btn-paquete-lote");
+  if (paqueteBtn) paqueteBtn.addEventListener("click", async () => {
+    setBusy(paqueteBtn, true, "Armando paquete…");
+    try { await downloadPilotPackage(b.id); }
+    catch (err) { toast(err.message, true); }
+    finally { setBusy(paqueteBtn, false); }
+  });
   const closeForm = $("#form-cerrar");
   if (closeForm) closeForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -1737,6 +1813,8 @@ async function showDocument(id, keepScroll) {
             <dt>Forma / método pago</dt><dd>${esc(d.payment_form || "—")} / ${esc(d.payment_method || "—")}${d.missing_complement ? ` <span class="badge badge--warn">Falta complemento de pago</span>` : ""}</dd>
             <dt>Uso CFDI</dt><dd>${esc(d.cfdi_use || "—")}</dd>
             <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> ${canCloseExport() ? `<button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button>` : ""}</dd>
+            <dt>Sello CFDI</dt><dd>${esc({verificado:"Verificado (cadena original + certificado)",invalido:"Inválido",sin_verificar:"Sin verificar",no_aplica:"No aplica"}[d.cfdi_seal_status] || "Sin verificar")} <span class="muted small">${esc(d.cfdi_seal_message || "")}</span></dd>
+            <dt>Lista 69-B</dt><dd>${esc({no_listado:"Emisor no listado",presunto:"Emisor presunto",definitivo:"Emisor definitivo",sin_verificar:"Sin verificar"}[d.efos_status] || "Sin verificar")} <span class="muted small">${esc(d.efos_message || "Sin lista 69-B importada ningún emisor se marca limpio.")}</span></dd>
             <dt>Tipo CFDI</dt><dd>${esc({ I: "I · Ingreso (gasto de compra)", E: "E · Egreso (nota de crédito)", P: "P · Pago (complemento REP)", N: "N · Nómina", T: "T · Traslado" }[d.cfdi_type] || "Sin tipo CFDI")}${d.cfdi_relation_type ? ` · relación ${esc(d.cfdi_relation_type)}` : ""}</dd>
             <dt>CFDI relacionado</dt><dd>${(d.related_uuids || []).length ? esc((d.related_uuids || []).join(", ")) : "—"}</dd>
             <dt>IVA leído / IEPS</dt><dd>${money(d.iva_cents)} / ${money(d.ieps_cents)}${Number(d.tax_cents) > 0 && !Number(d.iva_cents) && !Number(d.ieps_cents) ? ` <span class="badge badge--warn">Impuestos sin desglosar: confirma IVA e IEPS contra el original</span>` : ""}</dd>
@@ -1904,8 +1982,18 @@ async function loadOriginal(id, doc) {
     const endpoint = /\.(heic|heif|avif|tiff?|bmp|gif|webp)$/i.test(name) ? "preview" : "original";
     const res = await fetchBlob(`/api/documents/${encodeURIComponent(id)}/${endpoint}`);
     let blob = await res.blob();
-    const type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
-    if (isPdf && !type.includes("pdf")) blob = new Blob([blob], { type: "application/pdf" });
+    let type = (blob.type || res.headers.get("content-type") || "").toLowerCase();
+    if (isPdf && !type.includes("pdf")) {
+      blob = new Blob([blob], { type: "application/pdf" });
+    } else if (type.includes("xml") || type.includes("svg") || type.startsWith("text/") || type.includes("octet-stream")) {
+      // XML/SVG/XHTML/texto/octet-stream: reenvolver como text/plain antes
+      // de createObjectURL. Si no, «Abrir en otra pestaña» lo ejecutaría
+      // como documento activo en el origen de la app (script en el XML/
+      // SVG/HTML subido). Imagen y PDF quedan intactos; el original en
+      // el servidor no se toca, solo cambia el tipo de esta copia.
+      blob = new Blob([blob], { type: "text/plain;charset=utf-8" });
+      if (type.startsWith("image/")) type = "text/plain"; // SVG: se muestra como texto, no como imagen activa
+    }
     if (state.originalUrl) URL.revokeObjectURL(state.originalUrl);
     state.originalUrl = URL.createObjectURL(blob);
     const zoomHtml = type.startsWith("image/")
@@ -2286,13 +2374,14 @@ async function viewReconciliation() {
             <div class="pick-list" id="pick-docs">
             ${openDocs.length ? openDocs.map((d) => { const bloq = bloqueadoParaConciliar(d); const motivo = motivoCortoRevision(d);
               return `<div class="pick${bloq ? " pick--bloqueado" : ""}">
-              <input type="checkbox" name="pick-doc" value="${esc(d.id)}" data-cents="${Math.trunc(Number(d.total_cents) || 0)}" ${bloq ? `disabled aria-label="No se puede conciliar todavía: ${esc(d.issuer_name || "comprobante")}"` : `aria-label="Seleccionar ${esc(d.issuer_name || "comprobante")} para conciliar"`}>
+              <input type="checkbox" name="pick-doc" value="${esc(d.id)}" data-cents="${Math.trunc(Number(d.remaining_cents ?? d.total_cents) || 0)}" ${bloq ? `disabled aria-label="No se puede conciliar todavía: ${esc(d.issuer_name || "comprobante")}"` : `aria-label="Seleccionar ${esc(d.issuer_name || "comprobante")} para conciliar"`}>
               <span class="pick__main"><span class="pick__title">${esc(d.issuer_name || "Comprobante")}</span><br>
               <span class="muted small">${fmtDate(d.issued_at)}${d.folio ? " · " + esc(d.folio) : ""}</span> ${estadoCompactoHtml(d)}
               ${motivo ? `<br><span class="small">${bloq ? "<strong>Qué revisar:</strong> " : ""}${esc(motivo)}</span>` : ""}
               ${bloq ? `<br><span class="muted small">No se concilia hasta corregirlo o aprobarlo.</span>` : ""}
               <br>${hallazgosBotonHtml(d, "", "Ver qué revisar") || `<button class="btn btn--ghost btn--sm hallazgos-btn" type="button" data-ver-doc="${esc(d.id)}">Ver comprobante</button>`}</span>
-              <strong class="num">${money(d.total_cents)}</strong></div>`; }).join("")
+              <strong class="num">${money(d.total_cents)}${Number(d.matched_cents) ? `<br><span class="muted small">Asignado ${money(d.matched_cents)} · falta ${money(d.remaining_cents)}</span>` : ""}</strong>
+              ${bloq ? "" : `<label class="small">Monto a asignar (opcional, parcial)<input type="text" inputmode="decimal" data-alloc="${esc(d.id)}" placeholder="Todo lo que falta" aria-label="Monto a asignar de ${esc(d.issuer_name || "comprobante")}"></label>`}</div>`; }).join("")
             : `<p class="muted">No hay comprobantes pendientes en este lote. Sube comprobantes en la pantalla Comprobantes.</p>
                <button class="btn btn--ghost" type="button" data-go="comprobantes">Ir a Comprobantes</button>`}
             </div>${pagerHtml("conciliar-docs")}</fieldset>
@@ -2302,7 +2391,7 @@ async function viewReconciliation() {
               <input type="radio" name="pick-txn" value="${esc(t.id)}" data-cents="${Math.trunc(Number(t.amount_cents) || 0)}">
               <span class="pick__main"><span class="pick__title">${esc(t.description || "Movimiento")}</span><br>
               <span class="muted small">${fmtDate(t.txn_date)}${t.reference ? " · " + esc(t.reference) : ""}</span></span>
-              <strong class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</strong></label>`).join("")
+              <strong class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}${Number(t.matched_cents) ? `<br><span class="muted small">Asignado ${money(t.matched_cents)}</span>` : ""}</strong></label>`).join("")
             : `<div class="empty"><h3>Sin movimientos para conciliar</h3>
                <p>Primero importa el estado de cuenta (CSV o PDF) en <strong>Movimientos</strong>. Mientras tanto, revisa y aprueba los comprobantes de la izquierda con «Ver qué revisar».</p>
                <button class="btn btn--primary" type="button" data-go="movimientos">Ir a Movimientos a subir el estado de cuenta</button></div>`}
@@ -2326,7 +2415,7 @@ async function viewReconciliation() {
               : (m.transaction_description || m.bank_transaction_label || "Movimiento");
             return `<tr><td data-label="Comprobante(s)">${esc(docText)}</td>
               <td data-label="Movimiento">${esc(txnText)}</td>
-              <td data-label="Monto" class="num">${(m.document_total_cents ?? m.amount_cents) == null ? "—" : money(m.document_total_cents ?? m.amount_cents)}</td>
+              <td data-label="Monto" class="num">${m.allocated_cents == null ? ((m.document_total_cents ?? m.amount_cents) == null ? "—" : money(m.document_total_cents ?? m.amount_cents)) : money(m.allocated_cents) + (Number(m.document_total_cents) && Number(m.allocated_cents) < Number(m.document_total_cents) ? `<br><span class="muted small">parcial de ${money(m.document_total_cents)}</span>` : "")}</td>
               <td data-label="Fecha" class="nowrap">${fmtDateTime(m.created_at)}</td>
               <td data-label="Acciones" class="cell-actions">
                 ${canReconcile() ? `<button class="btn btn--ghost btn--sm" type="button" data-undo="${esc(m.id)}">Deshacer</button>` : ""}
@@ -2411,10 +2500,21 @@ async function viewReconciliation() {
       try {
         if (!picked.length) throw new Error("Marca al menos un comprobante.");
         if (!txn) throw new Error("Elige el movimiento contra el que se concilia.");
+        const allocations = {};
+        for (const id of picked) {
+          const input = document.querySelector(`[data-alloc="${CSS.escape(String(id))}"]`);
+          const raw = input ? input.value.trim() : "";
+          if (raw) {
+            const cents = pesosToCents(raw);
+            if (!cents || cents <= 0) throw new Error("El monto a asignar debe ser mayor a cero, en pesos (ej. 580.00).");
+            allocations[String(id)] = cents;
+          }
+        }
         setBusy(matchBtn, true, "Conciliando…");
         await api("/api/matches", { method: "POST", body: {
           document_ids: picked,
           bank_transaction_id: isNaN(Number(txn.value)) ? txn.value : Number(txn.value),
+          allocations,
         } });
         toast(picked.length > 1 ? "Grupo conciliado." : "Conciliado.");
         viewReconciliation();
@@ -2431,6 +2531,114 @@ async function viewReconciliation() {
       } catch (err) { toast(err.message, true); setBusy(b, false); }
     }));
   } catch (err) { errorBox(err, "conciliacion"); }
+}
+
+
+/* ---------- Catálogos de onboarding y lista 69-B ---------- */
+const CATALOG_KINDS = [
+  ["cuenta_contable", "Cuentas contables", "codigo,nombre"],
+  ["categoria", "Categorías", "codigo,nombre"],
+  ["centro_costo", "Centros de costo", "codigo,nombre"],
+  ["proveedor", "Proveedores", "rfc,nombre"],
+];
+async function viewCatalogs() {
+  loading("Cargando catálogos…");
+  try {
+    const [items, efos] = await Promise.all([
+      api("/api/catalogs").then(asList),
+      api("/api/fiscal/efos").catch(() => null),
+    ]);
+    const byKind = (kind) => items.filter((i) => i.kind === kind);
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Lista 69-B / EFOS</h2>
+        <p class="muted">Revisa si el RFC emisor de un CFDI está en la lista 69-B del SAT. El sistema no inventa la fuente: el administrador importa el archivo oficial que descargó, o refresca desde la fuente que el operador configuró. Sin lista vigente, ningún emisor se marca limpio.</p>
+        ${efos ? `<p class="${efos.configured && !efos.stale ? "form-ok" : "form-error"}" role="status">${esc(efos.message)}${efos.configured ? ` Registros: ${esc(efos.entries_count)}.` : ""}${efos.required ? " Revisión obligatoria en esta instalación: sin lista limpia y vigente el CFDI no es deducible." : ""}</p>` : `<p class="form-error" role="status">No se pudo leer el estado de la lista 69-B.</p>`}
+        ${isAdmin() ? `<div class="toolbar">
+          <label class="btn btn--ghost">Importar lista 69-B (CSV)<input type="file" id="efos-file" accept=".csv,text/csv" hidden></label>
+          <button class="btn btn--ghost" type="button" id="efos-refresh">Refrescar desde fuente configurada</button>
+        </div><p class="form-error" id="efos-error" role="alert" hidden></p>`
+        : `<p class="muted">Importar o refrescar la lista lo hace solo el administrador.</p>`}
+      </section>
+      ${CATALOG_KINDS.map(([kind, label, header]) => `
+      <section class="card"><h2>${esc(label)} (${byKind(kind).length})</h2>
+        <p class="muted">CSV con encabezado <code>${esc(header)}</code>. Reimportar el mismo archivo actualiza y no duplica; un renglón malo rechaza todo el archivo con su línea.</p>
+        ${isAdmin() ? `<div class="toolbar">
+          <label class="btn btn--ghost">Importar CSV<input type="file" data-catalog-file="${kind}" accept=".csv,text/csv" hidden></label>
+          <button class="btn btn--ghost" type="button" data-catalog-template="${kind}">Descargar plantilla</button>
+        </div>
+        <form data-catalog-form="${kind}" class="toolbar">
+          <div class="field"><label>Código${kind === "proveedor" ? " (RFC)" : ""}<input name="code" required maxlength="30"></label></div>
+          <div class="field"><label>Nombre<input name="name" required maxlength="200"></label></div>
+          <button class="btn btn--primary" type="submit">Guardar</button>
+        </form>` : ""}
+        ${byKind(kind).length ? `<div class="table-wrap"><table><thead><tr><th scope="col">Código</th><th scope="col">Nombre</th><th scope="col">Estado</th>${isAdmin() ? `<th scope="col">Acciones</th>` : ""}</tr></thead>
+          <tbody>${byKind(kind).map((i) => `<tr><td data-label="Código">${esc(i.code)}</td><td data-label="Nombre">${esc(i.name)}</td>
+            <td data-label="Estado">${i.active ? "Activo" : "Desactivado"}</td>
+            ${isAdmin() ? `<td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-catalog-toggle="${esc(i.id)}" data-kind="${kind}" data-code="${esc(i.code)}" data-name="${esc(i.name)}" data-active="${i.active ? "0" : "1"}">${i.active ? "Desactivar" : "Reactivar"}</button></td>` : ""}</tr>`).join("")}</tbody></table></div>`
+        : emptyState("Todavía no hay registros", isAdmin() ? "Importa el CSV de tu empresa o guarda el primero arriba." : "El administrador todavía no importa este catálogo.")}
+      </section>`).join("")}`;
+    const uploadCsv = async (path, file) => {
+      const fd = new FormData();
+      fd.append("file", file);
+      return apiUpload(path, fd);
+    };
+    $$("[data-catalog-file]").forEach((input) => input.addEventListener("change", async () => {
+      if (!input.files.length) return;
+      try {
+        const r = await uploadCsv("/api/catalogs/import?kind=" + encodeURIComponent(input.dataset.catalogFile), input.files[0]);
+        toast(`Catálogo importado: ${r.created} nuevo(s), ${r.updated} actualizado(s).`);
+        viewCatalogs();
+      } catch (err) { toast(err.message, true); }
+    }));
+    $$("[data-catalog-template]").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        const text = await api("/api/catalogs/template?kind=" + encodeURIComponent(b.dataset.catalogTemplate));
+        const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+        const a = document.createElement("a");
+        a.href = url; a.download = "plantilla-" + b.dataset.catalogTemplate + ".csv"; a.click();
+        URL.revokeObjectURL(url);
+      } catch (err) { toast(err.message, true); }
+    }));
+    $$("[data-catalog-form]").forEach((form) => form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const f = formData(form);
+      try {
+        await api("/api/catalogs", { method: "POST", body: { kind: form.dataset.catalogForm, code: f.code.trim(), name: f.name.trim(), rfc: form.dataset.catalogForm === "proveedor" ? f.code.trim() : "" } });
+        toast("Guardado en el catálogo.");
+        viewCatalogs();
+      } catch (err) { toast(err.message, true); }
+    }));
+    $$("[data-catalog-toggle]").forEach((b) => b.addEventListener("click", async () => {
+      try {
+        await api("/api/catalogs/" + encodeURIComponent(b.dataset.catalogToggle), { method: "PUT", body: {
+          kind: b.dataset.kind, code: b.dataset.code, name: b.dataset.name,
+          rfc: b.dataset.kind === "proveedor" ? b.dataset.code : "", active: b.dataset.active === "1",
+        } });
+        toast(b.dataset.active === "1" ? "Reactivado." : "Desactivado; no se borra el historial.");
+        viewCatalogs();
+      } catch (err) { toast(err.message, true); }
+    }));
+    const efosFile = $("#efos-file");
+    if (efosFile) efosFile.addEventListener("change", async () => {
+      if (!efosFile.files.length) return;
+      const errEl = $("#efos-error");
+      try {
+        const r = await uploadCsv("/api/fiscal/efos/import", efosFile.files[0]);
+        toast(`Lista 69-B importada: ${r.entries_count} RFC.`);
+        viewCatalogs();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
+    });
+    const efosRefresh = $("#efos-refresh");
+    if (efosRefresh) efosRefresh.addEventListener("click", async () => {
+      const errEl = $("#efos-error");
+      setBusy(efosRefresh, true, "Descargando…");
+      try {
+        const r = await api("/api/fiscal/efos/refresh", { method: "POST", body: {} });
+        toast(`Lista 69-B actualizada: ${r.entries_count} RFC.`);
+        viewCatalogs();
+      } catch (err) { errEl.textContent = err.message; errEl.hidden = false; setBusy(efosRefresh, false); }
+    });
+  } catch (err) { errorBox(err, "catalogos"); }
 }
 
 /* ---------- Fuentes de fondos ---------- */
@@ -2545,7 +2753,7 @@ async function viewApprovals() {
   if (!isAdmin()) { go("panel"); return; }
   loading("Cargando aprobaciones pendientes…");
   try {
-    const params = pageParams("aprobaciones", new URLSearchParams({ sort: "fecha", dir: "asc" }));
+    const params = pageParams("aprobaciones", new URLSearchParams({ sort: "prioridad", dir: "asc" }));
     if (approvalFilters.category) params.set("category", approvalFilters.category);
     const resp = await api("/api/approvals/pending?" + params);
     const items = asList(resp); pagerMeta("aprobaciones", resp);
@@ -2553,7 +2761,7 @@ async function viewApprovals() {
     const catLabel = (c) => ({ extemporaneo: "Extemporáneo", sin_fondos: "Sin fondos", gasto_pendiente: "Gasto por aprobar", no_duplicado: "No es duplicado", reverso: "Reverso" }[c] || c);
     vistaEl().innerHTML = `
       <section class="card"><h2>Bandeja del administrador (${pg.total})</h2>
-        <p class="muted">Aquí decides todo lo pendiente: extemporáneos, sin fondos, gastos por aprobar, «no es duplicado» y reversos. Motivo obligatorio al aprobar y al rechazar; queda en auditoría. Nadie aprueba lo suyo: si lo creaste o solicitaste tú, lo decide otro administrador. Un gasto sin fondos no se puede aprobar hasta resolver los fondos; sí se puede rechazar con motivo.</p>
+        <p class="muted">Cola en orden de prioridad (bloqueos y lo más viejo primero). Aquí decides todo lo pendiente: extemporáneos, sin fondos, gastos por aprobar, «no es duplicado» y reversos. Motivo obligatorio al aprobar y al rechazar; queda en auditoría. Nadie aprueba lo suyo: si lo creaste o solicitaste tú, lo decide otro administrador. Un gasto sin fondos no se puede aprobar hasta resolver los fondos; sí se puede rechazar con motivo.</p>
         <form id="form-aprobaciones-filtro" class="toolbar" style="align-items:end">
           <div class="field"><label for="ap-cat">Tipo</label>
             <select id="ap-cat">${APPROVAL_CATEGORIES.map(([v, label]) =>
@@ -2562,13 +2770,20 @@ async function viewApprovals() {
             <input id="ap-q" value="${esc(pg.q || "")}" placeholder="Emisor, folio, motivo o quién lo pidió"></div>
           <button class="btn btn--primary" type="submit">Filtrar</button>
         </form>
+        <div class="actions"><button class="btn btn--primary" type="button" id="ap-lote" disabled>Aprobar seleccionados en lote seguro (0/20)</button>
+        <span class="muted small">Solo gastos por aprobar puros y ajenos, máximo 20, con motivo común y revalidación uno por uno. Extemporáneos, sin fondos, no duplicado y reversos se deciden uno por uno.</span></div>
         ${items.length ? `<div class="table-wrap"><table class="approvals-table">
-          <thead><tr><th scope="col">Tipo</th><th scope="col">Comprobante</th><th scope="col" class="num">Monto</th>
+          <thead><tr><th scope="col">Lote</th><th scope="col">Prioridad</th><th scope="col">Tipo</th><th scope="col">Comprobante</th><th scope="col" class="num">Monto</th>
           <th scope="col">Motivo</th><th scope="col">Lo pidió / capturó</th><th scope="col">Fecha</th><th scope="col">Decisión</th></tr></thead>
           <tbody>${items.map((it, idx) => {
             const cats = Array.isArray(it.categories) && it.categories.length ? it.categories : [it.category];
             const sinFondos = cats.includes("sin_fondos");
+            const prioTone = it.priority === "alta" ? "bad" : it.priority === "media" ? "warn" : "neutral";
             return `<tr>
+            <td data-label="Lote">${it.batch_eligible
+              ? `<input type="checkbox" data-ap-lote="${idx}" aria-label="Seleccionar para lote seguro">`
+              : `<span class="muted small" title="${esc(it.batch_block_reason || "Se decide uno por uno")}">Uno por uno</span>`}</td>
+            <td data-label="Prioridad"><span class="badge badge--${prioTone}">${esc(it.priority || "baja")}</span><br><span class="muted small">${esc(it.age_days ?? 0)} día(s) esperando</span></td>
             <td data-label="Tipo">${cats.map((c) => `<span class="badge badge--warn">${esc(it.category === c && it.category_label ? it.category_label : catLabel(c))}</span>`).join(" ")}</td>
             <td data-label="Comprobante"><strong>${esc(it.title || it.issuer_name || "Comprobante")}</strong>${it.folio ? `<br><span class="muted small">Folio ${esc(it.folio)}</span>` : ""}
               <br><button class="btn btn--ghost btn--sm" type="button" data-ap-ver="${esc(it.document_id)}">Ver comprobante</button></td>
@@ -2576,7 +2791,7 @@ async function viewApprovals() {
             <td data-label="Motivo" class="cell-memo">${memoCeldaHtml({
               titulo: "Motivo de la aprobación pendiente",
               subtitulo: `${it.title || it.issuer_name || "Comprobante"}${it.folio ? " · Folio " + it.folio : ""} · ${money(it.total_cents)} ${it.currency || "MXN"}`,
-              secciones: [["Motivo", it.reason || "Sin motivo registrado."], ...(sinFondos ? [["Sin fondos", "No se aprueba hasta reponer, autorizar o cambiar el origen."]] : [])],
+              secciones: [["Prioridad", it.priority_reason || "—"], ["Motivo", it.reason || "Sin motivo registrado."], ...(sinFondos ? [["Sin fondos", "No se aprueba hasta reponer, autorizar o cambiar el origen."]] : [])],
               resumen: sinFondos ? "Sin fondos suficientes. " + textoCortoTabla(it.reason || "", 72) : undefined,
               forzarBoton: true,
             })}</td>
@@ -2608,6 +2823,29 @@ async function viewApprovals() {
         else if (intentos > 40) clearInterval(t);
       }, 150);
     }));
+    const loteBtn = $("#ap-lote");
+    const loteSeleccion = () => $$("[data-ap-lote]:checked").map((c) => items[Number(c.dataset.apLote)]);
+    const refrescaLote = () => {
+      const n = loteSeleccion().length;
+      loteBtn.disabled = n === 0 || n > 20;
+      loteBtn.textContent = `Aprobar seleccionados en lote seguro (${n}/20)`;
+    };
+    $$("[data-ap-lote]").forEach((c) => c.addEventListener("change", refrescaLote));
+    loteBtn.addEventListener("click", async () => {
+      const sel = loteSeleccion();
+      if (!sel.length || sel.length > 20) { toast("Selecciona de 1 a 20 gastos elegibles para el lote seguro.", true); return; }
+      const total = sel.reduce((a, it) => a + (Number(it.total_cents) || 0), 0);
+      const reason = await motivoDialog({
+        titulo: `Aprobar ${sel.length} gasto(s) en lote seguro`,
+        texto: `Total ${money(total)}. Cada gasto se revalida uno por uno (fondos, periodo, total visto y que no sea tuyo); si uno no es elegible, no se aprueba ninguno. Tu motivo queda en auditoría en cada gasto.`,
+        okLabel: "Aprobar lote",
+        placeholder: "Qué revisaste en estos gastos (mínimo 10 caracteres)",
+        onSubmit: (r) => api("/api/approvals/batch-approve", { method: "POST", body: { reason: r, items: sel.map((it) => ({ document_id: it.document_id, expected_total_cents: it.total_cents })) } }),
+      });
+      if (reason == null) return;
+      toast(`${sel.length} gasto(s) aprobados en lote seguro y registrados en auditoría.`);
+      viewApprovals();
+    });
     const decide = async (it, decision) => {
       const path = it.category === "reverso"
         ? "/api/period-adjustments/" + encodeURIComponent(it.id) + "/approval"
@@ -2895,6 +3133,52 @@ async function viewSecurityAudit() {
     </section>`;
     bindPager("eventos-seguridad", viewSecurityAudit);
   } catch (err) { errorBox(err, "seguridad"); }
+}
+
+/* ---------- Piloto y salida ---------- */
+async function viewPilot() {
+  loading("Cargando checklist del piloto…");
+  try {
+    const [check, diag] = await Promise.all([api("/api/pilot/checklist"), api("/api/pilot/diagnostics")]);
+    const items = asList(check.items || check);
+    const estadoBadge = { listo: "Listo", pendiente: "Pendiente", revisar: "Revisar" };
+    const conteos = diag.conteos || {};
+    vistaEl().innerHTML = `
+      <section class="card"><h2>Salida fácil: llévate todo</h2>
+        <p class="muted">El <strong>paquete de salida (ZIP)</strong> trae los originales intactos verificados por huella SHA-256, los datos en CSV y Excel, el manifiesto con cada excluido y su motivo, la auditoría reciente y este checklist. Es tuyo: con eso sigues en tu sistema contable o con otro proveedor sin pedirnos los datos. No trae contraseñas ni secretos, y no sustituye el respaldo completo de base de datos + originales.</p>
+        <p class="muted small">Límites del paquete: hasta 10,000 comprobantes, 5,000 originales y 200 MB de originales. Si tu empresa los supera, descarga el paquete por lote desde <strong>Lotes</strong>; nunca se entrega truncado en silencio.</p>
+        <div class="actions">
+          <button class="btn btn--primary" type="button" id="btn-paquete-empresa">Paquete de salida empresa completa (ZIP)</button>
+          <button class="btn btn--ghost" type="button" id="btn-diagnostico">Diagnóstico seguro para soporte (TXT)</button>
+        </div>
+        <p class="muted small">Comprobantes: ${esc(conteos.comprobantes ?? 0)} · Que cuentan: ${esc(conteos.comprobantes_que_cuentan ?? 0)} · Requiere revisión: ${esc(conteos.requiere_revision ?? 0)} · Movimientos sin conciliar: ${esc(conteos.movimientos_sin_conciliar ?? 0)}. El diagnóstico solo trae conteos e interruptores sí/no: nunca mandes tu archivo de configuración ni contraseñas a soporte.</p>
+      </section>
+      <section class="card"><h2>Checklist del piloto</h2>
+        <p class="muted">Estado calculado con tus datos de hoy. «Revisar» es lo que el sistema no puede comprobar solo, como tu respaldo externo.</p>
+        <div class="table-wrap"><table><thead><tr><th scope="col">Punto</th><th scope="col">Estado</th><th scope="col">Detalle</th><th scope="col">Qué hacer</th></tr></thead>
+        <tbody>${items.map((i) => `<tr>
+          <td data-label="Punto"><strong>${esc(i.titulo)}</strong></td>
+          <td data-label="Estado">${badge(estadoBadge[i.estado] || i.estado)}</td>
+          <td data-label="Detalle" class="cell-memo">${memoCeldaHtml({ titulo: i.titulo, subtitulo: estadoBadge[i.estado] || i.estado, secciones: [["Detalle", i.detalle || "—"]], etiqueta: "Ver detalle" })}</td>
+          <td data-label="Qué hacer">${esc(i.accion || "")}</td>
+        </tr>`).join("")}</tbody></table></div>
+        <p class="muted small">Esto es conciliación de gastos y entrega limpia a contabilidad: no es contabilidad general, ERP, declaración ni certificación SAT. La clasificación la confirma tu contador.</p>
+      </section>`;
+    const paquete = $("#btn-paquete-empresa");
+    paquete.addEventListener("click", async () => {
+      setBusy(paquete, true, "Armando paquete…");
+      try { await downloadPilotPackage(""); }
+      catch (err) { toast(err.message, true); }
+      finally { setBusy(paquete, false); }
+    });
+    const diagBtn = $("#btn-diagnostico");
+    diagBtn.addEventListener("click", async () => {
+      setBusy(diagBtn, true, "Descargando…");
+      try { await downloadBlob("/api/pilot/diagnostics?format=txt", "diagnostico-seguro.txt"); }
+      catch (err) { toast(err.message, true); }
+      finally { setBusy(diagBtn, false); }
+    });
+  } catch (err) { errorBox(err, "piloto"); }
 }
 
 /* ---------- Inicio ---------- */

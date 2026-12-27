@@ -176,7 +176,7 @@ func (r ReconciliationRepo) ListMatchesPage(ctx context.Context, tenantID, batch
 	if err := r.Pool.QueryRow(ctx, `SELECT count(*) FROM matches m JOIN documents d ON d.id=m.document_id AND d.tenant_id=m.tenant_id JOIN bank_transactions t ON t.id=m.bank_transaction_id AND t.tenant_id=m.tenant_id`+where, args...).Scan(&total); err != nil {
 		return nil, 0, mapErr(err)
 	}
-	sorts := map[string]string{"fecha": "m.created_at", "monto": "d.total_cents"}
+	sorts := map[string]string{"fecha": "m.created_at", "monto": "m.allocated_cents"}
 	args = append(args, p.PageSize, p.Offset())
 	rows, err := r.Pool.Query(ctx, matchSelect+where+` ORDER BY `+orderSQL(p, sorts, "fecha")+`, m.id LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
 	if err != nil {
@@ -456,7 +456,14 @@ func (r ReconciliationRepo) ListPendingApprovalsPage(ctx context.Context, tenant
 		return nil, 0, mapErr(err)
 	}
 	order := "created_at ASC, id"
-	if p.Sort == "monto" {
+	if p.Sort == "prioridad" {
+		// Cola priorizada: bloqueos (sin fondos/reverso/no duplicado) y
+		// lo viejo primero; espejo de rec.PriorityForApproval.
+		order = `CASE WHEN es_sin_fondos OR category IN ('reverso','no_duplicado') THEN 0
+			WHEN created_at < now() - interval '7 days' THEN 0
+			WHEN es_extemporaneo OR created_at < now() - interval '3 days' THEN 1
+			ELSE 2 END ASC, created_at ASC, id`
+	} else if p.Sort == "monto" {
 		order = "total_cents"
 		if p.Dir == "desc" {
 			order += " DESC"

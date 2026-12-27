@@ -124,9 +124,11 @@ func TestUploadEditarYAprobarSinFondos(t *testing.T) {
 	svc := appreconciliation.IngestionService{Repo: repo, Storage: &fakeStorage{}}
 	actor := appreconciliation.Actor{ID: "u1", Name: "Admin Demo", TenantID: "t1", Role: "admin"}
 
-	// CFDI de $1,160 contra anticipo de $1,000.
+	// CFDI de $1,160 contra anticipo de $1,000. La fecha de diciembre
+	// cambia la cadena original: se vuelve a firmar con la llave de
+	// prueba para que el bloqueo probado sea fondos, no sello inválido.
 	results, err := svc.UploadWithFunding(context.Background(), actor, "b1", "anticipo-luis",
-		[]appreconciliation.UploadFile{{Name: "factura.xml", Mime: "application/xml", Data: []byte(strings.Replace(sampleCFDI, "2026-01-15", "2026-12-15", 1))}})
+		[]appreconciliation.UploadFile{{Name: "factura.xml", Mime: "application/xml", Data: []byte(resignCFDI(strings.Replace(sampleCFDI, "2026-01-15", "2026-12-15", 1)))}})
 	if err != nil || len(results) != 1 || results[0].Err != nil {
 		t.Fatalf("upload: err=%v results=%+v", err, results)
 	}

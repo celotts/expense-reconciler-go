@@ -20,12 +20,12 @@ type ApprovalHandler struct {
 func (h ApprovalHandler) List(w http.ResponseWriter, r *http.Request) {
 	// La bandeja siempre pagina en backend (10/25/50/100 desde el front);
 	// sin page/page_size se usa la primera página de 25.
-	p, _, ok := parsePage(w, r, map[string]string{"fecha": "", "monto": ""}, "fecha", "asc")
+	p, _, ok := parsePage(w, r, map[string]string{"fecha": "", "monto": "", "prioridad": ""}, "prioridad", "asc")
 	if !ok {
 		return
 	}
 	if p.Page == 0 {
-		p = shared.PageRequest{Page: 1, PageSize: 25, Sort: "fecha", Dir: "asc"}.Normalize()
+		p = shared.PageRequest{Page: 1, PageSize: 25, Sort: "prioridad", Dir: "asc"}.Normalize()
 	}
 	items, total, err := h.Service.List(r.Context(), middleware.ActorFrom(r.Context()),
 		r.URL.Query().Get("category"), p)

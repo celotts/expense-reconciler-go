@@ -48,7 +48,17 @@ func (h ActivationHandler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
 			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Para cambiar tu MFA escribe tu contraseña y un código MFA vigente."})
 			return
 		}
-		_ = h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
+		// Consumo atómico: si ese código ya se gastó en carrera, no se
+		// cambia el MFA con un código repetido.
+		consumed, cerr := h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
+		if cerr != nil {
+			WriteError(w, cerr)
+			return
+		}
+		if !consumed {
+			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Para cambiar tu MFA escribe tu contraseña y un código MFA vigente."})
+			return
+		}
 	}
 	secret := security.NewTOTPSecret()
 	enc, err := security.EncryptSecret(h.Auth.Service.MFASecretKey, secret)
@@ -88,7 +98,18 @@ func (h ActivationHandler) MFAConfirm(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "El código MFA no coincide; revisa la hora del celular e inténtalo otra vez."})
 		return
 	}
-	_ = h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
+	// Consumo atómico: confirmar dos veces con el mismo código en
+	// carrera activa una sola vez y entrega un solo juego de códigos
+	// de recuperación.
+	consumed, cerr := h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
+	if cerr != nil {
+		WriteError(w, cerr)
+		return
+	}
+	if !consumed {
+		WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": "El código MFA no coincide; revisa la hora del celular e inténtalo otra vez."})
+		return
+	}
 	codes, hashes := security.NewRecoveryCodes()
 	if err := h.Auth.Users.UpdateMFA(r.Context(), u.ID, u.MFASecretEnc, true, strings.Join(hashes, ",")); err != nil {
 		WriteError(w, err)
@@ -119,6 +140,17 @@ func (h ActivationHandler) MFADisable(w http.ResponseWriter, r *http.Request) {
 	secret, _ := security.DecryptSecret(h.Auth.Service.MFASecretKey, u.MFASecretEnc)
 	counter, ok := security.ValidTOTPCounter(secret, req.Code)
 	if !u.MFAEnabled || !h.Auth.Service.Hasher.Compare(u.PasswordHash, req.Password) || !ok || counter <= u.MFALastCounter {
+		WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña o código MFA incorrectos."})
+		return
+	}
+	// Consumo atómico también al desactivar: el código que apaga el MFA
+	// queda gastado y no se acepta dos veces en carrera.
+	consumed, cerr := h.Auth.Users.SetMFALastCounter(r.Context(), u.ID, counter)
+	if cerr != nil {
+		WriteError(w, cerr)
+		return
+	}
+	if !consumed {
 		WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Contraseña o código MFA incorrectos."})
 		return
 	}

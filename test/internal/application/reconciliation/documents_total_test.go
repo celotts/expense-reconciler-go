@@ -13,13 +13,13 @@ func TestDocumentsTotalSoloLoQueCuenta(t *testing.T) {
 	b := &rec.Batch{ID: "b1", Folio: "LOT-1", OpeningBalanceCents: 100000}
 	f := &rec.FundingSource{Type: "banco"}
 	docs := []rec.Document{
-		{Status: "conciliado", ApprovalStatus: "aprobado", TotalCents: 10000},                        // suma
+		{Status: "conciliado", ApprovalStatus: "aprobado", TotalCents: 10000, MatchedCents: 10000},   // suma; asignación N-a-1 completa
 		{Status: "validado", ApprovalStatus: "aprobado", TotalCents: 20000},                          // suma
 		{Status: "validado", ApprovalStatus: "pendiente", TotalCents: 30000},                         // suma: pendiente por monto, ya validado
 		{Status: "validado", ApprovalStatus: "aprobado", Extemporaneous: true, TotalCents: 40000},    // suma: extemp. aprobado
 		{Status: "duplicado", ApprovalStatus: "aprobado", TotalCents: 99900},                         // no
 		{Status: "validado", ApprovalStatus: "rechazado", TotalCents: 50000},                         // no
-		{Status: "conciliado", ApprovalStatus: "rechazado", TotalCents: 60000},                       // no, ni en conciliado
+		{Status: "conciliado", ApprovalStatus: "rechazado", TotalCents: 60000, MatchedCents: 60000},  // no, ni en conciliado ni su asignación
 		{Status: "requiere_revision", ApprovalStatus: "pendiente", TotalCents: 70000},                // no
 		{Status: "pendiente", ApprovalStatus: "pendiente", TotalCents: 80000},                        // no
 		{Status: "validado", ApprovalStatus: "pendiente", Extemporaneous: true, TotalCents: 90000},   // no: extemp. pendiente

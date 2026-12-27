@@ -3,6 +3,7 @@ package reconciliation
 import (
 	"context"
 	"strings"
+	"time"
 
 	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
@@ -54,6 +55,9 @@ func (s ApprovalInboxService) List(ctx context.Context, a Actor, category string
 		if len(items[i].Categories) == 0 && items[i].Category != "" {
 			items[i].Categories = []string{items[i].Category}
 		}
+		items[i].Priority, items[i].PriorityReason, items[i].AgeDays = rec.PriorityForApproval(items[i], time.Now())
+		items[i].BatchBlockReason = rec.BatchApprovalBlockReason(items[i])
+		items[i].BatchEligible = items[i].BatchBlockReason == ""
 	}
 	return items, total, nil
 }

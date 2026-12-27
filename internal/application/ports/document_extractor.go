@@ -36,10 +36,14 @@ type Extracted struct {
 	// estructural. SealPresent solo dice que Sello/Certificado y sellos
 	// del timbre vienen con formato plausible; NO es verificación
 	// criptográfica de cadena original ni consulta SAT.
-	CFDIType        string
-	RelationType    string
-	RelatedUUIDs    []string
-	SealPresent     bool
+	CFDIType     string
+	RelationType string
+	RelatedUUIDs []string
+	SealPresent  bool
+	// SealStatus/SealMessage: verificación criptográfica del sello del
+	// emisor (cadena original + certificado), no solo presencia.
+	SealStatus      string
+	SealMessage     string
 	StructureIssues []string
 	// Procedencia de la lectura y foto de los valores crudos tal como
 	// los devolvió la fuente (IA/PDF/XML), antes de cualquier ajuste

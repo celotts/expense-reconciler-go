@@ -33,6 +33,10 @@ type IngestionService struct {
 	Audit      AuditFunc
 	SATEnabled bool
 	SATVerify  func(ctx context.Context, uuid, issuer, receiver string, totalCents int64) (string, string, error)
+	// Catalog: catálogos + revisión 69-B/EFOS del emisor contra la lista
+	// importada por la empresa. Nil en pruebas: el estado EFOS queda
+	// como venía (sin_verificar por defecto, nunca limpio inventado).
+	Catalog *CatalogService
 }
 
 func (s IngestionService) audit(ctx context.Context, a Actor, action, summary string) {
@@ -202,6 +206,9 @@ func cfdiReviewIssue(d *rec.Document) string {
 	isCFDI := d.Kind == "cfdi" || d.UUID != ""
 	if !isCFDI {
 		return ""
+	}
+	if reason := d.FiscalBlockReason(); reason != "" {
+		return "CFDI en revisión fiscal: " + reason + "."
 	}
 	switch d.CFDIStatus {
 	case "cancelado":
@@ -384,6 +391,16 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 		d.CFDIStatus = "no_aplica"
 	}
 	d.MissingComplement = d.PaymentMethod == "PPD" && !d.HasPaymentComplement
+	// Revisión 69-B/EFOS del emisor contra la lista importada por la
+	// empresa (fail-closed: sin lista vigente = sin_verificar).
+	if isCFDI && s.Catalog != nil && rec.NormalizeRFC(d.IssuerRFC) != "" {
+		status, message := s.Catalog.CheckEFOS(ctx, d.TenantID, d.IssuerRFC)
+		d.EFOSStatus, d.EFOSMessage = status, message
+		now := time.Now()
+		d.EFOSCheckedAt = &now
+	}
+	d.CFDISealStatus = rec.NormalizeSealStatus(d.CFDISealStatus)
+	d.EFOSStatus = rec.NormalizeEFOSStatus(d.EFOSStatus)
 	var tenantRFC string
 	limit := int64(500000)
 	if s.Tenants != nil {
@@ -396,9 +413,13 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 	if isCFDI && tenantRFC != "" && d.ReceiverRFC != "" && d.ReceiverRFC != tenantRFC {
 		mismatch = fmt.Sprintf("El RFC receptor del CFDI (%s) no es el de la empresa (%s); no es deducible para esta empresa hasta corregirlo o pedir refacturación.", d.ReceiverRFC, tenantRFC)
 	}
+	efosRequired := s.Catalog != nil && s.Catalog.EFOSRequired
 	eligible := isCFDI && cfdiTypeIsExpense(d) && validCFDIUUID(d.UUID) &&
 		d.CFDIStatus == "vigente" && mismatch == "" &&
-		tenantRFC != "" && d.ReceiverRFC == tenantRFC
+		tenantRFC != "" && d.ReceiverRFC == tenantRFC &&
+		d.CFDISealStatus != rec.SealInvalido &&
+		d.EFOSStatus != rec.EFOSDefinitivo && d.EFOSStatus != rec.EFOSPresunto &&
+		(!efosRequired || d.EFOSStatus == rec.EFOSNoListado)
 	if isCFDI {
 		if !eligible {
 			// Ni siquiera una captura manual de deducible=true sobrevive
@@ -406,6 +427,10 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 			f := false
 			d.Deductible = &f
 			switch {
+			case d.FiscalBlockReason() != "":
+				d.DeductibleReason = "No deducible: " + d.FiscalBlockReason() + "."
+			case efosRequired && d.EFOSStatus != rec.EFOSNoListado:
+				d.DeductibleReason = "CFDI sin revisión 69-B limpia y vigente (estado: " + d.EFOSStatus + "): no deducible hasta importar la lista 69-B oficial y revisar al emisor."
 			case mismatch != "":
 				d.DeductibleReason = mismatch
 			case d.CFDIStatus == "cancelado":
@@ -525,6 +550,9 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 		}
 		if (d.Kind == "cfdi" || d.UUID != "") && !validCFDIUUID(d.UUID) {
 			return nil, shared.Validation("este comprobante no trae UUID válido de CFDI timbrado: no se puede aprobar como CFDI; corrige el UUID contra el XML o reclasifícalo")
+		}
+		if reason := d.FiscalBlockReason(); reason != "" {
+			return nil, shared.Validation("no se puede aprobar como gasto: " + reason + "; recházalo con motivo o pide la reexpedición")
 		}
 		if issue, ferr := s.resolveFunding(ctx, d, batch); ferr != nil {
 			return nil, ferr
@@ -816,6 +844,9 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	if existing.Status == "conciliado" {
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de corregirlo")
 	}
+	if existing.MatchedCents > 0 && d.TotalCents != existing.TotalCents {
+		return nil, shared.Conflict("ese comprobante ya tiene monto asignado en conciliación; deshaz sus asignaciones antes de cambiar su total")
+	}
 	if err := s.ensureBatchOpen(ctx, a.TenantID, existing.BatchID); err != nil {
 		return nil, err
 	}
@@ -847,6 +878,15 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	// La corrección queda en auditoría; la foto cruda original se conserva.
 	if d.CFDIType == "" {
 		d.CFDIType = existing.CFDIType
+	}
+	// Sello/EFOS los decide el servidor (XML y lista 69-B), nunca el
+	// cliente: una edición de datos no los borra ni los inventa. Si
+	// cambia el RFC emisor, la revisión 69-B anterior ya no aplica.
+	d.CFDISealStatus, d.CFDISealMessage = existing.CFDISealStatus, existing.CFDISealMessage
+	if rec.NormalizeRFC(d.IssuerRFC) == rec.NormalizeRFC(existing.IssuerRFC) {
+		d.EFOSStatus, d.EFOSMessage, d.EFOSCheckedAt = existing.EFOSStatus, existing.EFOSMessage, existing.EFOSCheckedAt
+	} else {
+		d.EFOSStatus, d.EFOSMessage, d.EFOSCheckedAt = rec.EFOSSinVerificar, "RFC emisor corregido: falta revisar el nuevo emisor en la lista 69-B.", nil
 	}
 	if d.CFDIRelationType == "" {
 		d.CFDIRelationType = existing.CFDIRelationType
@@ -1333,6 +1373,9 @@ func applyExtracted(d *rec.Document, e *ports.Extracted) {
 		}
 	}
 	d.PaymentForm, d.PaymentMethod, d.CFDIUse = e.PaymentForm, e.PaymentMethod, e.CFDIUse
+	if e.SealStatus != "" {
+		d.CFDISealStatus, d.CFDISealMessage = e.SealStatus, e.SealMessage
+	}
 	d.RetentionISRCents, d.RetentionIVACents = e.RetentionISRCents, e.RetentionIVACents
 	// Desglose leído IVA/IEPS persistido tal cual; la base IVA entra
 	// como no acreditable y finalize/ApplyServerTaxRules decide
@@ -1759,6 +1802,16 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 	if !out.SealPresent {
 		issue("faltan Sello/Certificado/NoCertificado o sellos del timbre con formato válido; no se puede confiar en la estructura")
 	}
+	// Verificación criptográfica real del sello del emisor: cadena
+	// original CFDI 4.0 + certificado X.509 incluido + firma RSA-SHA256.
+	// Inválido = revisión y no deducible; verificado no sustituye la
+	// vigencia SAT ni verifica el SelloSAT (sin certificado SAT no se
+	// inventa esa prueba).
+	seal := verifyCFDSeal(data)
+	out.SealStatus, out.SealMessage = seal.Status, seal.Message
+	if seal.Status == rec.SealInvalido {
+		issue("%s", seal.Message)
+	}
 	out.Description = strings.Join(concepts, "; ")
 	out.StructureIssues = issues
 	out.RawSnapshot = fmt.Sprintf("tipo=%s uuid=%s fecha=%s subtotal=%d iva=%d ieps=%d descuento=%d ret_isr=%d ret_iva=%d total=%d relacionados=%s (centavos, tal como vienen en el XML)",
@@ -1776,7 +1829,11 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 		out.Reason = fmt.Sprintf("CFDI de %s relacionado con %s: no suma como gasto de compra ni es deducible como tal; requiere revisión para ligarlo/registrarlo donde corresponde.",
 			nombres[out.CFDIType], strings.Join(out.RelatedUUIDs, ", "))
 	default:
-		out.Reason = "CFDI de ingreso con estructura y sellos presentes; falta verificar vigencia ante el SAT para deducirlo."
+		if out.SealStatus == rec.SealVerificado {
+			out.Reason = "CFDI de ingreso con sello del emisor verificado contra su cadena original y certificado; falta verificar vigencia ante el SAT y revisión 69-B para deducirlo."
+		} else {
+			out.Reason = "CFDI de ingreso con estructura y sellos presentes; falta verificar vigencia ante el SAT para deducirlo."
+		}
 	}
 	return out, nil
 }

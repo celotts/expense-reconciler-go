@@ -85,6 +85,18 @@ type Document struct {
 	ApprovalReason            string     `json:"approval_reason"`
 	SATCheckedAt              *time.Time `json:"sat_checked_at,omitempty"`
 	SATMessage                string     `json:"sat_message,omitempty"`
+	// Sello CFDI verificado criptográficamente (cadena original +
+	// certificado) y revisión 69-B/EFOS del emisor. sin_verificar nunca
+	// equivale a válido/limpio.
+	CFDISealStatus  string     `json:"cfdi_seal_status,omitempty"`
+	CFDISealMessage string     `json:"cfdi_seal_message,omitempty"`
+	EFOSStatus      string     `json:"efos_status,omitempty"`
+	EFOSMessage     string     `json:"efos_message,omitempty"`
+	EFOSCheckedAt   *time.Time `json:"efos_checked_at,omitempty"`
+	// Asignación de conciliación (no persistidos en documents): cuánto
+	// del total ya se asignó a movimientos y cuánto falta.
+	MatchedCents   int64 `json:"matched_cents"`
+	RemainingCents int64 `json:"remaining_cents"`
 	// Cadena de custodia (expense-reconciler)
 	Origin                string     `json:"origin"` // foto|pdf|cfdi|manual
 	SpotCheckRequired     bool       `json:"spot_check_required"`
@@ -207,7 +219,10 @@ func (d *Document) ApplyServerTaxRules() {
 	deductible := d.Deductible != nil && *d.Deductible
 	status := NormalizeCFDIStatus(d.CFDIStatus, d.UUID)
 	cfdiType := strings.ToUpper(strings.TrimSpace(d.CFDIType))
-	if !deductible || status == CFDIStatusCancelado || status == CFDIStatusNoEncontrado || (cfdiType != "" && cfdiType != "I") {
+	if !deductible || status == CFDIStatusCancelado || status == CFDIStatusNoEncontrado || (cfdiType != "" && cfdiType != "I") ||
+		NormalizeSealStatus(d.CFDISealStatus) == SealInvalido ||
+		NormalizeEFOSStatus(d.EFOSStatus) == EFOSDefinitivo ||
+		NormalizeEFOSStatus(d.EFOSStatus) == EFOSPresunto {
 		d.NonCreditableIVACents = d.IVACents
 		return
 	}

@@ -89,6 +89,17 @@ type ApprovalRequest struct {
 	ExpectedTotalCents     *int64 `json:"expected_total_cents"`
 	ExpectedApprovalStatus string `json:"expected_approval_status"`
 }
+
+// BatchApprovalRequest: lote seguro. Solo ids, el total que el
+// administrador vio y el motivo común; elegibilidad y decisión las
+// revalida el servidor fila por fila. Sin campo decision: solo aprueba.
+type BatchApprovalRequest struct {
+	Reason string `json:"reason"`
+	Items  []struct {
+		DocumentID         string `json:"document_id"`
+		ExpectedTotalCents *int64 `json:"expected_total_cents"`
+	} `json:"items"`
+}
 type CompanyRequest struct {
 	Name               string `json:"name"`
 	RFC                string `json:"rfc"`
@@ -108,6 +119,10 @@ type TransactionStatusRequest struct {
 type MatchRequest struct {
 	DocumentIDs       []string `json:"document_ids"`
 	BankTransactionID string   `json:"bank_transaction_id"`
+	// Allocations: monto asignado por comprobante en centavos
+	// (conciliación parcial N-a-1 / 1-a-N). Sin entrada = asignar lo
+	// que falta del comprobante.
+	Allocations map[string]int64 `json:"allocations,omitempty"`
 }
 type AutoMatchRequest struct {
 	BatchID        string `json:"batch_id"`

@@ -1,0 +1,163 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	rec "expense-reconciler-go/internal/domain/reconciliation"
+	"expense-reconciler-go/internal/domain/shared"
+)
+
+// Catálogos de onboarding y lista 69-B (migración 000019). Todo va por
+// tenant del JWT; otra empresa se ve como no encontrada.
+
+func (r ReconciliationRepo) ListCatalogItems(ctx context.Context, tenantID, kind string, onlyActive bool) ([]rec.CatalogItem, error) {
+	q := `SELECT id,tenant_id,kind,code,name,rfc,active,created_at,updated_at
+		FROM catalog_items WHERE tenant_id=$1`
+	args := []any{tenantID}
+	if kind != "" {
+		args = append(args, kind)
+		q += ` AND kind=$2`
+	}
+	if onlyActive {
+		q += ` AND active`
+	}
+	q += ` ORDER BY kind, lower(code) LIMIT 5000`
+	rows, err := r.Pool.Query(ctx, q, args...)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer rows.Close()
+	out := []rec.CatalogItem{}
+	for rows.Next() {
+		var it rec.CatalogItem
+		if err := rows.Scan(&it.ID, &it.TenantID, &it.Kind, &it.Code, &it.Name, &it.RFC, &it.Active, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			return nil, mapErr(err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// UpsertCatalogItems: reimportar el mismo CSV actualiza nombre/estado y
+// no duplica (clave natural empresa+tipo+código). Idempotente.
+func (r ReconciliationRepo) UpsertCatalogItems(ctx context.Context, tenantID, actorID string, items []rec.CatalogItem) (int, int, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback(ctx)
+	created, updated := 0, 0
+	var actor any
+	if actorID != "" {
+		actor = actorID
+	}
+	for _, it := range items {
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_items
+			WHERE tenant_id=$1 AND kind=$2 AND lower(code)=lower($3))`,
+			tenantID, it.Kind, it.Code).Scan(&exists); err != nil {
+			return 0, 0, mapErr(err)
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO catalog_items(id,tenant_id,kind,code,name,rfc,active,created_by)
+			VALUES($1,$2,$3,$4,$5,$6,true,$7)
+			ON CONFLICT (tenant_id, kind, lower(code))
+			DO UPDATE SET name=EXCLUDED.name, rfc=EXCLUDED.rfc, active=true, updated_at=now()`,
+			it.ID, tenantID, it.Kind, it.Code, it.Name, it.RFC, actor); err != nil {
+			return 0, 0, mapErr(err)
+		}
+		if exists {
+			updated++
+		} else {
+			created++
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, mapErr(err)
+	}
+	return created, updated, nil
+}
+
+func (r ReconciliationRepo) UpdateCatalogItem(ctx context.Context, tenantID string, item *rec.CatalogItem) error {
+	ct, err := r.Pool.Exec(ctx, `UPDATE catalog_items
+		SET code=$3, name=$4, rfc=$5, active=$6, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND kind=$7`,
+		tenantID, item.ID, item.Code, item.Name, item.RFC, item.Active, item.Kind)
+	if err != nil {
+		return mapErr(err)
+	}
+	if ct.RowsAffected() == 0 {
+		return shared.ErrNotFound
+	}
+	return nil
+}
+
+// ReplaceEFOSList reemplaza la lista completa en una transacción: nunca
+// queda una lista a medias ni vacía si la importación falla.
+func (r ReconciliationRepo) ReplaceEFOSList(ctx context.Context, tenantID, actorID, sourceName, sourceSHA string, entries map[string]string) error {
+	if len(entries) == 0 {
+		return shared.Validation("la lista 69-B viene vacía; se conserva la anterior")
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM efos_entries WHERE tenant_id=$1`, tenantID); err != nil {
+		return mapErr(err)
+	}
+	for rfc, situacion := range entries {
+		if _, err := tx.Exec(ctx, `INSERT INTO efos_entries(tenant_id,rfc,situacion) VALUES($1,$2,$3)`,
+			tenantID, rfc, situacion); err != nil {
+			return mapErr(err)
+		}
+	}
+	var actor any
+	if actorID != "" {
+		actor = actorID
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO efos_list_meta(tenant_id,source_name,source_sha256,entries_count,imported_by,imported_at)
+		VALUES($1,$2,$3,$4,$5,now())
+		ON CONFLICT (tenant_id) DO UPDATE SET source_name=EXCLUDED.source_name,
+			source_sha256=EXCLUDED.source_sha256, entries_count=EXCLUDED.entries_count,
+			imported_by=EXCLUDED.imported_by, imported_at=now()`,
+		tenantID, sourceName, sourceSHA, len(entries), actor); err != nil {
+		return mapErr(err)
+	}
+	return tx.Commit(ctx)
+}
+
+func (r ReconciliationRepo) EFOSMeta(ctx context.Context, tenantID string) (string, string, int, *time.Time, error) {
+	var name, sha string
+	var count int
+	var importedAt time.Time
+	err := r.Pool.QueryRow(ctx, `SELECT source_name,source_sha256,entries_count,imported_at
+		FROM efos_list_meta WHERE tenant_id=$1`, tenantID).Scan(&name, &sha, &count, &importedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", 0, nil, nil
+	}
+	if err != nil {
+		return "", "", 0, nil, mapErr(err)
+	}
+	return name, sha, count, &importedAt, nil
+}
+
+func (r ReconciliationRepo) EFOSLookup(ctx context.Context, tenantID, rfc string) (string, *time.Time, int, error) {
+	_, _, count, importedAt, err := r.EFOSMeta(ctx, tenantID)
+	if err != nil || importedAt == nil {
+		return "", importedAt, count, err
+	}
+	var situacion string
+	err = r.Pool.QueryRow(ctx, `SELECT situacion FROM efos_entries WHERE tenant_id=$1 AND rfc=$2`,
+		tenantID, rfc).Scan(&situacion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", importedAt, count, nil
+	}
+	if err != nil {
+		return "", importedAt, count, mapErr(err)
+	}
+	return situacion, importedAt, count, nil
+}

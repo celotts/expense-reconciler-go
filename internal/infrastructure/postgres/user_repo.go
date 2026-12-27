@@ -95,9 +95,33 @@ func (r UserRepo) UpdateMFA(ctx context.Context, userID, secretEnc string, enabl
 	return err
 }
 
-func (r UserRepo) SetMFALastCounter(ctx context.Context, userID string, counter int64) error {
-	_, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_last_counter=$2 WHERE id=$1 AND mfa_last_counter<$2`, userID, counter)
-	return err
+// SetMFALastCounter consume el código TOTP de forma atómica: la UPDATE
+// solo avanza el contador si el presentado es mayor que el último
+// aceptado, y devuelve true únicamente si tocó 1 fila. El mismo código
+// presentado dos veces a la vez se acepta una sola vez; quien llama no
+// debe dar por bueno el MFA si devuelve false.
+func (r UserRepo) SetMFALastCounter(ctx context.Context, userID string, counter int64) (bool, error) {
+	ct, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_last_counter=$2 WHERE id=$1 AND COALESCE(mfa_last_counter,0)<$2`, userID, counter)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return ct.RowsAffected() == 1, nil
+}
+
+// ConsumeMFARecoveryCode gasta un código de recuperación en una sola
+// UPDATE atómica: exige MFA activo y que el hash siga en la lista, y lo
+// quita de la lista guardada sin leerla ni reescribirla desde memoria.
+// Devuelve true únicamente si tocó 1 fila: el mismo código en carrera se
+// acepta una vez, y gastar otro código no resucita el ya consumido.
+func (r UserRepo) ConsumeMFARecoveryCode(ctx context.Context, userID, recoveryHash string) (bool, error) {
+	if recoveryHash == "" {
+		return false, nil
+	}
+	ct, err := r.Pool.Exec(ctx, `UPDATE users SET mfa_recovery_hashes=array_to_string(array_remove(string_to_array(COALESCE(mfa_recovery_hashes,''),','),$2),',') WHERE id=$1 AND COALESCE(mfa_enabled,false)=true AND $2=ANY(string_to_array(COALESCE(mfa_recovery_hashes,''),','))`, userID, recoveryHash)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return ct.RowsAffected() == 1, nil
 }
 
 // UpdateUserName: Mi perfil, solo el nombre, acotado a la empresa del token.

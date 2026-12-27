@@ -74,7 +74,10 @@ func (c Client) Verify(ctx context.Context, uuid, issuerRFC, receiverRFC string,
 	clone := *hc
 	prevRedirect := clone.CheckRedirect
 	clone.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if len(via) >= 3 || r.URL.Scheme != "https" && r.URL.Hostname() != "localhost" && r.URL.Hostname() != "127.0.0.1" {
+		// Mismo host exacto (con puerto) y mismo esquema que el endpoint
+		// consultado: ni otro dominio/puerto ni bajar de https a http,
+		// aunque el destino también sea https o localhost.
+		if len(via) >= 3 || !strings.EqualFold(r.URL.Host, u.Host) || r.URL.Scheme != u.Scheme || r.URL.User != nil {
 			return fmt.Errorf("redirección SAT no permitida")
 		}
 		if prevRedirect != nil {
@@ -108,13 +111,19 @@ func (c Client) Verify(ctx context.Context, uuid, issuerRFC, receiverRFC string,
 }
 
 // parseConsulta lee Estado/CodigoEstatus como XML (no por subcadena: un
-// texto que mencione "vigente" en otro nodo no debe validar nada).
+// texto que mencione "vigente" en otro nodo no debe validar nada). Si
+// Estado o CodigoEstatus aparecen más de una vez se rechaza la respuesta
+// entera: el último valor no debe tapar al primero (p. ej. un segundo
+// <Estado>Vigente</Estado> tras un Cancelado), ni siquiera si repiten el
+// mismo texto o el primero viene vacío.
 func parseConsulta(data []byte) (estado, codigo string, ok bool) {
 	if bytes.Contains(bytes.ToUpper(data), []byte("<!DOCTYPE")) {
 		return "", "", false
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
+	seen := map[string]bool{}
 	var cur string
+	depth, curDepth := 0, -1
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -125,21 +134,32 @@ func parseConsulta(data []byte) (estado, codigo string, ok bool) {
 		}
 		switch t := tok.(type) {
 		case xml.StartElement:
-			cur = t.Name.Local
+			depth++
+			if t.Name.Local == "Estado" || t.Name.Local == "CodigoEstatus" {
+				if seen[t.Name.Local] {
+					return "", "", false
+				}
+				seen[t.Name.Local] = true
+				cur, curDepth = t.Name.Local, depth
+			}
 		case xml.CharData:
-			v := strings.TrimSpace(string(t))
-			if v == "" {
+			if cur == "" || depth != curDepth {
 				continue
 			}
-			switch cur {
-			case "Estado":
-				estado = v
-			case "CodigoEstatus":
-				codigo = v
+			// El texto puede llegar en varios tokens (entidades/CDATA):
+			// se acumula, no se sobrescribe.
+			if cur == "Estado" {
+				estado += string(t)
+			} else {
+				codigo += string(t)
 			}
 		case xml.EndElement:
-			cur = ""
+			if cur != "" && depth == curDepth && t.Name.Local == cur {
+				cur, curDepth = "", -1
+			}
+			depth--
 		}
 	}
+	estado, codigo = strings.TrimSpace(estado), strings.TrimSpace(codigo)
 	return estado, codigo, estado != "" || codigo != ""
 }

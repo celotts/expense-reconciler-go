@@ -11,21 +11,29 @@ import (
 )
 
 type Config struct {
-	Port              string
-	DatabaseURL       string
-	JWTSecret         string
-	FileStorageDir    string
-	SeedDemo          bool
-	OllamaURL         string
-	OllamaModel       string
-	AccessTTL         time.Duration
-	RefreshTTL        time.Duration
-	IdleTimeout       time.Duration
-	AbsoluteTTL       time.Duration
-	MaxFailedLogin    int
-	Lockout           time.Duration
-	SATEnabled        bool
-	SATURL            string
+	Port           string
+	DatabaseURL    string
+	JWTSecret      string
+	FileStorageDir string
+	SeedDemo       bool
+	OllamaURL      string
+	OllamaModel    string
+	AccessTTL      time.Duration
+	RefreshTTL     time.Duration
+	IdleTimeout    time.Duration
+	AbsoluteTTL    time.Duration
+	MaxFailedLogin int
+	Lockout        time.Duration
+	SATEnabled     bool
+	SATURL         string
+	// 69-B/EFOS: sin URL por defecto (no se inventa la fuente). El
+	// administrador importa el archivo oficial que descargó, o el
+	// operador configura EFOS_69B_SOURCE_URL con la fuente oficial que
+	// él verificó y el admin la refresca desde pantalla. Sin lista
+	// vigente ningún emisor se marca limpio (fail-closed).
+	EFOSSourceURL     string
+	EFOSRequired      bool
+	EFOSMaxAgeDays    int
 	MFARequiredRoles  string
 	TLSCertFile       string
 	TLSKeyFile        string
@@ -60,12 +68,15 @@ func Load() Config {
 		Lockout:          time.Duration(envInt("LOGIN_LOCKOUT_MINUTES", 15, 24*60)) * time.Minute,
 		SATEnabled:       strings.EqualFold(env("SAT_VALIDATION_ENABLED", "false"), "true"),
 		SATURL:           env("SAT_VALIDATION_URL", "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"),
+		EFOSSourceURL:    env("EFOS_69B_SOURCE_URL", ""),
+		EFOSRequired:     strings.EqualFold(env("EFOS_69B_REQUIRED", "false"), "true"),
+		EFOSMaxAgeDays:   envInt("EFOS_69B_MAX_AGE_DAYS", 35, 365),
 		MFARequiredRoles: env("MFA_REQUIRED_ROLES", ""),
 		TLSCertFile:      env("TLS_CERT_FILE", ""), TLSKeyFile: env("TLS_KEY_FILE", ""),
-		ForceHTTPS:        strings.EqualFold(env("FORCE_HTTPS", "false"), "true"),
-		BackupExternalDir: env("BACKUP_EXTERNAL_DIR", ""),
-		TrustProxy:        strings.EqualFold(env("TRUST_PROXY", "false"), "true"),
-		AppEnv:            strings.ToLower(strings.TrimSpace(env("APP_ENV", ""))),
+		ForceHTTPS:          strings.EqualFold(env("FORCE_HTTPS", "false"), "true"),
+		BackupExternalDir:   env("BACKUP_EXTERNAL_DIR", ""),
+		TrustProxy:          strings.EqualFold(env("TRUST_PROXY", "false"), "true"),
+		AppEnv:              strings.ToLower(strings.TrimSpace(env("APP_ENV", ""))),
 		AllowPublicRegister: envBoolDefault("ALLOW_PUBLIC_REGISTER", strings.EqualFold(env("APP_ENV", ""), "local")),
 	}
 	return c
@@ -146,6 +157,18 @@ func (c Config) Validate() error {
 		}
 		if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
 			return fmt.Errorf("SAT_VALIDATION_URL debe ser https (solo se permite http en localhost para pruebas)")
+		}
+	}
+	if c.EFOSSourceURL != "" {
+		u, err := parseOutboundURL(c.EFOSSourceURL)
+		if err != nil {
+			return fmt.Errorf("EFOS_69B_SOURCE_URL no es una URL válida sin usuario ni fragmento")
+		}
+		if isMetadataHost(u.Hostname()) || isPrivateIPLiteral(u.Hostname()) {
+			return fmt.Errorf("EFOS_69B_SOURCE_URL apunta a una dirección interna o de metadata; debe ser la fuente oficial pública que verificaste")
+		}
+		if u.Scheme != "https" && !isLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("EFOS_69B_SOURCE_URL debe ser https (solo se permite http en localhost para pruebas)")
 		}
 	}
 	if c.OllamaURL != "" && !strings.EqualFold(c.OllamaURL, "off") {
@@ -232,6 +255,7 @@ func env(k, d string) string {
 	}
 	return d
 }
+
 // envInt con tope: un valor absurdo en .env no desborda time.Duration
 // ni deja sesiones/bloqueos casi permanentes; se acota al máximo seguro.
 func envInt(k string, d, max int) int {

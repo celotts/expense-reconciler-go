@@ -155,7 +155,13 @@ contenido, uno que requiere revisión y movimientos sin conciliar.
 CRUD `/api/funding-sources`, `/api/batches` (+ `close`/`reopen`/
 `complementary`), `/api/documents` (+ `manual`, `upload`, `{id}/original`),
 `/api/transactions` (+ `import`), `/api/matches` (+ `suggestions`, `auto`),
-`/api/users`, `/api/audit`, `GET /api/export?format=csv|xlsx&type=reconciliation|pending|differences|accounting`,
+`/api/users`, `/api/audit`, `GET /api/export?format=csv|xlsx&type=reconciliation|pending|differences|accounting|periodo|manifiesto`,
+`GET /api/pilot/{package,diagnostics,checklist}` (solo admin/contador: ZIP de salida completa con originales y manifiesto SHA-256, diagnóstico sin secretos y checklist del piloto; ver `docs/piloto-salida-y-soporte.md`),
+`GET /api/operation/checklist` (onboarding con estado real, todos los roles),
+`GET /api/operation/summary` (resumen/recordatorios admin+contador; contador
+prepara, no decide), `POST /api/approvals/batch-approve` (lote seguro solo
+admin: máx. 20 gastos por aprobar puros, fail-closed; ver
+`docs/operacion-sin-friccion.md`),
 `POST /api/documents/{id}/approval`, `GET /api/batches/{id}/bank-reconciliation`,
 `GET /health`.
 

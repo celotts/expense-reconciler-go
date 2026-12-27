@@ -22,7 +22,7 @@ SELECT f.id, f.name, f.type, f.bank, f.last4, f.responsible_name, f.fixed_fund_c
     WHERE t.tenant_id=$1 AND t.batch_id=b.id AND t.amount_cents<0 AND t.status<>'ignorado'),0),
   COALESCE((SELECT sum(t.amount_cents) FROM bank_transactions t
     WHERE t.tenant_id=$1 AND t.batch_id=b.id AND t.amount_cents>0 AND t.status<>'ignorado'),0),
-  COALESCE((SELECT sum(d.total_cents) FROM matches m JOIN documents d ON d.id=m.document_id
+  COALESCE((SELECT sum(m.allocated_cents) FROM matches m JOIN documents d ON d.id=m.document_id
     WHERE m.tenant_id=$1 AND d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND `+counts+`),0),
   COALESCE((SELECT sum(d.total_cents) FROM documents d
     WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND `+counts+`),0),
@@ -30,9 +30,8 @@ SELECT f.id, f.name, f.type, f.bank, f.last4, f.responsible_name, f.fixed_fund_c
     WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND NOT (`+counts+`)),0),
   (SELECT count(*) FROM documents d
     WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND NOT (`+counts+`)),
-  COALESCE((SELECT sum(d.total_cents) FROM documents d
-    WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND d.status='validado' AND `+counts+`
-      AND NOT EXISTS (SELECT 1 FROM matches m WHERE m.document_id=d.id AND m.tenant_id=$1)),0),
+  COALESCE((SELECT sum(d.total_cents - COALESCE((SELECT sum(m.allocated_cents) FROM matches m WHERE m.document_id=d.id AND m.tenant_id=$1),0)) FROM documents d
+    WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND d.status='validado' AND `+counts+`),0),
   COALESCE((SELECT sum(d.total_cents) FROM documents d
     WHERE d.tenant_id=$1 AND EXISTS (SELECT 1 FROM batches db WHERE db.id=d.batch_id AND db.tenant_id=$1 AND db.period_year=$2 AND db.period_month=$3 AND COALESCE(d.funding_source_id,db.funding_source_id)=f.id) AND d.approval_status='aprobado' AND `+counts+`),0),
   COALESCE((SELECT sum(d.total_cents) FROM documents d

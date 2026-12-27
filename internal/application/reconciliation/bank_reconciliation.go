@@ -85,10 +85,12 @@ func ComputeBankReconciliation(b *rec.Batch, f *rec.FundingSource, docs []rec.Do
 			continue
 		}
 		out.DocumentsTotalCents += d.TotalCents
+		// Asignación parcial: lo conciliado es lo asignado, no el total
+		// completo ni cero mientras falta asignar el resto.
+		out.MatchedTotalCents += d.MatchedCents
 		if d.Status == "conciliado" {
-			out.MatchedTotalCents += d.TotalCents
 			out.ComprobadoCents += d.TotalCents
-		} else { // validado: comprobado, aún sin cargo
+		} else { // validado: comprobado, aún sin cargo completo
 			out.ComprobadoCents += d.TotalCents
 			out.TransitDocuments = append(out.TransitDocuments, d)
 		}

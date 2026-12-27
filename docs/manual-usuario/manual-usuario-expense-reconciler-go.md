@@ -511,3 +511,43 @@ Reglas que no se negocian
 
 Manual de usuario · Errores frecuentes                                                                              16
 
+Piloto y salida (solo administrador y contador)
+    En el menú Piloto y salida está el checklist del piloto calculado con
+    tus datos, el paquete de salida completo (ZIP) y el diagnóstico seguro
+    para soporte. El paquete trae los originales intactos verificados por
+    huella SHA-256, los datos en CSV y Excel, el manifiesto con cada
+    excluido y su motivo, y la auditoría reciente. También puedes bajar el
+    paquete de un solo lote desde Lotes, en el detalle del lote.
+
+    Salida fácil: el paquete es tuyo. Con los CSV/Excel y los originales
+    puedes seguir en tu sistema contable o con otro proveedor sin pedir
+    los datos. No trae contraseñas ni secretos y no sustituye el respaldo
+    completo de base de datos + originales.
+
+    Si algo falla, manda a soporte el diagnóstico seguro y la captura de
+    la pantalla exacta. Nunca mandes tu archivo de configuración ni
+    contraseñas: el diagnóstico no los necesita.
+
+Puesta en marcha, resumen y lote seguro
+    En el Panel está «Puesta en marcha y operación»: avance calculado con
+    tus datos reales (empresa, equipo, fuentes, lote, comprobantes,
+    movimientos, conciliación, aprobaciones y cierre), con la siguiente
+    acción y el responsable de cada paso. Si solo hay un administrador,
+    avisa en atención: conviene un segundo para que nadie apruebe lo suyo.
+    Ahí mismo están los límites claros del producto.
+
+    Administrador y contador ven además «Resumen de operación y
+    recordatorios»: cuántas decisiones esperan al administrador, de qué
+    tipo, cuánto llevan esperando y qué puede preparar el contador. El
+    contador prepara, concilia, cierra y exporta, pero no decide: solo el
+    administrador aprueba o rechaza, con motivo y auditoría. Los
+    recordatorios son solo en la app al entrar; no llega correo ni
+    WhatsApp automático.
+
+    En Aprobaciones pendientes la cola viene en orden de prioridad:
+    bloqueos (sin fondos, reverso, no duplicado) y lo más viejo primero.
+    El lote seguro permite aprobar hasta 20 gastos por aprobar puros y
+    ajenos de una vez, con motivo común; cada uno se revalida igual que
+    si lo aprobaras solo, y si uno no es elegible no se aprueba ninguno.
+    Extemporáneos, sin fondos, no duplicado y reversos se deciden uno
+    por uno, viendo el comprobante.

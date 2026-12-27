@@ -15,7 +15,7 @@ import (
 // CFDI fabricado/incompleto: entra a revisión, nunca deducible.
 func TestParseCFDIFabricadoSinSelloNiTipoQuedaEnRevision(t *testing.T) {
 	xml := strings.Replace(sampleCFDI, ` TipoDeComprobante="I"`, "", 1)
-	xml = strings.Replace(xml, `Sello="`+strings.Repeat("A", 80)+`"`, `Sello="x"`, 1)
+	xml = replaceCFDIAttr(xml, "Sello", "x")
 	e, err := appreconciliation.ParseCFDI([]byte(xml))
 	if err != nil {
 		t.Fatal(err)

@@ -65,6 +65,9 @@ type Repository interface {
 	GetMatch(ctx context.Context, tenantID, id string) (*Match, error)
 	DeleteMatch(ctx context.Context, tenantID, id string) (*Match, error)
 	// CreateMatches is transactional with row locks; kind/score/explanation per document id.
+	// Asigna lo que falta de cada comprobante. La asignación parcial
+	// (allocated_cents por comprobante) va por la interfaz opcional
+	// CreateMatchesAllocated del servicio de conciliación.
 	CreateMatches(ctx context.Context, tenantID, actorID, txnID string, docIDs []string, kind string, scores map[string]int, explanations map[string]string) ([]Match, error)
 	UnmatchedDocuments(ctx context.Context, tenantID, batchID string) ([]Document, error)
 	UnmatchedTransactions(ctx context.Context, tenantID, batchID string) ([]BankTransaction, error)

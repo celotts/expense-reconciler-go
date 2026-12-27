@@ -84,15 +84,15 @@ restore: .env
 limpiar-tickets: .env
 	@grep -Eqi '^APP_ENV=(local|test)[[:space:]]*$$' .env || (echo "ABORTA: limpiar-tickets solo con APP_ENV=local o test en .env (nunca contra cliente/producción)." && exit 1)
 	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE duplicate_reviews, period_adjustments, document_findings, matches, bank_transactions, bank_statements, documents;"
-	@echo "Tickets limpios. Conservé empresa, usuarios, fuentes, lotes, periodos y saldos."
+	@echo "Tickets limpios. Conservé empresa, usuarios, fuentes, lotes, periodos, saldos, catálogos y lista 69-B."
 
 # Solo desarrollo: deja la operación vacía para repetir el ejercicio.
 # Incluye las tablas hijas de 000010/000011/000012 (sin ellas el TRUNCATE
 # fallaba por FK). Conserva empresa, usuarios y contraseñas.
 limpiar-datos: .env
 	@grep -Eqi '^APP_ENV=(local|test)[[:space:]]*$$' .env || (echo "ABORTA: limpiar-datos solo con APP_ENV=local o test en .env (nunca contra cliente/producción)." && exit 1)
-	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE duplicate_reviews, period_adjustments, document_findings, matches, bank_transactions, bank_statements, documents, period_balances, annual_closes, accounting_periods, batches, funding_sources;"
-	@echo "Datos operativos limpios. Conservé empresa, usuarios y contraseñas."
+	$(COMPOSE) exec -T postgres psql -U $${POSTGRES_USER:-expense} -d $${POSTGRES_DB:-expense} -c "TRUNCATE duplicate_reviews, period_adjustments, document_findings, matches, bank_transactions, bank_statements, documents, period_balances, annual_closes, accounting_periods, batches, funding_sources, catalog_items, efos_entries, efos_list_meta;"
+	@echo "Datos operativos limpios (incluye catálogos y lista 69-B). Conservé empresa, usuarios y contraseñas."
 
 # Demo reiniciable: borra y resiembra SOLO la empresa demo (guardas en el
 # script y el SQL). Exige SEED_DEMO=true; nunca con datos reales.

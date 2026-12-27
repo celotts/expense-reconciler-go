@@ -36,6 +36,15 @@ type PendingApproval struct {
 	// CanDecide lo fija el backend para el administrador que consulta:
 	// false si él mismo lo creó/solicitó (nadie aprueba lo suyo).
 	CanDecide bool `json:"can_decide"`
+	// Prioridad de lectura de la cola (alta|media|baja) y su motivo en
+	// español; no cambia quién decide. AgeDays = días esperando.
+	Priority       string `json:"priority"`
+	PriorityReason string `json:"priority_reason"`
+	AgeDays        int    `json:"age_days"`
+	// BatchEligible: solo gasto_pendiente puro ajeno entra en lote
+	// seguro; BatchBlockReason explica el no en español.
+	BatchEligible    bool   `json:"batch_eligible"`
+	BatchBlockReason string `json:"batch_block_reason,omitempty"`
 }
 
 func ApprovalCategoryLabel(category string) string {

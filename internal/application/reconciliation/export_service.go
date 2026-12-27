@@ -9,6 +9,7 @@ import (
 	"html"
 	"regexp"
 	"strings"
+	"unicode"
 
 	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
@@ -30,33 +31,95 @@ type transactionExportLister interface {
 	ListTransactionsForExport(ctx context.Context, tenantID, batchID, status string) ([]rec.BankTransaction, error)
 }
 
+// Defensa en profundidad: el repositorio ya filtra por empresa y lote,
+// pero la exportación nunca confía en eso. Si una fuente devolviera un
+// registro de otra empresa (o de otro lote cuando se pidió uno), aquí se
+// descarta antes de que llegue a CSV/XLSX/manifiesto/paquete del piloto.
+// Solo se descarta el tenant/lote distinto y no vacío: en producción el
+// repositorio siempre los puebla, y un registro ajeno trae el suyo.
+// La completitud se juzga sobre lo recibido sin filtrar: el tope de la
+// lista normal pudo truncar aunque luego se descarten ajenos.
 func (s ExportService) documentsForExport(ctx context.Context, tenantID, batchID string) ([]rec.Document, bool, error) {
+	var docs []rec.Document
+	var complete bool
+	var err error
 	if l, ok := s.Repo.(documentExportLister); ok {
-		docs, err := l.ListDocumentsForExport(ctx, tenantID, batchID)
-		return docs, err == nil, err
+		docs, err = l.ListDocumentsForExport(ctx, tenantID, batchID)
+		complete = err == nil
+	} else {
+		docs, err = s.Repo.ListDocuments(ctx, tenantID, batchID, "", "")
+		// ListDocuments topa en 1000: por debajo del tope no hubo truncamiento;
+		// exactamente en el tope no se puede saber y se marca incompleto.
+		complete = err == nil && len(docs) < 1000
 	}
-	docs, err := s.Repo.ListDocuments(ctx, tenantID, batchID, "", "")
-	// ListDocuments topa en 1000: por debajo del tope no hubo truncamiento;
-	// exactamente en el tope no se puede saber y se marca incompleto.
-	return docs, err == nil && len(docs) < 1000, err
+	if err != nil {
+		return nil, false, err
+	}
+	kept := make([]rec.Document, 0, len(docs))
+	for _, d := range docs {
+		if d.TenantID != "" && d.TenantID != tenantID {
+			continue
+		}
+		if batchID != "" && d.BatchID != "" && d.BatchID != batchID {
+			continue
+		}
+		kept = append(kept, d)
+	}
+	return kept, complete, nil
 }
 
 func (s ExportService) matchesForExport(ctx context.Context, tenantID, batchID string) ([]rec.Match, bool, error) {
+	var matches []rec.Match
+	var complete bool
+	var err error
 	if l, ok := s.Repo.(matchExportLister); ok {
-		matches, err := l.ListMatchesForExport(ctx, tenantID, batchID)
-		return matches, err == nil, err
+		matches, err = l.ListMatchesForExport(ctx, tenantID, batchID)
+		complete = err == nil
+	} else {
+		matches, err = s.Repo.ListMatches(ctx, tenantID, batchID)
+		complete = err == nil && len(matches) < 2000
 	}
-	matches, err := s.Repo.ListMatches(ctx, tenantID, batchID)
-	return matches, err == nil && len(matches) < 2000, err
+	if err != nil {
+		return nil, false, err
+	}
+	kept := make([]rec.Match, 0, len(matches))
+	for _, m := range matches {
+		if m.TenantID != "" && m.TenantID != tenantID {
+			continue
+		}
+		if batchID != "" && m.BatchID != "" && m.BatchID != batchID {
+			continue
+		}
+		kept = append(kept, m)
+	}
+	return kept, complete, nil
 }
 
 func (s ExportService) transactionsForExport(ctx context.Context, tenantID, batchID, status string) ([]rec.BankTransaction, bool, error) {
+	var txns []rec.BankTransaction
+	var complete bool
+	var err error
 	if l, ok := s.Repo.(transactionExportLister); ok {
-		txns, err := l.ListTransactionsForExport(ctx, tenantID, batchID, status)
-		return txns, err == nil, err
+		txns, err = l.ListTransactionsForExport(ctx, tenantID, batchID, status)
+		complete = err == nil
+	} else {
+		txns, err = s.Repo.ListTransactions(ctx, tenantID, batchID, status)
+		complete = err == nil && len(txns) < 2000
 	}
-	txns, err := s.Repo.ListTransactions(ctx, tenantID, batchID, status)
-	return txns, err == nil && len(txns) < 2000, err
+	if err != nil {
+		return nil, false, err
+	}
+	kept := make([]rec.BankTransaction, 0, len(txns))
+	for _, t := range txns {
+		if t.TenantID != "" && t.TenantID != tenantID {
+			continue
+		}
+		if batchID != "" && t.BatchID != "" && t.BatchID != batchID {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return kept, complete, nil
 }
 
 // serverDoc devuelve copia con IVA/IEPS separados e IVA acreditable
@@ -150,12 +213,13 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		if err != nil {
 			return "", nil, err
 		}
-		rows := [][]string{{"Lote", "Comprobante", "Emisor", "Folio", "UUID", "Fecha comprobante", "Total comprobante", "Movimiento banco", "Fecha banco", "Monto banco", "Tipo", "Puntaje", "Explicación", "Cuenta contable", "Centro de costo", "Categoría", "Deducible", "IVA", "IEPS", "IVA acreditable", "IVA por acreditar", "IVA no acreditable", "Retención ISR", "Retención IVA", "Método pago", "Estado CFDI", "Falta complemento", "Responsable", "Aprobación"}}
+		rows := [][]string{{"Lote", "Comprobante", "Emisor", "Folio", "UUID", "Fecha comprobante", "Asignado a este movimiento", "Total comprobante", "Movimiento banco", "Fecha banco", "Monto banco", "Tipo", "Puntaje", "Explicación", "Cuenta contable", "Centro de costo", "Categoría", "Deducible", "IVA", "IEPS", "IVA acreditable", "IVA por acreditar", "IVA no acreditable", "Retención ISR", "Retención IVA", "Método pago", "Estado CFDI", "Falta complemento", "Responsable", "Aprobación"}}
 		batches := map[string]string{}
+		seenIncluded := map[string]bool{}
 		var included, excluded []rec.Document
 		for _, m := range matches {
 			doc, docErr := s.Repo.GetDocument(ctx, tenantID, m.DocumentID)
-			if docErr != nil || doc == nil {
+			if docErr != nil || doc == nil || (doc.TenantID != "" && doc.TenantID != tenantID) {
 				excluded = append(excluded, rec.Document{ID: m.DocumentID, TotalCents: m.DocumentTotalCents, Status: "no_leido"})
 				continue
 			}
@@ -167,7 +231,7 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 			txn, _ := s.Repo.GetTransaction(ctx, tenantID, m.BankTransactionID)
 			folio, ok := batches[m.BatchID]
 			if !ok {
-				if b, err := s.Repo.GetBatch(ctx, tenantID, m.BatchID); err == nil {
+				if b, err := s.Repo.GetBatch(ctx, tenantID, m.BatchID); err == nil && (b.TenantID == "" || b.TenantID == tenantID) {
 					folio = b.Folio
 				}
 				batches[m.BatchID] = folio
@@ -176,19 +240,28 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 			if d.Deductible != nil && *d.Deductible {
 				ded = "sí"
 			}
+			// Asignación parcial: el renglón muestra lo asignado a este
+			// movimiento, no el total repetido por cada asignación.
+			allocated := m.AllocatedCents
+			if allocated <= 0 {
+				allocated = m.DocumentTotalCents
+			}
 			row := []string{folio, m.DocumentID, d.IssuerName, d.Folio, d.UUID, docDate(d),
-				shared.Cents(m.DocumentTotalCents).String(), m.BankDescription, "", "", m.Kind, fmt.Sprint(m.Score), m.Explanation,
+				shared.Cents(allocated).String(), shared.Cents(d.TotalCents).String(), m.BankDescription, "", "", m.Kind, fmt.Sprint(m.Score), m.Explanation,
 				d.AccountingAccount, d.CostCenter, d.Category, ded,
 				shared.Cents(d.IVACents).String(), shared.Cents(d.IEPSCents).String(),
 				shared.Cents(d.CreditableIVACents).String(), shared.Cents(d.PendingCreditableIVACents).String(), shared.Cents(d.NonCreditableIVACents).String(),
 				shared.Cents(d.RetentionISRCents).String(), shared.Cents(d.RetentionIVACents).String(),
 				d.PaymentMethod, d.CFDIStatus, yesNo(d.MissingComplement), d.ResponsibleName, d.ApprovalStatus}
-			if txn != nil {
-				row[8] = txn.TxnDate
-				row[9] = shared.Cents(txn.AmountCents).String()
+			if txn != nil && (txn.TenantID == "" || txn.TenantID == tenantID) {
+				row[9] = txn.TxnDate
+				row[10] = shared.Cents(txn.AmountCents).String()
 			}
 			rows = append(rows, row)
-			included = append(included, d)
+			if !seenIncluded[d.ID] {
+				seenIncluded[d.ID] = true
+				included = append(included, d)
+			}
 		}
 		rows = append(rows, manifestRows("conciliacion", included, excluded, complete, len(matches))...)
 		return "conciliacion", rows, nil
@@ -237,6 +310,9 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		var docsTotal, bankTotal, matchedTotal int64
 		n := 0
 		for _, b := range batches {
+			if b.TenantID != "" && b.TenantID != tenantID {
+				continue // defensa: jamás otra empresa en la exportación
+			}
 			if batchID != "" && b.ID != batchID {
 				continue
 			}
@@ -293,12 +369,20 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		}
 		rows := [][]string{{"Periodo", "Estado periodo", "Cuenta", "Fuente", "Moneda", "Saldo inicial", "Movimientos normales", "Ajustes extemporáneos/reversos", "Saldo final", "Nota"}}
 		balanceRows := 0
+		periodCount := 0
 		for _, p := range periods {
+			if p.TenantID != "" && p.TenantID != tenantID {
+				continue // defensa: jamás otra empresa en la exportación
+			}
+			periodCount++
 			balances, err := s.Repo.ListPeriodBalances(ctx, tenantID, p.ID)
 			if err != nil {
 				return "", nil, err
 			}
 			for _, b := range balances {
+				if b.TenantID != "" && b.TenantID != tenantID {
+					continue
+				}
 				balanceRows++
 				rows = append(rows, []string{rec.PeriodLabel(p.PeriodYear, p.PeriodMonth), p.Status, b.AccountLabel, b.FundingName, b.Currency,
 					shared.Cents(b.OpeningCents).String(), shared.Cents(b.MovementsCents).String(),
@@ -309,13 +393,18 @@ func (s ExportService) Rows(ctx context.Context, tenantID, batchID, typ string) 
 		if err != nil {
 			return "", nil, err // antes se tragaba el error: reversos fuera en silencio
 		}
+		adjCount := 0
 		for _, a := range adjs {
+			if a.TenantID != "" && a.TenantID != tenantID {
+				continue
+			}
+			adjCount++
 			rows = append(rows, []string{rec.PeriodLabel(a.TargetYear, a.TargetMonth), a.Status, "Reverso " + a.Kind,
 				"Origen " + rec.PeriodLabel(a.OriginYear, a.OriginMonth), "MXN", "", "",
 				shared.Cents(a.SignedEffectCents()).String(), "", a.Reason + " | " + a.Effect})
 		}
 		rows = append(rows,
-			[]string{"MANIFIESTO", "cierre-periodo", "Periodos", fmt.Sprint(len(periods)), "Saldos", fmt.Sprint(balanceRows), "Reversos", fmt.Sprint(len(adjs))},
+			[]string{"MANIFIESTO", "cierre-periodo", "Periodos", fmt.Sprint(periodCount), "Saldos", fmt.Sprint(balanceRows), "Reversos", fmt.Sprint(adjCount)},
 			[]string{"COMPLETITUD", "Lectura completa sin truncar de periodos, saldos y reversos."})
 		return "cierre-periodo", rows, nil
 	default:
@@ -339,9 +428,14 @@ func RenderCSV(rows [][]string) []byte {
 }
 
 // csvSafeCell neutraliza inyección de fórmulas en Excel/Sheets: una celda
-// que empieza con = + - @ (y no es un número) se marca como texto.
+// que empieza con = + - @ (y no es un número) se marca como texto. El
+// inicio se busca tras cualquier espacio Unicode (NBSP, U+2000-U+200A,
+// U+3000, saltos, etc.) y BOM U+FEFF: "\u00a0=cmd" o "\ufeff=cmd" no
+// deben pasar como texto inocente que la hoja luego interprete.
 func csvSafeCell(cell string) string {
-	trimmed := strings.TrimLeft(cell, " \t\r")
+	trimmed := strings.TrimLeftFunc(cell, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\ufeff'
+	})
 	if trimmed == "" {
 		return cell
 	}
@@ -350,7 +444,9 @@ func csvSafeCell(cell string) string {
 		return "'" + cell
 	case '-':
 		// "-123.45" es monto válido; "-2+3" o "-cmd" es fórmula.
-		rest := strings.TrimSpace(trimmed[1:])
+		rest := strings.TrimFunc(trimmed[1:], func(r rune) bool {
+			return unicode.IsSpace(r) || r == '\ufeff'
+		})
 		for _, r := range rest {
 			if (r < '0' || r > '9') && r != '.' && r != ',' {
 				return "'" + cell
@@ -363,6 +459,19 @@ func csvSafeCell(cell string) string {
 // moneyCell: solo montos con dos decimales van como número en XLSX. Folios,
 // UUID, cuentas y conteos quedan texto para no perder ceros a la izquierda.
 var moneyCell = regexp.MustCompile(`^-?\d+\.\d{2}$`)
+
+// xmlSafeString quita los caracteres que XML 1.0 prohíbe (controles C0
+// salvo tab/salto/retorno, DEL y U+FFFE/U+FFFF). Un emisor o concepto con
+// \x00/\x01/\x0b hacía que Excel rechazara el .xlsx entero como corrupto;
+// se filtra el carácter, nunca se altera el resto del texto.
+func xmlSafeString(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f || r == 0xfffe || r == 0xffff {
+			return -1
+		}
+		return r
+	}, s)
+}
 
 // RenderXLSX writes a real minimal .xlsx (zip of SpreadsheetML parts).
 // Los montos van como celdas numéricas (sumables en Excel), no como texto.
@@ -385,6 +494,7 @@ func RenderXLSX(sheet string, rows [][]string) ([]byte, error) {
 		}
 		return s
 	}
+	sheet = xmlSafeString(sheet)
 	sheet = strings.Map(func(r rune) rune {
 		if strings.ContainsRune(`[]:*?/\`, r) {
 			return '-'
@@ -403,6 +513,7 @@ func RenderXLSX(sheet string, rows [][]string) ([]byte, error) {
 	for r, row := range rows {
 		fmt.Fprintf(&sheetXML, `<row r="%d">`, r+1)
 		for c, val := range row {
+			val = xmlSafeString(val)
 			if moneyCell.MatchString(val) {
 				fmt.Fprintf(&sheetXML, `<c r="%s%d"><v>%s</v></c>`, colName(c), r+1, val)
 			} else {

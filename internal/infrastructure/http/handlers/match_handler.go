@@ -87,7 +87,13 @@ func (h MatchHandler) Create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	matches, err := h.Service.Manual(r.Context(), middleware.ActorFrom(r.Context()), req.DocumentIDs, req.BankTransactionID)
+	for docID, alloc := range req.Allocations {
+		if !validIDShape(docID) || alloc <= 0 {
+			WriteError(w, shared.Validation("cada monto asignado debe ser mayor a cero y corresponder a un comprobante válido"))
+			return
+		}
+	}
+	matches, err := h.Service.ManualAllocated(r.Context(), middleware.ActorFrom(r.Context()), req.DocumentIDs, req.BankTransactionID, req.Allocations)
 	if err != nil {
 		WriteError(w, err)
 		return

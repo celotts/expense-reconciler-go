@@ -34,9 +34,21 @@ func (r SessionRepo) GetSessionByJTI(ctx context.Context, jti string) (*auth.Ses
 func (r SessionRepo) GetSessionByRefreshHash(ctx context.Context, hash string) (*auth.Session, error) {
 	return scanSession(r.Pool.QueryRow(ctx, `SELECT `+sessionCols+` FROM sessions WHERE refresh_hash=$1`, hash))
 }
-func (r SessionRepo) UpdateSessionTokens(ctx context.Context, id, refreshHash, jti string) error {
-	_, err := r.Pool.Exec(ctx, `UPDATE sessions SET prev_refresh_hash=refresh_hash, refresh_hash=$2, access_jti=$3, last_used_at=now() WHERE id=$1 AND revoked_at IS NULL`, id, refreshHash, jti)
-	return mapErr(err)
+
+// UpdateSessionTokens consume el refresh presentado de forma atómica:
+// la UPDATE exige que refresh_hash siga siendo el viejo, que la sesión no
+// esté revocada ni expirada, y solo devuelve true si tocó exactamente
+// 1 fila. Si otro refresh ya rotó (carrera o reuso), toca 0 y el servicio
+// no debe emitir tokens nuevos.
+func (r SessionRepo) UpdateSessionTokens(ctx context.Context, id, oldRefreshHash, refreshHash, jti string) (bool, error) {
+	if oldRefreshHash == "" {
+		return false, nil
+	}
+	ct, err := r.Pool.Exec(ctx, `UPDATE sessions SET prev_refresh_hash=refresh_hash, refresh_hash=$3, access_jti=$4, last_used_at=now() WHERE id=$1 AND refresh_hash=$2 AND revoked_at IS NULL AND expires_at>now()`, id, oldRefreshHash, refreshHash, jti)
+	if err != nil {
+		return false, mapErr(err)
+	}
+	return ct.RowsAffected() == 1, nil
 }
 func (r SessionRepo) RevokeSession(ctx context.Context, tenantID, userID, id string) error {
 	ct, err := r.Pool.Exec(ctx, `UPDATE sessions SET revoked_at=now() WHERE tenant_id=$1 AND user_id=$2 AND id=$3 AND revoked_at IS NULL`, tenantID, userID, id)

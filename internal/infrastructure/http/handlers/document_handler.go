@@ -640,6 +640,15 @@ func (h DocumentHandler) Preview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ext := strings.ToLower(filepath.Ext(d.FileName))
+	// Solo imagen/PDF entra a la vista previa: XML/SVG/XHTML/texto y
+	// cualquier otro tipo se rechaza 415 antes de ConvertToJPEG; esos
+	// archivos se consultan desde el original intacto, nunca convertidos.
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".heic", ".heif", ".avif", ".tif", ".tiff", ".bmp", ".gif", ".webp", ".pdf":
+	default:
+		WriteJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "la vista previa solo es para imágenes y PDF; este archivo se consulta desde el original"})
+		return
+	}
 	if ext != ".jpg" && ext != ".jpeg" && ext != ".png" {
 		converted, err := ai.ConvertToJPEG(r.Context(), ext, data)
 		if err != nil {
@@ -675,26 +684,34 @@ func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
 	if !Decode(w, r, &req) {
 		return
 	}
+	d, err := h.DecideApproval(r.Context(), middleware.ActorFrom(r.Context()), id, req)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
+}
+
+// DecideApproval es la decisión individual completa (periodo, guardas,
+// servicio y ajuste foto/fondos). La usa el endpoint de siempre y, fila
+// por fila, el lote seguro: el lote no tiene guardas propias más flojas.
+func (h DocumentHandler) DecideApproval(ctx context.Context, actor apprec.Actor, id string, req dto.ApprovalRequest) (*rec.Document, error) {
 	// Lote/periodo cerrado manda antes que motivo y guardas: tampoco se
 	// aprueba/rechaza dentro de un periodo cerrado.
-	current, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id)
+	current, err := h.Service.Repo.GetDocument(ctx, actor.TenantID, id)
 	if err != nil {
-		WriteError(w, err)
-		return
+		return nil, err
 	}
-	if err := h.Service.EnsureBatchOpen(r.Context(), middleware.TenantID(r.Context()), current.BatchID); err != nil {
-		WriteError(w, err)
-		return
+	if err := h.Service.EnsureBatchOpen(ctx, actor.TenantID, current.BatchID); err != nil {
+		return nil, err
 	}
-	before, err := h.approvalGuard(r, id, req)
+	before, err := h.approvalGuard(ctx, actor, id, req)
 	if err != nil {
-		WriteError(w, err)
-		return
+		return nil, err
 	}
-	d, err := h.Service.ApproveDocument(r.Context(), middleware.ActorFrom(r.Context()), id, req.Decision, req.Reason)
+	d, err := h.Service.ApproveDocument(ctx, actor, id, req.Decision, req.Reason)
 	if err != nil {
-		WriteError(w, err)
-		return
+		return nil, err
 	}
 	// Si el único motivo de revisión era la foto por confirmar o los
 	// fondos (ya revalidados al aprobar), el gasto aprobado no queda
@@ -704,24 +721,23 @@ func (h DocumentHandler) Approval(w http.ResponseWriter, r *http.Request) {
 		(isFotoReviewReason(before.ReviewReason) || isFundingReviewReason(before.ReviewReason)) {
 		d.Status = "validado"
 		d.ReviewReason = ""
-		if err := h.Service.Repo.UpdateDocument(r.Context(), d); err == nil {
-			if fresh, ferr := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id); ferr == nil {
+		if err := h.Service.Repo.UpdateDocument(ctx, d); err == nil {
+			if fresh, ferr := h.Service.Repo.GetDocument(ctx, actor.TenantID, id); ferr == nil {
 				d = fresh
 			}
 		}
 	}
-	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), d))
+	return d, nil
 }
 
 // approvalGuard revalida antes de decidir. Si el rol no es administrador
 // no se adelanta nada: el servicio responde el 403 de siempre. Devuelve
 // el comprobante previo (nil si no aplica) para el ajuste posterior.
-func (h DocumentHandler) approvalGuard(r *http.Request, id string, req dto.ApprovalRequest) (*rec.Document, error) {
-	actor := middleware.ActorFrom(r.Context())
+func (h DocumentHandler) approvalGuard(ctx context.Context, actor apprec.Actor, id string, req dto.ApprovalRequest) (*rec.Document, error) {
 	if actor.Role != "" && actor.Role != "admin" {
 		return nil, nil
 	}
-	d, err := h.Service.Repo.GetDocument(r.Context(), middleware.TenantID(r.Context()), id)
+	d, err := h.Service.Repo.GetDocument(ctx, actor.TenantID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -763,7 +779,7 @@ func (h DocumentHandler) approvalGuard(r *http.Request, id string, req dto.Appro
 	// RFC receptor contra el de la empresa (beneficiario fiscal): un CFDI
 	// a nombre de otra empresa no se aprueba como gasto deducible propio.
 	if h.Service.Tenants != nil && (d.Kind == "cfdi" || d.UUID != "") && d.ReceiverRFC != "" {
-		if t, terr := h.Service.Tenants.GetByID(r.Context(), middleware.TenantID(r.Context())); terr == nil && t != nil && t.RFC != "" &&
+		if t, terr := h.Service.Tenants.GetByID(ctx, actor.TenantID); terr == nil && t != nil && t.RFC != "" &&
 			rec.NormalizeRFC(d.ReceiverRFC) != rec.NormalizeRFC(t.RFC) {
 			return nil, shared.Validation(fmt.Sprintf("el RFC receptor del CFDI (%s) no es el de la empresa (%s); no se aprueba hasta corregirlo o pedir refacturación", rec.NormalizeRFC(d.ReceiverRFC), rec.NormalizeRFC(t.RFC)))
 		}

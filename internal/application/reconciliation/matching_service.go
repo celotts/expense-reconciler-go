@@ -15,6 +15,35 @@ type MatchingService struct {
 	Audit AuditFunc
 }
 
+// allocatedMatcher es opcional para no romper fakes de prueba: el repo
+// Postgres lo implementa con allocated_cents por comprobante.
+type allocatedMatcher interface {
+	CreateMatchesAllocated(ctx context.Context, tenantID, actorID, txnID string, docIDs []string, kind string, scores map[string]int, explanations map[string]string, allocations map[string]int64) ([]rec.Match, error)
+}
+
+func (s MatchingService) createMatches(ctx context.Context, tenantID, actorID, txnID string, docIDs []string, kind string, scores map[string]int, explanations map[string]string, allocations map[string]int64) ([]rec.Match, error) {
+	if repo, ok := s.Repo.(allocatedMatcher); ok {
+		return repo.CreateMatchesAllocated(ctx, tenantID, actorID, txnID, docIDs, kind, scores, explanations, allocations)
+	}
+	if len(allocations) > 0 {
+		return nil, shared.Validation("la asignación parcial no está disponible en este repositorio")
+	}
+	return s.Repo.CreateMatches(ctx, tenantID, actorID, txnID, docIDs, kind, scores, explanations)
+}
+
+// docRemaining: lo que falta por asignar del comprobante. Con datos
+// viejos sin matched_cents, falta el total completo.
+func docRemaining(d rec.Document) int64 {
+	remaining := d.TotalCents - d.MatchedCents
+	if d.RemainingCents > 0 && d.RemainingCents < remaining {
+		remaining = d.RemainingCents
+	}
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
 func (s MatchingService) audit(ctx context.Context, a Actor, action, summary string) {
 	if s.Audit != nil {
 		s.Audit(ctx, a.TenantID, a.ID, a.Name, action, summary)
@@ -56,13 +85,23 @@ func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID stri
 			}
 			probe := t
 			probe.AmountCents = -remaining
-			score, exp, ok := rec.ScoreMatch(d, probe, toleranceCents, toleranceDays)
+			docProbe := d
+			docProbe.TotalCents = docRemaining(d)
+			if docProbe.TotalCents <= 0 {
+				continue
+			}
+			score, exp, ok := rec.ScoreMatch(docProbe, probe, toleranceCents, toleranceDays)
 			if !ok {
 				continue
+			}
+			allocated := docProbe.TotalCents
+			if remaining < allocated {
+				allocated = remaining
 			}
 			out = append(out, rec.Suggestion{
 				DocumentID: d.ID, BankTransactionID: t.ID, Score: score, Explanation: exp,
 				DocumentTotalCents: d.TotalCents, BankAmountCents: t.AmountCents,
+				AllocatedCents: allocated, RemainingCents: docProbe.TotalCents,
 			})
 		}
 	}
@@ -169,6 +208,15 @@ func fundingMatchBlockReason(d *rec.Document, batch *rec.Batch) string {
 }
 
 func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, txnID string) ([]rec.Match, error) {
+	return s.ManualAllocated(ctx, a, docIDs, txnID, nil)
+}
+
+// ManualAllocated concilia N comprobantes contra un movimiento con
+// asignación parcial opcional por comprobante (allocated_cents). Sin
+// asignación se asigna lo que falta de cada comprobante. Un comprobante
+// puede repartirse entre varios movimientos y un movimiento entre varios
+// comprobantes; el repo impone los topes en transacción con bloqueos.
+func (s MatchingService) ManualAllocated(ctx context.Context, a Actor, docIDs []string, txnID string, allocations map[string]int64) ([]rec.Match, error) {
 	// Sin repetidos: el mismo comprobante dos veces no suma dos veces.
 	seen := map[string]bool{}
 	unique := make([]string, 0, len(docIDs))
@@ -217,18 +265,41 @@ func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, t
 		if reason := s.currencyBlockReason(ctx, a.TenantID, d); reason != "" {
 			return nil, shared.Validation(reason)
 		}
+		if alloc, ok := allocations[id]; ok {
+			if alloc <= 0 {
+				return nil, shared.Validation("el monto asignado de cada comprobante debe ser mayor a cero")
+			}
+			if remaining := docRemaining(*d); alloc > remaining {
+				return nil, shared.Validation(fmt.Sprintf("el monto asignado (%s) supera lo que falta por conciliar de ese comprobante (%s)", shared.Cents(alloc), shared.Cents(remaining)))
+			}
+		}
 		if score, exp, ok := rec.ScoreMatch(*d, *txn, 1<<62, -1); ok {
 			scores[id] = score
 			explanations[id] = "Conciliación manual. " + exp
 		}
 	}
-	matches, err := s.Repo.CreateMatches(ctx, a.TenantID, a.ID, txnID, docIDs, "manual", scores, explanations)
+	for id := range allocations {
+		found := false
+		for _, docID := range docIDs {
+			if docID == id {
+				found = true
+			}
+		}
+		if !found {
+			return nil, shared.Validation("hay un monto asignado para un comprobante que no elegiste")
+		}
+	}
+	matches, err := s.createMatches(ctx, a.TenantID, a.ID, txnID, docIDs, "manual", scores, explanations, allocations)
 	if err != nil {
 		return nil, err
 	}
 	var total int64
 	for _, m := range matches {
-		total += m.DocumentTotalCents
+		if m.AllocatedCents > 0 {
+			total += m.AllocatedCents
+		} else {
+			total += m.DocumentTotalCents
+		}
 	}
 	s.audit(ctx, a, "conciliacion_manual", fmt.Sprintf("%s concilió %d comprobante(s) por %s contra un movimiento del banco.", a.Name, len(matches), shared.Cents(total)))
 	return matches, nil
@@ -251,10 +322,9 @@ func (s MatchingService) Auto(ctx context.Context, a Actor, batchID string, tole
 		return nil, err
 	}
 	usedDoc := map[string]bool{}
-	usedTxn := map[string]bool{}
 	matched := 0
 	for _, sug := range suggestions {
-		if usedDoc[sug.DocumentID] || usedTxn[sug.BankTransactionID] {
+		if usedDoc[sug.DocumentID] {
 			continue
 		}
 		// Revalidar al momento de conciliar: pudo cancelarse, editarse o
@@ -262,13 +332,16 @@ func (s MatchingService) Auto(ctx context.Context, a Actor, batchID string, tole
 		if current, gerr := s.Repo.GetDocument(ctx, a.TenantID, sug.DocumentID); gerr != nil || !matchable(*current) {
 			continue
 		}
-		_, err := s.Repo.CreateMatches(ctx, a.TenantID, a.ID, sug.BankTransactionID, []string{sug.DocumentID}, "automatico",
-			map[string]int{sug.DocumentID: sug.Score}, map[string]string{sug.DocumentID: sug.Explanation})
+		var alloc map[string]int64
+		if sug.AllocatedCents > 0 {
+			alloc = map[string]int64{sug.DocumentID: sug.AllocatedCents}
+		}
+		_, err := s.createMatches(ctx, a.TenantID, a.ID, sug.BankTransactionID, []string{sug.DocumentID}, "automatico",
+			map[string]int{sug.DocumentID: sug.Score}, map[string]string{sug.DocumentID: sug.Explanation}, alloc)
 		if err != nil {
 			continue // lost a race or no longer valid; skip
 		}
 		usedDoc[sug.DocumentID] = true
-		usedTxn[sug.BankTransactionID] = true
 		matched++
 	}
 	remaining, _ := s.Suggestions(ctx, a.TenantID, batchID, toleranceCents, toleranceDays)

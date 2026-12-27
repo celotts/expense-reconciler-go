@@ -4,16 +4,23 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	appauth "expense-reconciler-go/internal/application/auth"
 	domauth "expense-reconciler-go/internal/domain/auth"
 	"expense-reconciler-go/internal/domain/shared"
 )
 
-// fakeUsers: memoria, acotado por empresa como el repo real.
+// fakeUsers: memoria, acotado por empresa como el repo real. El mutex
+// reproduce la atomicidad de las UPDATE condicionales de Postgres:
+// refresh, contador TOTP y recovery se consumen una sola vez en carrera.
 type fakeUsers struct {
+	mu          sync.Mutex
 	users       map[string]*domauth.User
+	sessions    map[string]*domauth.Session
+	prevHashes  map[string]string // sessionID -> prev_refresh_hash
 	revokedFor  []string
 	lastRevoke  bool
 	updateCalls int
@@ -33,6 +40,8 @@ func (f *fakeUsers) CreateUser(_ context.Context, u *domauth.User) error {
 	return nil
 }
 func (f *fakeUsers) GetUserByEmail(_ context.Context, email string) (*domauth.User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for _, u := range f.users {
 		if u.Email == email {
 			cp := *u
@@ -86,34 +95,160 @@ func (f *fakeUsers) CountActiveAdmins(_ context.Context, tenantID string) (int, 
 	}
 	return n, nil
 }
-func (f *fakeUsers) CreateSession(context.Context, *domauth.Session) error { return nil }
-func (f *fakeUsers) GetSessionByJTI(context.Context, string) (*domauth.Session, error) {
-	return nil, shared.ErrNotFound
-}
-func (f *fakeUsers) GetSessionByRefreshHash(context.Context, string) (*domauth.Session, error) {
-	return nil, shared.ErrNotFound
-}
-func (f *fakeUsers) UpdateSessionTokens(context.Context, string, string, string) error {
+func (f *fakeUsers) CreateSession(_ context.Context, s *domauth.Session) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sessions == nil {
+		f.sessions = map[string]*domauth.Session{}
+	}
+	cp := *s
+	if cp.LastUsedAt.IsZero() {
+		cp.LastUsedAt = time.Now()
+	}
+	f.sessions[s.ID] = &cp
 	return nil
 }
-func (f *fakeUsers) RevokeSession(context.Context, string, string, string) error { return nil }
-func (f *fakeUsers) RevokeByJTI(context.Context, string) error                   { return nil }
-func (f *fakeUsers) ListSessions(context.Context, string, string) ([]domauth.Session, error) {
-	return nil, nil
+func (f *fakeUsers) GetSessionByJTI(_ context.Context, jti string) (*domauth.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		if s.AccessJTI == jti {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, shared.ErrNotFound
 }
-func (f *fakeUsers) TouchSession(context.Context, string) error                { return nil }
+func (f *fakeUsers) GetSessionByRefreshHash(_ context.Context, hash string) (*domauth.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		if s.RefreshHash == hash {
+			cp := *s
+			return &cp, nil
+		}
+	}
+	return nil, shared.ErrNotFound
+}
+
+// UpdateSessionTokens: mismo CAS que Postgres (hash viejo + no revocada
+// + no expirada, 1 fila o nada).
+func (f *fakeUsers) UpdateSessionTokens(_ context.Context, id, oldRefreshHash, refreshHash, jti string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if !ok || oldRefreshHash == "" || s.RefreshHash != oldRefreshHash || s.RevokedAt != nil || !s.ExpiresAt.After(time.Now()) {
+		return false, nil
+	}
+	if f.prevHashes == nil {
+		f.prevHashes = map[string]string{}
+	}
+	f.prevHashes[id] = s.RefreshHash
+	s.RefreshHash, s.AccessJTI, s.LastUsedAt = refreshHash, jti, time.Now()
+	return true, nil
+}
+func (f *fakeUsers) RevokeSession(_ context.Context, tenantID, userID, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s, ok := f.sessions[id]
+	if !ok || s.TenantID != tenantID || s.UserID != userID {
+		return shared.ErrNotFound
+	}
+	if s.RevokedAt == nil {
+		now := time.Now()
+		s.RevokedAt = &now
+	}
+	return nil
+}
+func (f *fakeUsers) RevokeByJTI(_ context.Context, jti string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, s := range f.sessions {
+		if s.AccessJTI == jti && s.RevokedAt == nil {
+			now := time.Now()
+			s.RevokedAt = &now
+		}
+	}
+	return nil
+}
+func (f *fakeUsers) ListSessions(_ context.Context, tenantID, userID string) ([]domauth.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []domauth.Session{}
+	for _, s := range f.sessions {
+		if s.TenantID == tenantID && s.UserID == userID && s.RevokedAt == nil {
+			out = append(out, *s)
+		}
+	}
+	return out, nil
+}
+func (f *fakeUsers) TouchSession(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s, ok := f.sessions[id]; ok && s.RevokedAt == nil {
+		s.LastUsedAt = time.Now()
+	}
+	return nil
+}
 func (f *fakeUsers) RecordFailedLogin(context.Context, string, int, int) error { return nil }
 func (f *fakeUsers) ResetFailedLogins(context.Context, string) error           { return nil }
-func (f *fakeUsers) UpdateMFA(context.Context, string, string, bool, string) error {
+func (f *fakeUsers) UpdateMFA(_ context.Context, userID, secretEnc string, enabled bool, recoveryHashes string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if u, ok := f.users[userID]; ok {
+		u.MFASecretEnc, u.MFAEnabled, u.MFARecoveryHashes = secretEnc, enabled, recoveryHashes
+	}
 	return nil
 }
-func (f *fakeUsers) SetMFALastCounter(context.Context, string, int64) error { return nil }
-func (f *fakeUsers) GetSessionByPrevRefreshHash(context.Context, string) (*domauth.Session, error) {
+
+// SetMFALastCounter: mismo condicional que Postgres (solo avanza).
+func (f *fakeUsers) SetMFALastCounter(_ context.Context, userID string, counter int64) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || u.MFALastCounter >= counter {
+		return false, nil
+	}
+	u.MFALastCounter = counter
+	return true, nil
+}
+
+// ConsumeMFARecoveryCode: mismo consumo atómico que Postgres.
+func (f *fakeUsers) ConsumeMFARecoveryCode(_ context.Context, userID, recoveryHash string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok || !u.MFAEnabled || recoveryHash == "" {
+		return false, nil
+	}
+	hashes := strings.Split(u.MFARecoveryHashes, ",")
+	for i, h := range hashes {
+		if h == recoveryHash {
+			u.MFARecoveryHashes = strings.Join(append(hashes[:i], hashes[i+1:]...), ",")
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (f *fakeUsers) GetSessionByPrevRefreshHash(_ context.Context, hash string) (*domauth.Session, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if hash == "" {
+		return nil, shared.ErrNotFound
+	}
+	for id, prev := range f.prevHashes {
+		if prev == hash {
+			if s, ok := f.sessions[id]; ok && s.RevokedAt == nil {
+				cp := *s
+				return &cp, nil
+			}
+		}
+	}
 	return nil, shared.ErrNotFound
 }
 
 func profileFixture() (*fakeUsers, appauth.Service, *[]string) {
-	fake := &fakeUsers{users: map[string]*domauth.User{
+	fake := &fakeUsers{sessions: map[string]*domauth.Session{}, prevHashes: map[string]string{}, users: map[string]*domauth.User{
 		"admin1": {ID: "admin1", TenantID: "t1", Name: "Admin Uno", Email: "admin@a.local", Role: domauth.RoleAdmin, Active: true},
 		"digi1":  {ID: "digi1", TenantID: "t1", Name: "Digitalizador", Email: "digi@a.local", Role: domauth.RoleDigitalizador, Active: true},
 		"otro1":  {ID: "otro1", TenantID: "t2", Name: "Otra Empresa", Email: "otro@b.local", Role: domauth.RoleAdmin, Active: true},
