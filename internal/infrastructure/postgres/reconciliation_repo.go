@@ -842,11 +842,9 @@ func (r ReconciliationRepo) ListBankStatements(ctx context.Context, tenantID, ba
 	return out, rows.Err()
 }
 
-// ListBankStatementTransactions trae TODOS los movimientos de un estado de
-// cuenta en custodia, sin LIMIT ni paginación, en el orden exacto del
-// documento (statement_seq; desempate por seq de captura). La comparación
-// lado a lado depende de esto: ningún movimiento ligado puede quedar fuera
-// por un tope de lista. Tenant siempre en el WHERE.
+// ListBankStatementTransactions conserva la consulta completa para clientes
+// históricos. La pantalla usa ListBankStatementTransactionsPage, que mantiene
+// el orden exacto del documento al recorrerlo por páginas.
 func (r ReconciliationRepo) ListBankStatementTransactions(ctx context.Context, tenantID, statementID string) ([]rec.BankTransaction, error) {
 	rows, err := r.Pool.Query(ctx, txnSelect+` WHERE t.tenant_id=$1 AND t.statement_id=$2
 		ORDER BY COALESCE(t.statement_seq, 2147483647), t.seq`, tenantID, uuidArg(statementID))

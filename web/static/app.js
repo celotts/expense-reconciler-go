@@ -732,7 +732,7 @@ function pagerHtml(key) { const pg = pagerState(key); const from = pg.total ? (p
     <button class="btn btn--ghost btn--sm" type="button" data-pager-prev="${key}" ${pg.page <= 1 ? "disabled" : ""}>Anterior</button>
     <button class="btn btn--ghost btn--sm" type="button" data-pager-next="${key}" ${pg.page >= pg.total_pages ? "disabled" : ""}>Siguiente</button>
     <button class="btn btn--ghost btn--sm" type="button" data-pager-last="${key}" ${pg.page >= pg.total_pages ? "disabled" : ""}>Último</button>
-    <label class="small">Por página <select data-pager-size="${key}">${[10,25,50,100].map(n=>`<option value="${n}" ${pg.page_size===n?"selected":""}>${n}</option>`).join("")}</select></label></div>`; }
+    <label class="small">Por página <select data-pager-size="${key}">${[10,15,25,50,100].map(n=>`<option value="${n}" ${pg.page_size===n?"selected":""}>${n}</option>`).join("")}</select></label></div>`; }
 function bindPager(key, rerender) {
   const first = document.querySelector(`[data-pager-first="${key}"]`), prev = document.querySelector(`[data-pager-prev="${key}"]`), next = document.querySelector(`[data-pager-next="${key}"]`), last = document.querySelector(`[data-pager-last="${key}"]`), size = document.querySelector(`[data-pager-size="${key}"]`);
   if (first) first.addEventListener("click", () => { const pg=pagerState(key); if (pg.page>1){pg.page=1; rerender();} });
@@ -744,6 +744,64 @@ function bindPager(key, rerender) {
 
 /* ---------- Vistas: estados comunes ---------- */
 const vistaEl = () => $("#vista");
+function localTablePagerKey(table) {
+  const card = table.closest(".card") || table.parentElement;
+  const tables = [...vistaEl().querySelectorAll("table")];
+  const heading = card?.querySelector("h2,h3,h4")?.textContent || "tabla";
+  const slug = heading.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60) || "tabla";
+  return `local-${slug}-${tables.indexOf(table) + 1}`;
+}
+function renderLocalTablePage(table, key) {
+  if (!table.isConnected || !table.tBodies.length) return;
+  const rows = [...table.tBodies[0].rows];
+  const pg = pagerState(key);
+  pg.total = rows.length;
+  pg.total_pages = Math.max(1, Math.ceil(pg.total / pg.page_size));
+  pg.page = Math.min(pg.page, pg.total_pages);
+  const start = (pg.page - 1) * pg.page_size;
+  rows.forEach((row, index) => { row.hidden = index < start || index >= start + pg.page_size; });
+  const wrap = table.closest(".table-wrap") || table;
+  if (wrap.nextElementSibling?.dataset.pager === key) {
+    wrap.nextElementSibling.outerHTML = pagerHtml(key);
+  } else {
+    wrap.insertAdjacentHTML("afterend", pagerHtml(key));
+  }
+  bindPager(key, () => renderLocalTablePage(table, key));
+}
+const localTableRows = new WeakMap();
+function paginateLongTables(root) {
+  root.querySelectorAll("table").forEach((table) => {
+    if (!table.tBodies.length) return;
+    const rows = [...table.tBodies[0].rows];
+    const key = table.dataset.localPagerKey;
+    if (key) {
+      const previousRows = localTableRows.get(table);
+      if (previousRows?.length === rows.length && previousRows.every((row, index) => row === rows[index])) return;
+      localTableRows.set(table, rows);
+      if (rows.length > pagerState(key).page_size) {
+        renderLocalTablePage(table, key);
+      } else {
+        rows.forEach((row) => { row.hidden = false; });
+        const wrap = table.closest(".table-wrap") || table;
+        if (wrap.nextElementSibling?.dataset.pager === key) wrap.nextElementSibling.remove();
+        delete table.dataset.localPagerKey;
+      }
+      return;
+    }
+    const card = table.closest(".card");
+    if (card?.querySelector("[data-pager]")) return;
+    const pagerKey = localTablePagerKey(table);
+    const configuredPageSize = Number(table.dataset.localPageSize);
+    const defaultPageSize = Number.isInteger(configuredPageSize) && configuredPageSize > 0 ? configuredPageSize : 25;
+    const pg = pagers[pagerKey] || (pagers[pagerKey] = { page: 1, page_size: defaultPageSize, total: 0, total_pages: 1, q: "" });
+    if (rows.length <= pg.page_size) return;
+    table.dataset.localPagerKey = pagerKey;
+    localTableRows.set(table, rows);
+    renderLocalTablePage(table, pagerKey);
+  });
+}
+const localTablePagerObserver = new MutationObserver(() => queueMicrotask(() => paginateLongTables(vistaEl())));
+if (vistaEl()) localTablePagerObserver.observe(vistaEl(), { childList: true, subtree: true });
 function loading(msg) {
   vistaEl().innerHTML = `<div class="loading-box" role="status"><div class="spinner" aria-hidden="true"></div><p>${esc(msg || "Cargando…")}</p></div>`;
 }
@@ -998,10 +1056,7 @@ const NAV = [
     { id: "aprobaciones", label: "Aprobaciones pendientes", icon: "◐", adminOnly: true },
     { id: "perfil", label: "Mi perfil", icon: "◍" },
     { id: "usuarios", label: "Usuarios", icon: "☺", adminOnly: true },
-    { id: "sesiones", label: "Sesiones", icon: "⬢" },
     { id: "auditoria", label: "Auditoría", icon: "☰", contadorOnly: true },
-    { id: "seguridad", label: "Eventos de seguridad", icon: "⚠", contadorOnly: true },
-    { id: "piloto", label: "Piloto y salida", icon: "⇪", contadorOnly: true },
   ] },
 ];
 const TITLES = {
@@ -2063,8 +2118,8 @@ async function loadOriginal(id, doc) {
 
 /* ---------- Estado de cuenta original: comparar lado a lado ---------- */
 let statementUrl = null;
-function statementComparisonHtml(st, linked) {
-  const cero = (linked || []).filter((t) => Number(t.amount_cents) === 0).length;
+function statementComparisonHtml(st, zeroCount) {
+  const cero = Number(zeroCount) || 0;
   const diff = st.balance_difference_cents;
   const cuadra = diff != null && Number(diff) === 0;
   const linkedOk = Number(st.linked_count || 0) + Number(st.duplicates_count || 0) >= Number(st.parsed_count || 0);
@@ -2086,6 +2141,13 @@ function statementComparisonHtml(st, linked) {
     ${st.errors_count ? ` Hubo ${esc(st.errors_count)} error(es) al importar.` : ""}</p>
     <p class="muted small">Huella SHA-256: <code>${esc(String(st.sha256 || "").slice(0, 16))}…</code> · ${esc(st.file_name || "")}${st.created_by_name ? ` · subido por ${esc(st.created_by_name)}` : ""}</p>`;
 }
+function statementTransactionRowsHtml(linked, page, pageSize) {
+  return linked.map((t, i) => `<tr><td>${esc(t.statement_seq || ((page - 1) * pageSize + i + 1))}</td><td class="nowrap">${fmtDate(t.txn_date)}</td>
+    <td class="statement-concepto"><span class="memo-resumen">${esc(t.description || "—")}</span>${t.status === "ignorado" ? `<span class="badge statement-nosuma" title="Sin cargo ni depósito en el documento; no suma">No suma</span>` : ""}</td>
+    <td class="cell-memo statement-detalle">${memoCeldaHtml({ titulo: "Detalle del movimiento", subtitulo: fmtDate(t.txn_date), resumen: " ", secciones: [["Concepto", t.description || "—"], ["Detalle / referencia", t.reference || ""], ["Monto", money(t.amount_cents)], ["Saldo después", t.balance_cents == null ? "" : money(t.balance_cents)]], etiqueta: "Ver detalle", forzarBoton: !!(t.reference && String(t.reference).trim()) })}</td>
+    <td class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
+    <td class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td></tr>`).join("");
+}
 async function openStatementViewer(st) {
   const box = $("#statement-viewer");
   if (!box) return;
@@ -2093,20 +2155,23 @@ async function openStatementViewer(st) {
   box.innerHTML = `<h2>Documento vs importado</h2><p class="muted" role="status">Cargando el documento original…</p>`;
   box.scrollIntoView({ behavior: "smooth", block: "start" });
   try {
+    const pagerKey = `estado-${st.id}`;
+    const params = pageParams(pagerKey, new URLSearchParams());
     const [res, detail] = await Promise.all([
       fetchBlob(`/api/bank-statements/${encodeURIComponent(st.id)}/original`),
-      api(`/api/bank-statements/${encodeURIComponent(st.id)}/transactions`),
+      api(`/api/bank-statements/${encodeURIComponent(st.id)}/transactions?${params}`),
     ]);
     if (detail && detail.statement) st = detail.statement;
+    pagerMeta(pagerKey, detail);
     let blob = await res.blob();
     const isPdf = (st.mime || "").includes("pdf") || String(st.file_name || "").toLowerCase().endsWith(".pdf");
     if (isPdf && !(blob.type || "").includes("pdf")) blob = new Blob([blob], { type: "application/pdf" });
     if (statementUrl) URL.revokeObjectURL(statementUrl);
     statementUrl = URL.createObjectURL(blob);
-    // TODOS los movimientos del documento desde su endpoint dedicado
-    // (sin paginación ni tope), ya en orden del documento. El orden se
-    // respeta tal cual llega; no se reordena en el navegador.
     const linked = (detail && detail.transactions) || [];
+    const pg = pagerState(pagerKey);
+    const from = pg.total ? (pg.page - 1) * pg.page_size + 1 : 0;
+    const to = Math.min(pg.total, pg.page * pg.page_size);
     const docHtml = isPdf
       ? `<iframe id="statement-pdf" class="pdf-frame statement-pdf" src="${statementUrl}#toolbar=1&navpanes=0&view=FitH" title="PDF original del estado de cuenta"></iframe>`
       : `<pre id="statement-text" class="statement-text" tabindex="0" aria-label="CSV original del estado de cuenta">${esc(await blob.text())}</pre>`;
@@ -2114,7 +2179,7 @@ async function openStatementViewer(st) {
         <span class="muted small">${esc(st.file_name || "")}</span>
         <button class="btn btn--ghost btn--sm" type="button" id="statement-download">Descargar original</button>
         <button class="btn btn--ghost btn--sm" type="button" id="statement-close">Cerrar visor</button></div>
-      <div class="statement-compare-summary">${statementComparisonHtml(st, linked)}</div>
+      <div class="statement-compare-summary">${statementComparisonHtml(st, detail.zero_count)}</div>
       <div class="statement-compare">
         <section class="statement-compare__doc" aria-label="Documento original"><div class="toolbar statement-panel-head" style="align-items:center"><h3 style="margin:0">Documento original (intacto)</h3>
           <span class="zoom-controls" role="group" aria-label="Zoom del documento">
@@ -2125,19 +2190,35 @@ async function openStatementViewer(st) {
           </span></div><div class="statement-doc-scroll">${docHtml}</div></section>
         <section class="statement-compare__data" aria-label="Movimientos importados"><div class="toolbar statement-panel-head"><h3 style="margin:0">Movimientos del lote</h3>
           <label class="statement-sync"><input type="checkbox" id="statement-sync-scroll" ${isPdf ? "disabled title=\"El PDF se desplaza dentro de su visor; la tabla se desplaza aparte\"" : ""}> Desplazar juntos</label></div>
-          <p class="muted small statement-count" role="status">Mostrando <strong>${linked.length}</strong> de <strong>${esc(st.parsed_count ?? linked.length)}</strong> renglón(es) del documento, en el orden del estado de cuenta (# = renglón en el documento; incluye renglones en $0 sin cargo ni depósito, que no suman). ${linked.length < Number(st.parsed_count || 0) ? " Los que faltan pueden ser duplicados de una importación anterior o errores al importar; vuelve a subir el mismo archivo para ligarlos sin duplicarlos." : ""}</p>
+          <p class="muted small statement-count" id="statement-count" role="status">Mostrando <strong>${from}–${to}</strong> de <strong>${pg.total}</strong> movimientos importados; el documento tiene ${esc(st.parsed_count ?? pg.total)} renglón(es). Se conserva el orden del estado de cuenta e incluye renglones en $0, que no suman. ${pg.total < Number(st.parsed_count || 0) ? " Algunos renglones pueden ser duplicados de una importación anterior o errores al importar." : ""}</p>
           ${linked.length ? `<div class="table-wrap statement-table-wrap" id="statement-table-scroll" tabindex="0" aria-label="Movimientos importados, desplázate para cotejar"><table class="statement-table">
             <colgroup><col class="st-col-num"><col class="st-col-fecha"><col class="st-col-concepto"><col class="st-col-detalle"><col class="st-col-monto"><col class="st-col-saldo"></colgroup>
             <thead><tr><th scope="col">#</th><th scope="col">Fecha</th><th scope="col">Concepto</th><th scope="col">Detalle</th><th scope="col" class="num">Monto</th><th scope="col" class="num">Saldo</th></tr></thead>
-            <tbody>${linked.map((t, i) => `<tr><td>${esc(t.statement_seq || i + 1)}</td><td class="nowrap">${fmtDate(t.txn_date)}</td>
-              <td class="statement-concepto"><span class="memo-resumen">${esc(t.description || "—")}</span>${t.status === "ignorado" ? `<span class="badge statement-nosuma" title="Sin cargo ni depósito en el documento; no suma">No suma</span>` : ""}</td>
-              <td class="cell-memo statement-detalle">${memoCeldaHtml({ titulo: "Detalle del movimiento", subtitulo: fmtDate(t.txn_date), resumen: " ", secciones: [["Concepto", t.description || "—"], ["Detalle / referencia", t.reference || ""], ["Monto", money(t.amount_cents)], ["Saldo después", t.balance_cents == null ? "" : money(t.balance_cents)]], etiqueta: "Ver detalle", forzarBoton: !!(t.reference && String(t.reference).trim()) })}</td>
-              <td class="num ${Number(t.amount_cents) < 0 ? "neg" : "pos"}">${money(t.amount_cents)}</td>
-              <td class="num">${t.balance_cents == null ? "—" : money(t.balance_cents)}</td></tr>`).join("")}</tbody></table></div>`
+            <tbody>${statementTransactionRowsHtml(linked, pg.page, pg.page_size)}</tbody></table></div>${pagerHtml(pagerKey)}`
             : `<p class="muted">Este documento no tiene movimientos ligados en este lote (puede ser duplicado de una importación anterior o no se reconoció ninguno).</p>`}
         </section>
       </div>`;
     $("#statement-close").addEventListener("click", () => { box.hidden = true; box.innerHTML = ""; });
+    const loadStatementPage = async () => {
+      try {
+        const nextParams = pageParams(pagerKey, new URLSearchParams());
+        const pageResp = await api(`/api/bank-statements/${encodeURIComponent(st.id)}/transactions?${nextParams}`);
+        pagerMeta(pagerKey, pageResp);
+        const pageRows = asList(pageResp.transactions);
+        const tbody = box.querySelector("#statement-table-scroll tbody");
+        if (tbody) tbody.innerHTML = statementTransactionRowsHtml(pageRows, pg.page, pg.page_size);
+        const count = box.querySelector("#statement-count");
+        const pageFrom = pg.total ? (pg.page - 1) * pg.page_size + 1 : 0;
+        const pageTo = Math.min(pg.total, pg.page * pg.page_size);
+        if (count) count.innerHTML = `Mostrando <strong>${pageFrom}–${pageTo}</strong> de <strong>${pg.total}</strong> movimientos importados; el documento tiene ${esc(st.parsed_count ?? pg.total)} renglón(es). Se conserva el orden del estado de cuenta e incluye renglones en $0, que no suman. ${pg.total < Number(st.parsed_count || 0) ? " Algunos renglones pueden ser duplicados de una importación anterior o errores al importar." : ""}`;
+        const pager = box.querySelector(`[data-pager="${pagerKey}"]`);
+        if (pager) pager.outerHTML = pagerHtml(pagerKey);
+        const tableScroll = box.querySelector("#statement-table-scroll");
+        if (tableScroll) tableScroll.scrollTop = 0;
+        bindPager(pagerKey, loadStatementPage);
+      } catch (err) { toast(err.message, true); }
+    };
+    if (linked.length) bindPager(pagerKey, loadStatementPage);
     // Cotejo: cada panel se desplaza por su cuenta; en CSV se puede
     // sincronizar el avance proporcional con la tabla. El visor PDF del
     // navegador no expone su desplazamiento, así que ahí quedan aparte.
@@ -2590,14 +2671,22 @@ const CATALOG_KINDS = [
   ["centro_costo", "Centros de costo", "codigo,nombre"],
   ["proveedor", "Proveedores", "rfc,nombre"],
 ];
+const catalogPagerKey = (kind) => `catalogos-${kind}`;
 async function viewCatalogs() {
   loading("Cargando catálogos…");
   try {
-    const [items, efos] = await Promise.all([
-      api("/api/catalogs").then(asList),
+    const [catalogPages, efos] = await Promise.all([
+      Promise.all(CATALOG_KINDS.map(async ([kind]) => {
+        const key = catalogPagerKey(kind);
+        const params = pageParams(key, new URLSearchParams({ kind, sort: "nombre", dir: "asc" }));
+        const resp = await api("/api/catalogs?" + params);
+        pagerMeta(key, resp);
+        return [kind, asList(resp)];
+      })),
       api("/api/fiscal/efos").catch(() => null),
     ]);
-    const byKind = (kind) => items.filter((i) => i.kind === kind);
+    const itemsByKind = Object.fromEntries(catalogPages);
+    const byKind = (kind) => itemsByKind[kind] || [];
     vistaEl().innerHTML = `
       <section class="card"><h2>Lista 69-B / EFOS</h2>
         <p class="muted">Consulta si el RFC del emisor aparece en la lista 69-B del SAT.</p>
@@ -2611,8 +2700,9 @@ async function viewCatalogs() {
         </div><p class="form-error" id="efos-error" role="alert" hidden></p>`
         : `<p class="muted">Importar o refrescar la lista lo hace solo el administrador.</p>`}
       </section>
-      ${CATALOG_KINDS.map(([kind, label, header]) => `
-      <section class="card"><h2>${esc(label)} (${byKind(kind).length})</h2>
+      ${CATALOG_KINDS.map(([kind, label, header]) => {
+        const key = catalogPagerKey(kind);
+        return `<section class="card"><h2>${esc(label)} (${pagerState(key).total})</h2>
         <p class="muted">CSV con encabezado <code>${esc(header)}</code>. Reimportar el mismo archivo actualiza y no duplica; un renglón malo rechaza todo el archivo con su línea.</p>
         ${isAdmin() ? `<div class="toolbar">
           <label class="btn btn--ghost">Importar CSV<input type="file" data-catalog-file="${kind}" accept=".csv,text/csv" hidden></label>
@@ -2628,7 +2718,10 @@ async function viewCatalogs() {
             <td data-label="Estado">${i.active ? "Activo" : "Desactivado"}</td>
             ${isAdmin() ? `<td data-label="Acciones" class="cell-actions"><button class="btn btn--ghost btn--sm" type="button" data-catalog-toggle="${esc(i.id)}" data-kind="${kind}" data-code="${esc(i.code)}" data-name="${esc(i.name)}" data-active="${i.active ? "0" : "1"}">${i.active ? "Desactivar" : "Reactivar"}</button></td>` : ""}</tr>`).join("")}</tbody></table></div>`
         : emptyState("Todavía no hay registros", isAdmin() ? "Importa el CSV de tu empresa o guarda el primero arriba." : "El administrador todavía no importa este catálogo.")}
-      </section>`).join("")}`;
+        ${pagerHtml(key)}
+      </section>`;
+      }).join("")}`;
+    CATALOG_KINDS.forEach(([kind]) => bindPager(catalogPagerKey(kind), viewCatalogs));
     const uploadCsv = async (path, file) => {
       const fd = new FormData();
       fd.append("file", file);
@@ -2638,6 +2731,7 @@ async function viewCatalogs() {
       if (!input.files.length) return;
       try {
         const r = await uploadCsv("/api/catalogs/import?kind=" + encodeURIComponent(input.dataset.catalogFile), input.files[0]);
+        pagerState(catalogPagerKey(input.dataset.catalogFile)).page = 1;
         toast(`Catálogo importado: ${r.created} nuevo(s), ${r.updated} actualizado(s).`);
         viewCatalogs();
       } catch (err) { toast(err.message, true); }
@@ -2656,6 +2750,7 @@ async function viewCatalogs() {
       const f = formData(form);
       try {
         await api("/api/catalogs", { method: "POST", body: { kind: form.dataset.catalogForm, code: f.code.trim(), name: f.name.trim(), rfc: form.dataset.catalogForm === "proveedor" ? f.code.trim() : "" } });
+        pagerState(catalogPagerKey(form.dataset.catalogForm)).page = 1;
         toast("Guardado en el catálogo.");
         viewCatalogs();
       } catch (err) { toast(err.message, true); }
@@ -2666,6 +2761,7 @@ async function viewCatalogs() {
           kind: b.dataset.kind, code: b.dataset.code, name: b.dataset.name,
           rfc: b.dataset.kind === "proveedor" ? b.dataset.code : "", active: b.dataset.active === "1",
         } });
+        pagerState(catalogPagerKey(b.dataset.kind)).page = 1;
         toast(b.dataset.active === "1" ? "Reactivado." : "Desactivado; no se borra el historial.");
         viewCatalogs();
       } catch (err) { toast(err.message, true); }
@@ -3225,7 +3321,7 @@ async function viewPilot() {
       </section>
       <section class="card"><h2>Checklist del piloto</h2>
         <p class="muted">Estado calculado con tus datos de hoy. «Revisar» es lo que el sistema no puede comprobar solo, como tu respaldo externo.</p>
-        <div class="table-wrap"><table><thead><tr><th scope="col">Punto</th><th scope="col">Estado</th><th scope="col">Detalle</th><th scope="col">Qué hacer</th></tr></thead>
+        <div class="table-wrap"><table data-local-page-size="15"><thead><tr><th scope="col">Punto</th><th scope="col">Estado</th><th scope="col">Detalle</th><th scope="col">Qué hacer</th></tr></thead>
         <tbody>${items.map((i) => `<tr>
           <td data-label="Punto"><strong>${esc(i.titulo)}</strong></td>
           <td data-label="Estado">${badge(estadoBadge[i.estado] || i.estado)}</td>

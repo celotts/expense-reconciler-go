@@ -66,6 +66,14 @@ para los demás):
   reporta qué sí quedó aprobado y qué no se intentó. Nunca éxito
   silencioso parcial.
 
+## Paginación de tablas
+
+Las tablas de registros muestran 25 filas por página y permiten elegir
+10, 15, 25, 50 o 100. El checklist del piloto inicia con 15 filas por
+página. Los catálogos y los movimientos cotejados contra un estado de
+cuenta también se consultan por páginas desde el servidor; los resúmenes
+breves conservan todas sus filas.
+
 ## Límites claros (UI y docs, mismos textos)
 
 - No es sistema contable ni ERP: concilia gastos y entrega información

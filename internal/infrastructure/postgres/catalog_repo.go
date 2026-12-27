@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,51 @@ func (r ReconciliationRepo) ListCatalogItems(ctx context.Context, tenantID, kind
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+var catalogSorts = map[string]string{
+	"codigo":      "lower(code)",
+	"nombre":      "lower(name)",
+	"actualizado": "updated_at",
+	"estado":      "active",
+}
+
+func (r ReconciliationRepo) ListCatalogItemsPage(ctx context.Context, tenantID, kind string, onlyActive bool, p shared.PageRequest) ([]rec.CatalogItem, int64, error) {
+	p = p.Normalize()
+	where := ` WHERE tenant_id=$1`
+	args := []any{tenantID}
+	if kind != "" {
+		args = append(args, kind)
+		where += fmt.Sprintf(` AND kind=$%d`, len(args))
+	}
+	if onlyActive {
+		where += ` AND active`
+	}
+	if p.Query != "" {
+		args = append(args, likeArg(p.Query))
+		where += fmt.Sprintf(` AND (code ILIKE $%d OR name ILIKE $%d OR rfc ILIKE $%d)`, len(args), len(args), len(args))
+	}
+	var total int64
+	if err := r.Pool.QueryRow(ctx, `SELECT count(*) FROM catalog_items`+where, args...).Scan(&total); err != nil {
+		return nil, 0, mapErr(err)
+	}
+	args = append(args, p.PageSize, p.Offset())
+	rows, err := r.Pool.Query(ctx, `SELECT id,tenant_id,kind,code,name,rfc,default_account_code,default_category,default_cost_center,active,created_at,updated_at
+		FROM catalog_items`+where+` ORDER BY `+orderSQL(p, catalogSorts, "nombre")+`, lower(code), id
+		LIMIT $`+fmt.Sprint(len(args)-1)+` OFFSET $`+fmt.Sprint(len(args)), args...)
+	if err != nil {
+		return nil, 0, mapErr(err)
+	}
+	defer rows.Close()
+	out := []rec.CatalogItem{}
+	for rows.Next() {
+		var it rec.CatalogItem
+		if err := rows.Scan(&it.ID, &it.TenantID, &it.Kind, &it.Code, &it.Name, &it.RFC, &it.DefaultAccountCode, &it.DefaultCategory, &it.DefaultCostCenter, &it.Active, &it.CreatedAt, &it.UpdatedAt); err != nil {
+			return nil, 0, mapErr(err)
+		}
+		out = append(out, it)
+	}
+	return out, total, rows.Err()
 }
 
 // UpsertCatalogItems: reimportar el mismo CSV actualiza nombre/estado y

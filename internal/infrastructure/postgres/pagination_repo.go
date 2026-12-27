@@ -160,6 +160,32 @@ func (r ReconciliationRepo) ListTransactionsPage(ctx context.Context, tenantID, 
 	return out, total, rows.Err()
 }
 
+func (r ReconciliationRepo) ListBankStatementTransactionsPage(ctx context.Context, tenantID, statementID string, p shared.PageRequest) ([]rec.BankTransaction, int64, int64, error) {
+	p = p.Normalize()
+	statementIDArg := uuidArg(statementID)
+	var total, zeroCount int64
+	if err := r.Pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE amount_cents=0)
+		FROM bank_transactions WHERE tenant_id=$1 AND statement_id=$2`, tenantID, statementIDArg).Scan(&total, &zeroCount); err != nil {
+		return nil, 0, 0, mapErr(err)
+	}
+	rows, err := r.Pool.Query(ctx, txnSelect+` WHERE t.tenant_id=$1 AND t.statement_id=$2
+		ORDER BY COALESCE(t.statement_seq, 2147483647), t.seq LIMIT $3 OFFSET $4`,
+		tenantID, statementIDArg, p.PageSize, p.Offset())
+	if err != nil {
+		return nil, 0, 0, mapErr(err)
+	}
+	defer rows.Close()
+	out := []rec.BankTransaction{}
+	for rows.Next() {
+		t, err := scanTxn(rows)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		out = append(out, *t)
+	}
+	return out, total, zeroCount, rows.Err()
+}
+
 func (r ReconciliationRepo) ListMatchesPage(ctx context.Context, tenantID, batchID string, p shared.PageRequest) ([]rec.Match, int64, error) {
 	p = p.Normalize()
 	where := ` WHERE m.tenant_id=$1`

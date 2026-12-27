@@ -57,13 +57,15 @@ func (h TransactionHandler) ListStatements(w http.ResponseWriter, r *http.Reques
 	WriteJSON(w, http.StatusOK, items)
 }
 
-// StatementTransactions devuelve TODOS los movimientos ligados a un estado
-// de cuenta, sin paginación ni tope, en el orden exacto del documento
-// (statement_seq). Es la fuente de la comparación lado a lado: no depende
-// de la tabla paginada de Movimientos ni de traer páginas desde el front.
-// Tenant siempre desde el token; otra empresa = 404 genérico auditado.
+// StatementTransactions conserva la respuesta histórica completa cuando no
+// se solicitan páginas. La vista puede pedir páginas y siempre conserva el
+// orden exacto del documento (statement_seq).
 func (h TransactionHandler) StatementTransactions(w http.ResponseWriter, r *http.Request) {
 	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	p, paginated, ok := parsePage(w, r, map[string]string{"renglon": ""}, "renglon", "asc")
 	if !ok {
 		return
 	}
@@ -82,7 +84,37 @@ func (h TransactionHandler) StatementTransactions(w http.ResponseWriter, r *http
 		WriteError(w, err)
 		return
 	}
-	items, err := repo.ListBankStatementTransactions(r.Context(), actor.TenantID, st.ID)
+	var items []rec.BankTransaction
+	var total, zeroCount int64
+	if paginated {
+		type pager interface {
+			ListBankStatementTransactionsPage(ctx context.Context, tenantID, statementID string, p shared.PageRequest) ([]rec.BankTransaction, int64, int64, error)
+		}
+		if pageRepo, isPager := h.Service.Repo.(pager); isPager {
+			items, total, zeroCount, err = pageRepo.ListBankStatementTransactionsPage(r.Context(), actor.TenantID, st.ID, p)
+		} else {
+			items, err = repo.ListBankStatementTransactions(r.Context(), actor.TenantID, st.ID)
+			if err == nil {
+				total = int64(len(items))
+				for _, item := range items {
+					if item.AmountCents == 0 {
+						zeroCount++
+					}
+				}
+				items, total = slicePage(items, p)
+			}
+		}
+	} else {
+		items, err = repo.ListBankStatementTransactions(r.Context(), actor.TenantID, st.ID)
+		if err == nil {
+			total = int64(len(items))
+			for _, item := range items {
+				if item.AmountCents == 0 {
+					zeroCount++
+				}
+			}
+		}
+	}
 	if err != nil {
 		WriteError(w, err)
 		return
@@ -90,11 +122,14 @@ func (h TransactionHandler) StatementTransactions(w http.ResponseWriter, r *http
 	if items == nil {
 		items = []rec.BankTransaction{}
 	}
-	WriteJSON(w, http.StatusOK, map[string]any{
-		"statement":    st,
-		"transactions": items,
-		"total":        len(items),
-	})
+	response := map[string]any{"statement": st, "transactions": items, "total": total, "zero_count": zeroCount}
+	if paginated {
+		response["items"] = items
+		response["page"] = p.Page
+		response["page_size"] = p.PageSize
+		response["total_pages"] = shared.TotalPages(total, p.PageSize)
+	}
+	WriteJSON(w, http.StatusOK, response)
 }
 
 // StatementOriginal sirve el documento original intacto (visor o descarga),

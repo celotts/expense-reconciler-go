@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -28,11 +29,40 @@ type catalogRequest struct {
 }
 
 func (h CatalogHandler) List(w http.ResponseWriter, r *http.Request) {
-	kind := r.URL.Query().Get("kind")
+	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
+	if kind != "" && !rec.ValidCatalogKind(kind) {
+		WriteError(w, shared.Validation("el tipo de catálogo debe ser cuenta_contable, categoria, centro_costo o proveedor"))
+		return
+	}
 	onlyActive := r.URL.Query().Get("active") == "1"
+	p, paginated, ok := parsePage(w, r, map[string]string{
+		"codigo": "", "nombre": "", "actualizado": "", "estado": "",
+	}, "nombre", "asc")
+	if !ok {
+		return
+	}
+	if paginated {
+		type pager interface {
+			ListCatalogItemsPage(ctx context.Context, tenantID, kind string, onlyActive bool, p shared.PageRequest) ([]rec.CatalogItem, int64, error)
+		}
+		if repo, isPager := h.Service.Repo.(pager); isPager {
+			items, total, err := repo.ListCatalogItemsPage(r.Context(), middleware.TenantID(r.Context()), kind, onlyActive, p)
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			writePage(w, items, p, total)
+			return
+		}
+	}
 	items, err := h.Service.List(r.Context(), middleware.TenantID(r.Context()), kind, onlyActive)
 	if err != nil {
 		WriteError(w, err)
+		return
+	}
+	if paginated {
+		pageItems, total := slicePage(items, p)
+		writePage(w, pageItems, p, total)
 		return
 	}
 	WriteJSON(w, http.StatusOK, items)

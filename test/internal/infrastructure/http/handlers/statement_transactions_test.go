@@ -46,13 +46,17 @@ func (f *fakeStatementTxnsRepo) ListBankStatementTransactions(_ context.Context,
 }
 
 func statementTxnsRequest(t *testing.T, h handlers.TransactionHandler, tenantID, id string) *httptest.ResponseRecorder {
+	return statementTxnsRequestQuery(t, h, tenantID, id, "")
+}
+
+func statementTxnsRequestQuery(t *testing.T, h handlers.TransactionHandler, tenantID, id, query string) *httptest.ResponseRecorder {
 	t.Helper()
 	jwt := security.JWTManager{Secret: []byte("secreto-de-prueba-suficiente"), TTL: time.Hour}
 	token, err := jwt.Issue(security.Claims{Subject: "u1", TenantID: tenantID, Role: "admin", Name: "Admin Demo", JTI: "j1"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/api/bank-statements/"+id+"/transactions", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/bank-statements/"+id+"/transactions?"+query, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.SetPathValue("id", id)
 	recorder := httptest.NewRecorder()
@@ -112,5 +116,38 @@ func TestStatementTransactionsOtraEmpresa404(t *testing.T) {
 	}
 	if len(audits) != 1 || audits[0] != "acceso_estado_cuenta_no_encontrado" {
 		t.Fatalf("auditoría: %v", audits)
+	}
+}
+
+func TestStatementTransactionsPaginaEnOrdenDelDocumento(t *testing.T) {
+	repo := &fakeStatementTxnsRepo{stmt: &rec.BankStatement{ID: "st1", TenantID: "t1", BatchID: "b1", ParsedCount: 250}}
+	for i := 1; i <= 250; i++ {
+		repo.txns = append(repo.txns, rec.BankTransaction{
+			ID: fmt.Sprintf("x%d", i), TenantID: "t1", BatchID: "b1", StatementID: "st1",
+			StatementSeq: i, Seq: int64(i), TxnDate: "2026-01-15",
+			Description: fmt.Sprintf("MOV %d", i), AmountCents: int64(-i * 100), Status: "sin_conciliar",
+		})
+	}
+	h := handlers.TransactionHandler{Service: apprec.IngestionService{Repo: repo}}
+	res := statementTxnsRequestQuery(t, h, "t1", "st1", "page=2&page_size=100")
+	if res.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", res.Code, res.Body.String())
+	}
+	var body struct {
+		Page         int                   `json:"page"`
+		PageSize     int                   `json:"page_size"`
+		Total        int                   `json:"total"`
+		TotalPages   int                   `json:"total_pages"`
+		Transactions []rec.BankTransaction `json:"transactions"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Page != 2 || body.PageSize != 100 || body.Total != 250 || body.TotalPages != 3 || len(body.Transactions) != 100 {
+		t.Fatalf("metadata o tamaño de página inesperado: %+v", body)
+	}
+	if body.Transactions[0].StatementSeq != 101 || body.Transactions[99].StatementSeq != 200 {
+		t.Fatalf("la página no conserva el orden del documento: primero=%d último=%d",
+			body.Transactions[0].StatementSeq, body.Transactions[99].StatementSeq)
 	}
 }
