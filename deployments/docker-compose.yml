@@ -14,6 +14,15 @@ services:
       interval: 5s
       timeout: 3s
       retries: 12
+    # Logs y procesos acotados. No read_only/cap_drop/no-new-privileges
+    # aquí sin probarlo en vivo: el entrypoint baja de root a postgres.
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
 
   api:
     build:
@@ -37,6 +46,8 @@ services:
       LOGIN_LOCKOUT_MINUTES: ${LOGIN_LOCKOUT_MINUTES:-15}
       REFRESH_TTL_DAYS: ${REFRESH_TTL_DAYS:-30}
       SAT_VALIDATION_ENABLED: ${SAT_VALIDATION_ENABLED:-false}
+      SAT_VALIDATION_URL: ${SAT_VALIDATION_URL:-https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc}
+      ALLOW_PUBLIC_REGISTER: ${ALLOW_PUBLIC_REGISTER:-}
       MFA_REQUIRED_ROLES: ${MFA_REQUIRED_ROLES:-}
       TLS_CERT_FILE: ${TLS_CERT_FILE:-}
       TLS_KEY_FILE: ${TLS_KEY_FILE:-}
@@ -50,6 +61,13 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8083:8083"
     volumes:

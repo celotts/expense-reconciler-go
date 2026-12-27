@@ -74,6 +74,9 @@ func (f *fakeFindingsRepo) UpdateDocument(_ context.Context, d *rec.Document) er
 	f.docs[d.ID] = *d
 	return nil
 }
+func (f *fakeFindingsRepo) GetFunding(_ context.Context, tenantID, id string) (*rec.FundingSource, error) {
+	return &rec.FundingSource{ID: id, TenantID: tenantID, Name: "Banco principal", Type: "banco", Currency: "MXN", Active: true, DisponibleCents: 100000000}, nil
+}
 func (f *fakeFindingsRepo) FindDuplicateContent(_ context.Context, _ *rec.Document) (*rec.Document, error) {
 	return nil, shared.ErrNotFound
 }

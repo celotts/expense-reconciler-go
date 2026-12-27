@@ -15,9 +15,16 @@ echo "Verificando SHA-256..."
 if command -v shasum >/dev/null 2>&1; then (cd "$backup" && shasum -a 256 -c SHA256SUMS);
 else (cd "$backup" && sha256sum -c SHA256SUMS); fi
 
-# Ninguna ruta del tar puede salir de la carpeta destino.
+# Ninguna ruta del tar puede salir de la carpeta destino, y ningún
+# enlace puede redirigir la extracción fuera: solo archivos y carpetas.
+# (Un symlink a /Users/... seguido de un archivo bajo él escribiría en
+# la Mac al probar la restauración; el SHA solo prueba integridad,
+# no que el respaldo sea tuyo: restaura solo respaldos propios.)
 if tar -tzf "$backup/files.tar.gz" | grep -Eq '(^/|(^|/)\.\.(/|$))'; then
   echo "El archivo de originales contiene rutas inseguras." >&2; exit 1
+fi
+if tar -tvzf "$backup/files.tar.gz" | grep -Ev '^(-|d)' >/dev/null; then
+  echo "El archivo de originales contiene enlaces o dispositivos; se rechaza." >&2; exit 1
 fi
 file_count=$(tar -tzf "$backup/files.tar.gz" | awk 'substr($0,length($0),1) != "/" {n++} END {print n+0}')
 manifest_count=$(sed -n 's/^cantidad_archivos=//p' "$backup/manifest.txt")

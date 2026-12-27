@@ -17,7 +17,36 @@ const ipKey ctxKey = "ip"
 
 func IPFrom(ctx context.Context) string                     { v, _ := ctx.Value(ipKey).(string); return v }
 func WithIP(ctx context.Context, ip string) context.Context { return context.WithValue(ctx, ipKey, ip) }
+
+// ClientIP devuelve la IP ya resuelta por el servidor (ctx) o, si no hay,
+// la del socket. Nunca lee X-Forwarded-For por su cuenta: eso lo decide
+// ResolveClientIP solo con TrustProxy, para que un cliente directo no
+// falsifique su IP de rate-limit/auditoría.
 func ClientIP(r *http.Request) string {
+	if ip := IPFrom(r.Context()); ip != "" {
+		return ip
+	}
+	ip, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return ip
+}
+
+// ResolveClientIP: sin proxy confiable manda el socket. Con TrustProxy se
+// toma la primera IP válida de X-Forwarded-For (el proxy propio debe
+// sobrescribir el header, no anexar al que mande el cliente).
+func ResolveClientIP(r *http.Request, trustProxy bool) string {
+	if trustProxy {
+		xff := r.Header.Get("X-Forwarded-For")
+		if len(xff) <= 512 {
+			for _, part := range strings.Split(xff, ",") {
+				if ip := net.ParseIP(strings.TrimSpace(part)); ip != nil {
+					return ip.String()
+				}
+			}
+		}
+	}
 	ip, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr

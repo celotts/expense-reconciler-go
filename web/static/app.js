@@ -232,11 +232,11 @@ function estadoCompactoHtml(d) {
   return principal + secundaria;
 }
 /* Conciliar: espejo de presentación de la regla del API (matching_service):
-   duplicado, requiere_revision y extemporáneo con aprobación pendiente no
-   se concilian. El API sigue decidiendo y rechazando si algo cambia. */
+   solo validado y aprobado, no cancelado ni duplicado. El API sigue
+   decidiendo y rechazando si algo cambia. */
 function bloqueadoParaConciliar(d) {
-  return d.status === "duplicado" || d.status === "requiere_revision" ||
-    (esExtemporaneo(d) && d.approval_status === "pendiente");
+  return d.status !== "validado" || d.cfdi_status === "cancelado" ||
+    d.approval_status === "pendiente" || d.approval_status === "rechazado";
 }
 function motivoCortoRevision(d) {
   const txt = String(d.review_reason || "").trim() ||
@@ -1319,7 +1319,8 @@ function batchDetailHtml(b) {
         <button class="btn btn--ghost" type="button" data-export="xlsx:reconciliation">Exportar conciliación Excel</button>
         <button class="btn btn--ghost" type="button" data-export="csv:pending">Pendientes CSV</button>
         <button class="btn btn--ghost" type="button" data-export="csv:differences">Diferencias CSV</button>
-        <button class="btn btn--ghost" type="button" data-export="xlsx:accounting">Clasificación contable Excel</button>` : ""}
+        <button class="btn btn--ghost" type="button" data-export="xlsx:accounting">Clasificación contable Excel</button>
+        <button class="btn btn--ghost" type="button" data-export="csv:manifiesto" title="Qué entró y qué quedó excluido, con motivo">Manifiesto de exportación CSV</button>` : ""}
       <button class="btn btn--ghost" type="button" id="btn-bank-rec">Conciliación bancaria formal</button>
     </div>
     <div id="bank-rec"></div>
@@ -1496,7 +1497,8 @@ async function viewDocuments() {
           <div class="field"><label for="dm-categoria">Categoría</label><input id="dm-categoria" name="category" placeholder="Ej. Combustible, papelería…"></div>
           <div class="field"><label for="dm-total">Total (MXN)</label><input id="dm-total" name="total" inputmode="decimal" required placeholder="0.00"></div>
           <div class="field"><label for="dm-subtotal">Subtotal (MXN, opcional)</label><input id="dm-subtotal" name="subtotal" inputmode="decimal" placeholder="0.00"></div>
-          <div class="field"><label for="dm-iva">Impuestos / IVA (MXN, opcional)</label><input id="dm-iva" name="tax" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="dm-iva">IVA (MXN, opcional)</label><input id="dm-iva" name="iva" inputmode="decimal" placeholder="0.00"></div>
+          <div class="field"><label for="dm-ieps">IEPS (MXN, opcional)</label><input id="dm-ieps" name="ieps" inputmode="decimal" placeholder="0.00"></div>
           <div class="field"><label for="dm-descuento">Descuento (MXN, opcional)</label><input id="dm-descuento" name="discount" inputmode="decimal" placeholder="0.00"></div>
           <div class="field"><label for="dm-responsable">Responsable (quién gastó)</label><input id="dm-responsable" name="responsible_name" placeholder="Nombre"></div>
           <div class="field"><label for="dm-cuenta">Cuenta contable</label><input id="dm-cuenta" name="accounting_account" placeholder="Ej. 601-01"></div>
@@ -1585,6 +1587,7 @@ async function viewDocuments() {
       const timer = setInterval(() => { const el = $("#upload-progress .progress-label"); if (el) el.textContent = el.textContent.replace(/Tiempo: [0-9]+:[0-9]{2}/, "Tiempo: " + elapsed()); }, 1000);
       try {
         const docs = [], errors = [], list = Array.from(files);
+        let totalLeidoBackend = 0;
         for (let i = 0; i < list.length; i++) {
           const fd = new FormData();
           fd.append("batch_id", store.batchId);
@@ -1601,6 +1604,7 @@ async function viewDocuments() {
             });
             docs.push(...(r.documents || asList(r)));
             errors.push(...(r.errors || []));
+            totalLeidoBackend += Number((r.summary || {}).total_leido_sin_duplicados_cents || 0);
           } catch (err) { errors.push(list[i].name + ": " + err.message); }
           showUploadProgress($("#upload-progress"), Math.round((i + 1) * 100 / list.length), `Ticket ${i + 1} de ${list.length} terminado. Tiempo: ${elapsed()}`);
         }
@@ -1623,7 +1627,7 @@ async function viewDocuments() {
         clearInterval(timer);
         const dupErrors = errors.filter((e) => /ya se había subido|mismo contenido/i.test(e));
         const realErrors = errors.filter((e) => !/ya se había subido|mismo contenido/i.test(e));
-        const totalLeido = Number((res.summary || {}).total_leido_sin_duplicados_cents || 0);
+        const totalLeido = totalLeidoBackend;
         const conteoExtSubida = docs.filter((d) => esExtemporaneo(d)).length;
         okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${conteoExtSubida} extemporáneo(s) · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
         okEl.hidden = false;
@@ -1657,7 +1661,9 @@ async function viewDocuments() {
           folio: f.folio.trim(), issued_at: f.issued_at, category: f.category.trim(),
           description: f.description.trim(), currency: "MXN",
           total_cents: requireCents(f, "total", "Total"),
-          subtotal_cents: opt(f.subtotal, "Subtotal"), tax_cents: opt(f.tax, "Impuestos"),
+          subtotal_cents: opt(f.subtotal, "Subtotal"),
+          iva_cents: opt(f.iva, "IVA"), ieps_cents: opt(f.ieps, "IEPS"),
+          tax_cents: opt(f.iva, "IVA") + opt(f.ieps, "IEPS"),
           discount_cents: opt(f.discount, "Descuento"),
           responsible_name: f.responsible_name.trim(), accounting_account: f.accounting_account.trim(), cost_center: f.cost_center.trim(),
         } });
@@ -1731,10 +1737,16 @@ async function showDocument(id, keepScroll) {
             <dt>Forma / método pago</dt><dd>${esc(d.payment_form || "—")} / ${esc(d.payment_method || "—")}${d.missing_complement ? ` <span class="badge badge--warn">Falta complemento de pago</span>` : ""}</dd>
             <dt>Uso CFDI</dt><dd>${esc(d.cfdi_use || "—")}</dd>
             <dt>Estado CFDI</dt><dd>${badge(d.cfdi_status || "desconocido")} <span class="muted small">${esc(d.sat_message || "SAT apagado en desarrollo; se activa cuando se necesite")}</span> ${canCloseExport() ? `<button class="btn btn--ghost btn--sm" type="button" id="verify-sat">Verificar en SAT</button>` : ""}</dd>
+            <dt>Tipo CFDI</dt><dd>${esc({ I: "I · Ingreso (gasto de compra)", E: "E · Egreso (nota de crédito)", P: "P · Pago (complemento REP)", N: "N · Nómina", T: "T · Traslado" }[d.cfdi_type] || "Sin tipo CFDI")}${d.cfdi_relation_type ? ` · relación ${esc(d.cfdi_relation_type)}` : ""}</dd>
+            <dt>CFDI relacionado</dt><dd>${(d.related_uuids || []).length ? esc((d.related_uuids || []).join(", ")) : "—"}</dd>
+            <dt>IVA leído / IEPS</dt><dd>${money(d.iva_cents)} / ${money(d.ieps_cents)}${Number(d.tax_cents) > 0 && !Number(d.iva_cents) && !Number(d.ieps_cents) ? ` <span class="badge badge--warn">Impuestos sin desglosar: confirma IVA e IEPS contra el original</span>` : ""}</dd>
+            <dt>Complemento de pago</dt><dd>${d.payment_complement_uuid ? esc(d.payment_complement_uuid) : d.has_payment_complement ? "Registrado" : "Sin registrar"}</dd>
             <dt>Retenciones ISR / IVA</dt><dd>${money(d.retention_isr_cents)} / ${money(d.retention_iva_cents)}</dd>
             <dt>Cuenta / centro costo</dt><dd>${esc(d.accounting_account || "—")} / ${esc(d.cost_center || "—")}</dd>
             <dt>Deducible</dt><dd>${d.deductible ? "Sí" : "No"}${d.deductible_reason && d.deductible_reason !== d.review_reason ? ` · ${esc(d.deductible_reason)}` : ""}</dd>
-            <dt>IVA acreditable / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}</dd>
+            <dt>IVA acreditable / por acreditar / no</dt><dd>${money(d.creditable_iva_cents)} / ${money(d.pending_creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}${Number(d.pending_creditable_iva_cents) > 0 ? ` <span class="muted small">(PPD sin complemento: se acredita al ligarse el REP)</span>` : ""}</dd>
+            <dt>Procedencia de lectura</dt><dd>${esc(d.extraction_provenance || "—")}</dd>
+            <dt>Foto cruda de lectura</dt><dd>${d.extraction_raw_snapshot ? `<code>${esc(d.extraction_raw_snapshot)}</code>` : "—"}</dd>
             <dt>Responsable</dt><dd>${esc(d.responsible_name || "—")}</dd>
             <dt>Custodia del original</dt><dd>Origen: ${esc(d.origin || "—")}${d.spot_check_required ? ` <span class="badge badge--info">Revisión de muestra · no aprueba el gasto</span>` : ""}${d.spot_check_verdict ? ` · Revisado por ${esc(d.spot_checked_by_name || "")}: <strong>${esc(d.spot_check_verdict)}</strong>` : d.spot_check_required && canSpotCheck() && String(d.created_by || "") !== String((store.user || {}).id || "") ? ` <button class="btn btn--ghost btn--sm" type="button" data-spot="correcto">Lectura correcta</button> <button class="btn btn--ghost btn--sm" type="button" data-spot="incorrecto">Lectura incorrecta</button>` : ""}</dd>
             <dt>Lectura del documento</dt><dd>${esc(d.extraction_status || "—")}</dd>
@@ -1767,7 +1779,8 @@ async function showDocument(id, keepScroll) {
               <div class="field"><label for="de-categoria">Categoría</label><input id="de-categoria" name="category" value="${esc(d.category || "")}"></div>
               <div class="field"><label for="de-total">Total (MXN)</label><input id="de-total" name="total" inputmode="decimal" value="${centsToInput(d.total_cents)}"></div>
               <div class="field"><label for="de-subtotal">Subtotal (MXN)</label><input id="de-subtotal" name="subtotal" inputmode="decimal" value="${centsToInput(d.subtotal_cents)}"></div>
-              <div class="field"><label for="de-iva">Impuestos (MXN)</label><input id="de-iva" name="tax" inputmode="decimal" value="${centsToInput(d.tax_cents)}"></div>
+              <div class="field"><label for="de-iva">IVA (MXN)</label><input id="de-iva" name="iva" inputmode="decimal" value="${centsToInput(d.iva_cents)}"></div>
+              <div class="field"><label for="de-ieps">IEPS (MXN)</label><input id="de-ieps" name="ieps" inputmode="decimal" value="${centsToInput(d.ieps_cents)}"></div>
               <div class="field"><label for="de-descuento">Descuento (MXN)</label><input id="de-descuento" name="discount" inputmode="decimal" value="${centsToInput(d.discount_cents)}"></div>
               <div class="field field--full"><label for="de-desc">Descripción</label><input id="de-desc" name="description" value="${esc(d.description || "")}"></div>
             </div>
@@ -1782,22 +1795,17 @@ async function showDocument(id, keepScroll) {
                 <option value="PUE" ${d.payment_method === "PUE" ? "selected" : ""}>PUE (pago en una exhibición)</option>
                 <option value="PPD" ${d.payment_method === "PPD" ? "selected" : ""}>PPD (requiere complemento)</option></select></div>
               <div class="field"><label for="de-uso">Uso CFDI (clave SAT)</label><input id="de-uso" name="cfdi_use" value="${esc(d.cfdi_use || "")}" placeholder="G03"></div>
-              <div class="field"><label for="de-estado-cfdi">Estado CFDI ${canReconcile() ? "" : "(solo contador/admin)"}</label><select id="de-estado-cfdi" name="cfdi_status" ${canReconcile() ? "" : "disabled"}>
-                ${["desconocido", "vigente", "cancelado", "no_aplica", "sin_verificar", "no_encontrado"].map((v) => `<option value="${v}" ${d.cfdi_status === v ? "selected" : ""}>${STATUS[v][0]}</option>`).join("")}</select></div>
-              <label class="check"><input type="checkbox" name="has_payment_complement" ${d.has_payment_complement ? "checked" : ""}> Ya tiene complemento de pago</label>
+              <div class="field field--full"><span class="hint">Estado CFDI (${esc(d.cfdi_status || "desconocido")}), complemento de pago (${d.payment_complement_uuid || (d.has_payment_complement ? "registrado" : "sin registrar")}), deducible (${d.deductible ? "sí" : "no"}) e IVA acreditable/por acreditar/no (${money(d.creditable_iva_cents)} / ${money(d.pending_creditable_iva_cents)} / ${money(d.non_creditable_iva_cents)}) los decide el servidor con la lectura, el SAT y las reglas; no se capturan aquí.</span></div>
               <div class="field"><label for="de-ret-isr">Retención ISR (MXN)</label><input id="de-ret-isr" name="retention_isr" inputmode="decimal" value="${centsToInput(d.retention_isr_cents)}"></div>
               <div class="field"><label for="de-ret-iva">Retención IVA (MXN)</label><input id="de-ret-iva" name="retention_iva" inputmode="decimal" value="${centsToInput(d.retention_iva_cents)}"></div>
               <div class="field"><label for="de-cuenta">Cuenta contable</label><input id="de-cuenta" name="accounting_account" value="${esc(d.accounting_account || "")}" placeholder="Ej. 601-01"></div>
               <div class="field"><label for="de-centro">Centro de costo</label><input id="de-centro" name="cost_center" value="${esc(d.cost_center || "")}"></div>
-              <div class="field"><label for="de-deducible">Deducible</label><select id="de-deducible" name="deductible">
-                <option value="si" ${d.deductible ? "selected" : ""}>Sí</option>
-                <option value="no" ${!d.deductible ? "selected" : ""}>No</option></select></div>
-              <div class="field"><label for="de-ded-motivo">Motivo deducible</label><input id="de-ded-motivo" name="deductible_reason" value="${esc(d.deductible_reason || "")}"></div>
-              <div class="field"><label for="de-iva-acred">IVA acreditable (MXN)</label><input id="de-iva-acred" name="creditable_iva" inputmode="decimal" value="${centsToInput(d.creditable_iva_cents)}"></div>
-              <div class="field"><label for="de-iva-no">IVA no acreditable (MXN)</label><input id="de-iva-no" name="non_creditable_iva" inputmode="decimal" value="${centsToInput(d.non_creditable_iva_cents)}"></div>
               <div class="field"><label for="de-responsable">Responsable (quién gastó)</label><input id="de-responsable" name="responsible_name" value="${esc(d.responsible_name || "")}"></div>
               </div>
             </details>
+            <div class="field"><label for="de-motivo">Motivo de la corrección (obligatorio si cambias monto, fecha, RFC, folio, UUID, origen o responsable)</label>
+              <input id="de-motivo" name="reason" placeholder="Ej. El total impreso es $1,160.00; se capturó mal contra el original">
+              <span class="hint">Una corrección de datos reabre la aprobación: el administrador la revisa de nuevo. El original, el SAT y la revisión de muestra no se borran.</span></div>
             <p class="form-error" id="de-error" role="alert" hidden></p>
             <button class="btn btn--primary" type="submit">Guardar corrección</button></form>` : ""}
         </div>
@@ -1838,7 +1846,7 @@ async function showDocument(id, keepScroll) {
       const f = formData(approvalForm), errEl = $("#ap-error"); errEl.hidden = true;
       try {
         if (!f.reason.trim()) throw new Error("Escribe el motivo: es obligatorio al aprobar y al rechazar, y queda en auditoría.");
-        await api("/api/documents/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason: f.reason.trim() } });
+        await api("/api/documents/" + encodeURIComponent(id) + "/approval", { method: "POST", body: { decision, reason: f.reason.trim(), expected_total_cents: d.total_cents, expected_approval_status: d.approval_status || "pendiente" } });
         toast(decision === "aprobado" ? "Gasto aprobado." : "Gasto rechazado.");
         viewDocuments();
       } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
@@ -1859,20 +1867,17 @@ async function showDocument(id, keepScroll) {
           description: f.description.trim(), currency: d.currency || "MXN",
           total_cents: requireCents(f, "total", "Total"),
           subtotal_cents: requireCents(f, "subtotal", "Subtotal", true),
-          tax_cents: requireCents(f, "tax", "Impuestos", true),
+          iva_cents: requireCents(f, "iva", "IVA", true),
+          ieps_cents: requireCents(f, "ieps", "IEPS", true),
+          tax_cents: (requireCents(f, "iva", "IVA", true) + requireCents(f, "ieps", "IEPS", true)) || Number(d.tax_cents || 0), 
           discount_cents: requireCents(f, "discount", "Descuento", true),
           payment_form: f.payment_form.trim(), payment_method: f.payment_method, cfdi_use: f.cfdi_use.trim().toUpperCase(),
-          cfdi_status: f.cfdi_status || d.cfdi_status,
-          has_payment_complement: !!editForm.querySelector("[name=has_payment_complement]").checked,
           retention_isr_cents: requireCents(f, "retention_isr", "Retención ISR", true),
           retention_iva_cents: requireCents(f, "retention_iva", "Retención IVA", true),
           accounting_account: f.accounting_account.trim(), cost_center: f.cost_center.trim(),
-          deductible: f.deductible === "si", deductible_reason: f.deductible_reason.trim(),
-          creditable_iva_cents: requireCents(f, "creditable_iva", "IVA acreditable", true),
-          non_creditable_iva_cents: requireCents(f, "non_creditable_iva", "IVA no acreditable", true),
-          responsible_name: f.responsible_name.trim(),
+          responsible_name: f.responsible_name.trim(), reason: (f.reason || "").trim(),
         } });
-        toast("Datos corregidos. El original no se tocó.");
+        toast("Datos corregidos. El original no se tocó; si cambiaste datos del gasto, la aprobación se reabrió para el administrador.");
         viewDocuments();
       } catch (err) { errEl.textContent = err.message; errEl.hidden = false; }
     });
@@ -2243,10 +2248,11 @@ async function viewReconciliation() {
       <div class="toolbar">${batchSelectorHtml("rec-lote")}
         ${canCloseExport() ? `<button class="btn btn--ghost" type="button" id="rec-export">Exportar conciliación CSV</button>
         <button class="btn btn--ghost" type="button" data-poliza="poliza-contpaqi" title="Archivo de póliza para importar en CONTPAQi">Póliza CONTPAQi</button>
-        <button class="btn btn--ghost" type="button" data-poliza="poliza-aspel" title="Archivo de póliza para importar en Aspel COI">Póliza Aspel COI</button>` : ""}
+        <button class="btn btn--ghost" type="button" data-poliza="poliza-aspel" title="Archivo de póliza para importar en Aspel COI">Póliza Aspel COI</button>
+        <button class="btn btn--ghost" type="button" data-poliza="manifiesto" title="Qué entró y qué quedó excluido, con motivo; archivo separado de la póliza">Manifiesto de exportación CSV</button>` : ""}
       </div>
       ${canReconcile() ? `<form id="form-auto"><h2>Conciliación automática</h2>
-        <p class="muted">Empareja comprobantes con movimientos del mismo monto (con la tolerancia que elijas) y fecha cercana. No concilia comprobantes en revisión ni extemporáneos con aprobación pendiente: esos se resuelven primero.</p>
+        <p class="muted">Empareja comprobantes validados y aprobados con cargos del banco del mismo monto (con la tolerancia que elijas) y fecha cercana. No concilia duplicados, cancelados, en revisión ni con aprobación pendiente: esos se resuelven primero.</p>
         <div class="toolbar">
           <div class="field"><label for="auto-tol-monto">Tolerancia de monto (MXN)</label><span class="hint">Diferencia máxima aceptada al emparejar. 0 = monto exacto.</span>
             <input id="auto-tol-monto" name="tolerance" inputmode="decimal" value="0.00"></div>
@@ -2612,7 +2618,7 @@ async function viewApprovals() {
         texto: `${it.title || "Comprobante"} por ${money(it.total_cents)}. Tu decisión queda en auditoría con tu nombre y el motivo.`,
         okLabel: decision === "aprobado" ? "Aprobar" : "Rechazar",
         placeholder: "Qué revisaste y por qué decides así",
-        onSubmit: (r) => api(path, { method: "POST", body: { decision, reason: r } }),
+        onSubmit: (r) => api(path, { method: "POST", body: { decision, reason: r, expected_total_cents: it.total_cents, ...(it.category === "reverso" || it.category === "no_duplicado" ? {} : { expected_approval_status: "pendiente" }) } }),
       });
       if (reason == null) return;
       toast(decision === "aprobado" ? "Aprobado y registrado en auditoría." : "Rechazado y registrado en auditoría.");
@@ -2668,7 +2674,7 @@ function editUserDialog(u, onSaved) {
   const dlg = document.createElement("dialog");
   dlg.className = "memo-dialog";
   const esYo = String(u.id) === String((store.user || {}).id || "");
-  const roles = [["digitalizador", "Digitalizador"], ["aprobador", "Aprobador"], ["lectura", "Solo lectura"], ["contador", "Contador"], ["admin", "Administrador"]];
+  const roles = [["digitalizador", "Digitalizador"], ["aprobador", "Aprobador"], ["lectura", "Solo lectura"], ["contador", "Contador"], ...(String(u.role || "").toLowerCase() === "admin" ? [["admin", "Administrador"]] : [])];
   dlg.innerHTML = `
     <h2>Editar usuario</h2>
     <p class="muted">${esc(u.email || "")} · ${u.active === false ? "Desactivado" : "Activo"}</p>
@@ -2729,7 +2735,7 @@ async function viewUsers() {
       <p class="muted small">MFA pide un código de 6 dígitos de una app autenticadora en tu teléfono, además de tu contraseña. Es opcional en uso local; actívalo solo si tienes la app lista y guarda los códigos de recuperación.</p><p class="muted">${me.user&&me.user.mfa_enabled?"MFA activado en tu cuenta.":"MFA apagado en tu cuenta. Actívalo cuando quieras; no bloquea el uso local."}</p>
       ${me.user&&me.user.mfa_enabled?`<div class="grid-2"><div class="field"><label for="mfa-disable-password">Tu contraseña</label><input id="mfa-disable-password" type="password" autocomplete="current-password"></div><div class="field"><label for="mfa-disable-code">Código MFA vigente</label><input id="mfa-disable-code" inputmode="numeric" autocomplete="one-time-code"></div></div><div class="actions"><button class="btn btn--ghost" type="button" id="mfa-disable">Desactivar MFA</button></div>`:`<div class="actions"><button class="btn btn--primary" type="button" id="mfa-enroll">Activar MFA</button></div>`}<div id="mfa-box"></div></section>
       <section class="card"><h2>Invitar / crear usuario</h2>
-        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> no decide aprobaciones ni firma la muestra de control (solo el administrador). <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta; no decide aprobaciones ni firma la muestra. <strong>Administrador:</strong> todo, incluidos usuarios, la bandeja de aprobaciones pendientes y la revisión de muestra.</p>
+        <p class="muted"><strong>Digitalizador:</strong> sube y captura, no cierra ni exporta. <strong>Aprobador:</strong> no decide aprobaciones ni firma la muestra de control (solo el administrador). <strong>Lectura:</strong> solo consulta. <strong>Contador:</strong> concilia, cierra y exporta; no decide aprobaciones ni firma la muestra. <strong>Administrador:</strong> todo, incluidos usuarios, la bandeja de aprobaciones pendientes y la revisión de muestra. No se crea otro administrador con contraseña temporal conocida: eso permitiría aprobar gastos propios entrando como la otra cuenta.</p>
         <form id="form-user"><div class="grid-2">
           <div class="field"><label for="usr-name">Nombre</label><input id="usr-name" name="name" required placeholder="Nombre y apellidos"></div>
           <div class="field"><label for="usr-email">Correo</label><input id="usr-email" name="email" type="email" required placeholder="persona@empresa.mx"></div>
@@ -2739,7 +2745,6 @@ async function viewUsers() {
             <select id="usr-role" name="role">
               <option value="digitalizador">Digitalizador</option><option value="aprobador">Aprobador</option><option value="lectura">Solo lectura</option>
               <option value="contador">Contador</option>
-              <option value="admin">Administrador</option>
             </select></div>
         </div>
         <p class="form-error" id="usr-error" role="alert" hidden></p>

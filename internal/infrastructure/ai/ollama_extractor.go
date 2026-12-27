@@ -35,7 +35,10 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 	if pdf {
 		if text, err := extractPDFText(ctx, data); err == nil {
 			if parsed, ok := parseInvoiceText(text); ok {
-				if !parsed.Pending && parsed.TotalCents > 0 {
+				if parsed.TotalCents > 0 {
+					// Factura PDF: queda en revisión (Pending) aunque
+					// cuadre; el PDF no sustituye al XML/SAT y la IA
+					// no debe pisar la lectura determinista.
 					return parsed, nil
 				}
 				partial = parsed // emisor/folio/fecha aunque falte el total
@@ -108,39 +111,86 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 		return int64(c)
 	}
 	subtotal, tax, discount, total := parse(string(f.Subtotal)), parse(string(f.Tax)), parse(string(f.Discount)), parse(string(f.Total))
-	if total == 0 && subtotal > 0 {
-		// El modelo leyó subtotal e impuestos pero no el total: el total
-		// es aritmética, no invención.
-		total = subtotal + tax - discount
-	}
-	if tax > 0 && discount == 0 && subtotal == total {
-		// IVA incluido desglosado al final: subtotal real = total - IVA.
-		subtotal = total - tax
-	}
-	if tax == 0 && discount > 0 && subtotal == total {
-		// Mensaje de ahorro del ticket: el descuento ya viene rebajado en
-		// el total impreso, no se resta otra vez. Se conserva como nota.
-		f.Description = strings.TrimSpace(f.Description + fmt.Sprintf(" (Ahorro ya incluido en el total: $%.2f)", float64(discount)/100))
-		discount = 0
-	}
-	if discount > 0 {
-		if diff := subtotal + tax - total; diff >= -100 && diff <= 100 {
-			// AHORRASTE ya incluido: subtotal + impuestos ya da el total
-			// impreso (con redondeo); el descuento no se resta otra vez.
-			f.Description = strings.TrimSpace(f.Description + fmt.Sprintf(" (Ahorro ya incluido en el total: $%.2f)", float64(discount)/100))
+	iva, ieps := parse(string(f.IVA)), parse(string(f.IEPS))
+	// Foto cruda de lo que devolvió el modelo, antes de tocar nada.
+	raw := fmt.Sprintf("subtotal=%s tax=%s iva=%s ieps=%s discount=%s total=%s folio=%s fecha=%s rfc=%s",
+		string(f.Subtotal), string(f.Tax), string(f.IVA), string(f.IEPS), string(f.Discount), string(f.Total), string(f.Folio), string(f.IssuedAt), string(f.IssuerRFC))
+	var issues []string
+	adjusted := int64(0)
+	if subtotal < 0 || tax < 0 || discount < 0 || total < 0 || iva < 0 || ieps < 0 {
+		issues = append(issues, "la IA devolvió un monto negativo")
+		if subtotal < 0 {
+			subtotal = 0
+		}
+		if tax < 0 {
+			tax = 0
+		}
+		if discount < 0 {
 			discount = 0
-			tax = total - subtotal
+		}
+		if total < 0 {
+			total = 0
+		}
+		if iva < 0 {
+			iva = 0
+		}
+		if ieps < 0 {
+			ieps = 0
 		}
 	}
-	if diff := subtotal + tax - discount - total; tax > 0 && diff != 0 && diff >= -100 && diff <= 100 {
-		// Redondeo de impuestos en tickets de tienda (diferencia <= $1).
-		tax -= diff
+	// Desglose IVA/IEPS: si la IA lo leyó, manda y tax es su suma. Si
+	// no cuadra con tax, el desglose queda desconocido (no se inventa
+	// IVA) y va a revisión con la foto cruda. Sin desglose, tax total
+	// tampoco se convierte en IVA acreditable.
+	if iva+ieps > 0 {
+		if tax == 0 {
+			tax = iva + ieps
+		} else if diff := iva + ieps - tax; diff > 1 || diff < -1 {
+			issues = append(issues, "el desglose IVA+IEPS de la IA no suma el total de impuestos leído; el desglose queda sin confirmar contra el original")
+			iva, ieps = 0, 0
+		} else {
+			tax = iva + ieps
+		}
+	} else if tax > 0 {
+		issues = append(issues, "la IA leyó impuestos totales sin desglosar IVA e IEPS; confirma el desglose contra el original antes de acreditar IVA")
 	}
-	if tax == 0 && discount == 0 && total > 0 && subtotal != total {
-		// Ticket de tienda sin desglose: el modelo a veces pone el precio
-		// unitario como subtotal (2 x 32.50 = 65.00). Sin impuestos ni
-		// descuento impresos, el subtotal correcto es el total.
-		subtotal = total
+	// AHORRASTE ya incluido: solo si subtotal+impuestos ya da el TOTAL
+	// impreso dentro de 1 centavo; si no, el descuento se conserva tal
+	// cual y la diferencia manda a revisión (no se borra en silencio).
+	if discount > 0 && total > 0 {
+		if diff := subtotal + tax - total; diff >= -1 && diff <= 1 {
+			f.Description = strings.TrimSpace(f.Description + fmt.Sprintf(" (Ahorro ya incluido en el total: $%.2f)", float64(discount)/100))
+			discount = 0
+		}
+	}
+	// Único ajuste permitido en silencio: redondeo de <=1 centavo.
+	if total > 0 && subtotal > 0 {
+		if diff := subtotal + tax - discount - total; diff != 0 && diff >= -1 && diff <= 1 && tax-diff >= 0 {
+			tax -= diff
+			if iva+ieps > 0 && iva-diff >= 0 {
+				iva -= diff
+			} else if iva+ieps > 0 && ieps-diff >= 0 {
+				ieps -= diff
+			}
+			adjusted = diff
+			if adjusted < 0 {
+				adjusted = -adjusted
+			}
+		}
+	}
+	// Nada se deriva ni se ajusta por más de 1 centavo: total que falta,
+	// subtotal que no cuadra, IVA incluido mal desglosado o precio
+	// unitario como subtotal quedan como se leyeron y van a revisión
+	// contra el original, con la foto cruda en el motivo.
+	switch {
+	case total <= 0 && subtotal > 0:
+		issues = append(issues, "la IA no leyó el TOTAL impreso (no se deriva del subtotal)")
+	case total > 0 && subtotal == 0:
+		issues = append(issues, "la IA no leyó el subtotal (no se deriva del total)")
+	case total > 0 && subtotal > 0:
+		if diff := subtotal + tax - discount - total; diff > 1 || diff < -1 {
+			issues = append(issues, fmt.Sprintf("subtotal+impuestos-descuento no cuadra con el TOTAL impreso (diferencia de $%.2f); no se ajustó ningún monto", float64(diff)/100))
+		}
 	}
 	kind := "ticket"
 	if pdf {
@@ -153,14 +203,23 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 	out := &ports.Extracted{
 		Kind: kind, IssuerRFC: strings.ToUpper(strings.TrimSpace(string(f.IssuerRFC))), IssuerName: string(f.IssuerName),
 		Folio: string(f.Folio), IssuedAt: string(f.IssuedAt), SubtotalCents: subtotal,
-		TaxCents: tax, DiscountCents: discount, TotalCents: total,
+		TaxCents: tax, IVACents: iva, IEPSCents: ieps, DiscountCents: discount, TotalCents: total,
 		Currency: cur, Description: f.Description,
+		Provenance: "ollama:" + o.Model, RawSnapshot: raw, AdjustedCents: adjusted,
 		Reason: fmt.Sprintf("Datos leídos con el modelo local %s; verifica antes de conciliar.", o.Model),
 	}
 	mergeExtracted(out, partial)
+	if pdf {
+		// Factura PDF leída como imagen: nunca auto-valida; se confirma
+		// contra el XML CFDI/SAT o a mano. Sin XML no es deducible.
+		issues = append(issues, "factura PDF sin XML CFDI: requiere revisión contra el XML/SAT; no es deducible por el PDF")
+	}
 	if out.TotalCents <= 0 {
 		out.Pending = true
-		out.Reason = fmt.Sprintf("Ollama (%s) leyó el comprobante pero no encontró el total ni subtotal para calcularlo, en dos intentos. Vuelve a leer o captura los datos.", o.Model)
+		out.Reason = fmt.Sprintf("Ollama (%s) leyó el comprobante pero no encontró el TOTAL impreso, en dos intentos. Vuelve a leer o captura los datos. Lectura cruda: %s", o.Model, raw)
+	} else if len(issues) > 0 {
+		out.Pending = true
+		out.Reason = fmt.Sprintf("Requiere revisión: %s. Lectura cruda de la IA (%s): %s", strings.Join(issues, "; "), o.Model, raw)
 	}
 	return out, nil
 }
@@ -194,13 +253,15 @@ type ollamaFields struct {
 	IssuedAt    flexString `json:"issued_at"`
 	Subtotal    flexString `json:"subtotal"`
 	Tax         flexString `json:"tax"`
+	IVA         flexString `json:"iva"`
+	IEPS        flexString `json:"ieps"`
 	Discount    flexString `json:"discount"`
 	Total       flexString `json:"total"`
 	Currency    flexString `json:"currency"`
 	Description string     `json:"description"`
 }
 
-const ollamaPrompt = `Lee este comprobante mexicano y responde SOLO JSON con claves: issuer_rfc, issuer_name, folio, issued_at (YYYY-MM-DD), subtotal, tax, discount, total (montos como texto decimal, ej "116.00"), currency, description. El subtotal NO es el precio unitario: es la suma de los renglones antes de impuestos; si hay cantidad, multiplica cantidad por precio unitario. Si el ticket no imprime subtotal ni impuestos por separado, pon subtotal igual al total y tax en 0.00. OJO: en tickets de tienda el TOTAL impreso ya incluye el IVA y al final solo lo desglosa (ej. TOTAL 23.20 y abajo IVA 16% 3.20): en ese caso total es el impreso 23.20, tax es 3.20 y subtotal es total menos tax, 20.00. Nunca sumes el IVA desglosado al total impreso. Si el ticket desglosa varios impuestos (IVA e IEPS), tax es la SUMA de todos. El mensaje AHORRASTE es ahorro ya incluido en los precios: no lo pongas como discount, déjalo solo en la descripción. Si un dato no se ve, déjalo vacío. No inventes datos.`
+const ollamaPrompt = `Lee este comprobante mexicano y responde SOLO JSON con claves: issuer_rfc, issuer_name, folio, issued_at (YYYY-MM-DD), subtotal, tax, iva, ieps, discount, total (montos como texto decimal, ej "116.00"), currency, description. iva e ieps son el desglose de impuestos tal como se imprime (0.00 si no viene); tax es la suma de todos los impuestos. El subtotal NO es el precio unitario: es la suma de los renglones antes de impuestos; si hay cantidad, multiplica cantidad por precio unitario. Si el ticket no imprime subtotal ni impuestos por separado, pon subtotal igual al total y tax en 0.00. OJO: en tickets de tienda el TOTAL impreso ya incluye el IVA y al final solo lo desglosa (ej. TOTAL 23.20 y abajo IVA 16% 3.20): en ese caso total es el impreso 23.20, tax es 3.20 y subtotal es total menos tax, 20.00. Nunca sumes el IVA desglosado al total impreso. Si el ticket desglosa varios impuestos (IVA e IEPS), tax es la SUMA de todos. El mensaje AHORRASTE es ahorro ya incluido en los precios: no lo pongas como discount, déjalo solo en la descripción. Si un dato no se ve, déjalo vacío. No inventes datos.`
 
 // askOllama hace hasta dos intentos: el segundo, solo si el primero no
 // trajo total ni subtotal, con instrucción enfocada en el bloque de

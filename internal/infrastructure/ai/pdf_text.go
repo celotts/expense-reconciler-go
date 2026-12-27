@@ -330,25 +330,37 @@ func parseInvoiceText(text string) (*ports.Extracted, bool) {
 			return false
 		}
 		diff := subtotal + tax - discount - retISR - retIVA - c
-		return diff >= -100 && diff <= 100
+		return diff >= -1 && diff <= 1 // cuadra solo dentro de 1 centavo; $1 de tolerancia elegía totales falsos
 	})
 
 	out.SubtotalCents, out.TaxCents, out.DiscountCents = subtotal, tax, discount
 	out.IVACents, out.IEPSCents = iva, ieps
 	out.RetentionISRCents, out.RetentionIVACents = retISR, retIVA
 	out.TotalCents = total
+	out.Provenance = "pdf_texto_embebido"
+	out.RawSnapshot = fmt.Sprintf("subtotal=%d iva=%d ieps=%d descuento=%d ret_isr=%d ret_iva=%d total=%d uuid=%s folio=%s fecha=%s (centavos, tal como se leyeron)",
+		subtotal, iva, ieps, discount, retISR, retIVA, total, out.UUID, out.Folio, out.IssuedAt)
 	if total > 0 {
-		if out.SubtotalCents == 0 && tax > 0 {
-			out.SubtotalCents = total - tax + discount + retISR + retIVA
+		// Factura PDF: nunca auto-valida ni es deducible por sí sola,
+		// aunque cuadre. No se deriva subtotal ni IVA que no vengan
+		// etiquetados: lo que falta se captura contra el XML/original.
+		var falta []string
+		if subtotal == 0 {
+			falta = append(falta, "no se leyó subtotal etiquetado (no se derivó del total)")
 		}
-		if out.TaxCents == 0 && out.SubtotalCents > 0 && out.SubtotalCents < total {
-			out.TaxCents = total - out.SubtotalCents + discount
-			out.IVACents = out.TaxCents
+		if tax == 0 && subtotal > 0 && subtotal < total {
+			falta = append(falta, "no se leyó IVA/IEPS etiquetado (no se derivó la diferencia como IVA)")
 		}
-		if out.SubtotalCents == 0 {
-			out.SubtotalCents = total
+		if subtotal > 0 {
+			if diff := subtotal + tax - discount - retISR - retIVA - total; diff > 1 || diff < -1 {
+				falta = append(falta, fmt.Sprintf("subtotal+impuestos-descuento-retenciones no cuadra con el total (diferencia de $%.2f); no se ajustó ningún monto", float64(diff)/100))
+			}
 		}
-		out.Reason = "Datos leídos del texto embebido del PDF, sin IA; verifica antes de conciliar."
+		out.Pending = true
+		out.Reason = "Factura PDF leída de su texto embebido, sin IA: requiere revisión contra el XML CFDI/SAT antes de validar; por el PDF solo no es deducible."
+		if len(falta) > 0 {
+			out.Reason += " Además: " + strings.Join(falta, "; ") + "."
+		}
 		return out, true
 	}
 	out.Pending = true
@@ -441,9 +453,34 @@ func labeledCode(lines []string, labels, allowed []string) string {
 }
 
 // mergeExtracted completa dst con los campos no vacíos de src (sin pisar).
+// Si ambas fuentes leyeron total/UUID y difieren por más de 1 centavo,
+// no se elige en silencio: queda en revisión con ambas lecturas.
 func mergeExtracted(dst, src *ports.Extracted) {
 	if dst == nil || src == nil {
 		return
+	}
+	if dst.TotalCents > 0 && src.TotalCents > 0 {
+		if diff := dst.TotalCents - src.TotalCents; diff > 1 || diff < -1 {
+			dst.Pending = true
+			dst.Reason = strings.TrimSpace(dst.Reason + fmt.Sprintf(" Conflicto de lectura: una fuente leyó total $%.2f y otra $%.2f; confirma contra el original.", float64(dst.TotalCents)/100, float64(src.TotalCents)/100))
+		}
+	}
+	if dst.UUID != "" && src.UUID != "" && !strings.EqualFold(dst.UUID, src.UUID) {
+		dst.Pending = true
+		dst.Reason = strings.TrimSpace(dst.Reason + " Conflicto de lectura: dos UUID distintos entre fuentes; confirma contra el XML.")
+	}
+	if dst.Provenance == "" {
+		dst.Provenance = src.Provenance
+	} else if src.Provenance != "" && dst.Provenance != src.Provenance {
+		dst.Provenance += "+" + src.Provenance
+	}
+	if dst.RawSnapshot == "" {
+		dst.RawSnapshot = src.RawSnapshot
+	} else if src.RawSnapshot != "" {
+		dst.RawSnapshot += " | " + src.RawSnapshot
+	}
+	if dst.CFDIType == "" {
+		dst.CFDIType, dst.RelationType, dst.RelatedUUIDs = src.CFDIType, src.RelationType, src.RelatedUUIDs
 	}
 	if dst.IssuerRFC == "" {
 		dst.IssuerRFC = src.IssuerRFC

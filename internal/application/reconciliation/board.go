@@ -9,8 +9,9 @@ import (
 )
 
 // Tablero banco / caja chica del periodo. Solo lectura.
-// Definición de "comprobante que cuenta": la misma de countsInTotal
-// (validado/conciliado, no rechazado, extemporáneo solo aprobado).
+// Definición de "comprobante que cuenta": rec.Document.CountsInTotal
+// (validado/conciliado, no rechazado, extemporáneo solo aprobado y nunca
+// CFDI cancelado; el cancelado se ve en excluidos, no suma).
 // El tenant sale del JWT (Actor), nunca de un parámetro.
 
 type BoardRow struct {
@@ -48,7 +49,7 @@ type BatchBoard struct {
 	SinComprobanteCents      int64  `json:"sin_comprobante_cents"` // cargos − conciliado
 	SinComprobanteCount      int    `json:"sin_comprobante_count"`
 	DocumentsTotalCents      int64  `json:"documents_total_cents"`    // comprobantes que cuentan
-	DocumentsExcludedCents   int64  `json:"documents_excluded_cents"` // duplicado/rechazado/revisión/extemp. pendiente
+	DocumentsExcludedCents   int64  `json:"documents_excluded_cents"` // duplicado/cancelado/rechazado/revisión/extemp. pendiente
 	DocumentsExcludedCount   int    `json:"documents_excluded_count"`
 	SinCargoCents            int64  `json:"sin_cargo_cents"` // comprobante sin cargo (tránsito)
 	TransitDocCount          int    `json:"transit_doc_count"`
@@ -298,7 +299,7 @@ func explainSource(s SourceBoard) string {
 		msg += " Captura el saldo final del estado en el lote para comparar."
 	}
 	if b.DocumentsExcludedCount > 0 {
-		msg += fmt.Sprintf(" No cuentan %d comprobante(s) por %s (duplicado, rechazado, en revisión o extemporáneo pendiente).",
+		msg += fmt.Sprintf(" No cuentan %d comprobante(s) por %s (duplicado, CFDI cancelado, rechazado, en revisión o extemporáneo pendiente).",
 			b.DocumentsExcludedCount, shared.Cents(b.DocumentsExcludedCents))
 	}
 	return msg

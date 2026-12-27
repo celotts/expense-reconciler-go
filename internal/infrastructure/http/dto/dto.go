@@ -40,41 +40,54 @@ type CloseRequest struct {
 type ReasonRequest struct {
 	Reason string `json:"reason"`
 }
+
+// DocumentRequest: solo datos capturables del comprobante. El estado CFDI,
+// deducible, IVA acreditable/no acreditable y complemento de pago los decide
+// el servidor (lectura del original, SAT y reglas); si el cliente los manda,
+// Decode los rechaza como campo no permitido.
 type DocumentRequest struct {
-	BatchID               string  `json:"batch_id"`
-	FundingSourceID       string  `json:"funding_source_id"`
-	Kind                  string  `json:"kind"`
-	IssuerRFC             string  `json:"issuer_rfc"`
-	IssuerName            string  `json:"issuer_name"`
-	ReceiverRFC           string  `json:"receiver_rfc"`
-	Folio                 string  `json:"folio"`
-	UUID                  string  `json:"uuid"`
-	IssuedAt              *string `json:"issued_at"`
-	SubtotalCents         int64   `json:"subtotal_cents"`
-	TaxCents              int64   `json:"tax_cents"`
-	DiscountCents         int64   `json:"discount_cents"`
-	TotalCents            int64   `json:"total_cents"`
-	Currency              string  `json:"currency"`
-	Category              string  `json:"category"`
-	Description           string  `json:"description"`
-	PaymentForm           string  `json:"payment_form"`
-	PaymentMethod         string  `json:"payment_method"`
-	CFDIUse               string  `json:"cfdi_use"`
-	CFDIStatus            string  `json:"cfdi_status"`
-	HasPaymentComplement  bool    `json:"has_payment_complement"`
-	RetentionISRCents     int64   `json:"retention_isr_cents"`
-	RetentionIVACents     int64   `json:"retention_iva_cents"`
-	AccountingAccount     string  `json:"accounting_account"`
-	CostCenter            string  `json:"cost_center"`
-	Deductible            *bool   `json:"deductible"`
-	DeductibleReason      string  `json:"deductible_reason"`
-	CreditableIVACents    int64   `json:"creditable_iva_cents"`
-	NonCreditableIVACents int64   `json:"non_creditable_iva_cents"`
-	ResponsibleName       string  `json:"responsible_name"`
+	BatchID         string  `json:"batch_id"`
+	FundingSourceID string  `json:"funding_source_id"`
+	Kind            string  `json:"kind"`
+	IssuerRFC       string  `json:"issuer_rfc"`
+	IssuerName      string  `json:"issuer_name"`
+	ReceiverRFC     string  `json:"receiver_rfc"`
+	Folio           string  `json:"folio"`
+	UUID            string  `json:"uuid"`
+	IssuedAt        *string `json:"issued_at"`
+	SubtotalCents   int64   `json:"subtotal_cents"`
+	TaxCents        int64   `json:"tax_cents"`
+	// Desglose capturable IVA/IEPS (lo que se leyó); cuánto acredita,
+	// cuánto queda por acreditar y cuánto no, lo decide el servidor.
+	IVACents          int64  `json:"iva_cents"`
+	IEPSCents         int64  `json:"ieps_cents"`
+	DiscountCents     int64  `json:"discount_cents"`
+	TotalCents        int64  `json:"total_cents"`
+	Currency          string `json:"currency"`
+	Category          string `json:"category"`
+	Description       string `json:"description"`
+	PaymentForm       string `json:"payment_form"`
+	PaymentMethod     string `json:"payment_method"`
+	CFDIUse           string `json:"cfdi_use"`
+	RetentionISRCents int64  `json:"retention_isr_cents"`
+	RetentionIVACents int64  `json:"retention_iva_cents"`
+	AccountingAccount string `json:"accounting_account"`
+	CostCenter        string `json:"cost_center"`
+	ResponsibleName   string `json:"responsible_name"`
+	// Reason: motivo de la corrección; obligatorio si la edición es material
+	// (monto, fecha, RFC, folio/UUID, origen, responsable...) y reabre la
+	// aprobación. En captura manual se ignora.
+	Reason string `json:"reason"`
 }
 type ApprovalRequest struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason"`
+	// ExpectedTotalCents/ExpectedApprovalStatus: foto de lo que el
+	// administrador vio al decidir. Si el comprobante cambió mientras
+	// decidía (otra edición u otra decisión), el servidor responde 409 y
+	// pide recargar en vez de decidir sobre datos distintos.
+	ExpectedTotalCents     *int64 `json:"expected_total_cents"`
+	ExpectedApprovalStatus string `json:"expected_approval_status"`
 }
 type CompanyRequest struct {
 	Name               string `json:"name"`
@@ -131,9 +144,11 @@ type AnnualCloseRequest struct {
 	Reason string `json:"reason"`
 }
 type ReversalRequest struct {
-	TargetYear           int    `json:"target_year"`
-	TargetMonth          int    `json:"target_month"`
-	AmountCents          int64  `json:"amount_cents"`
+	TargetYear  int   `json:"target_year"`
+	TargetMonth int   `json:"target_month"`
+	AmountCents int64 `json:"amount_cents"`
+	// IVACents se acepta por compatibilidad pero se IGNORA: el IVA del
+	// reverso lo deriva el servidor del IVA acreditable del comprobante.
 	IVACents             int64  `json:"iva_cents"`
 	Reason               string `json:"reason"`
 	OriginalAdjustmentID string `json:"original_adjustment_id"`

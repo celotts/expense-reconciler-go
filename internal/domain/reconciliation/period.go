@@ -66,37 +66,38 @@ func (b PeriodBalance) ComputedClosing() int64 {
 // PeriodStats: agregados del periodo (todos los lotes de la empresa en ese
 // año/mes, cualquier fuente). Lo calcula el repositorio; aquí solo se decide.
 type PeriodStats struct {
-	BatchesTotal           int   `json:"batches_total"`
-	BatchesOpen            int   `json:"batches_open"`
-	BatchesClosed          int   `json:"batches_closed"`
-	DocumentsTotal         int   `json:"documents_total"`
-	ApprovalPending        int   `json:"approval_pending"`
-	ExtemporaneousPending  int   `json:"extemporaneous_pending"`
-	ExtemporaneousApproved int   `json:"extemporaneous_approved"`
-	ExtemporaneousCents    int64 `json:"extemporaneous_cents"`
-	ReviewDocs             int   `json:"review_docs"`
-	Duplicates             int   `json:"duplicates"`
-	DuplicateReviewPending int   `json:"duplicate_review_pending"`
-	UnmatchedDocs          int   `json:"unmatched_docs"`
-	UnmatchedDocsCents     int64 `json:"unmatched_docs_cents"`
-	UnmatchedTxns          int   `json:"unmatched_txns"`
-	UnmatchedTxnsCents     int64 `json:"unmatched_txns_cents"`
-	NormalDocsCents        int64 `json:"normal_docs_cents"`
-	BankChargesCents       int64 `json:"bank_charges_cents"`
-	BankCreditsCents       int64 `json:"bank_credits_cents"`
-	MatchedCents           int64 `json:"matched_cents"`
-	DifferenceCents        int64 `json:"difference_cents"`
-	StatementDiffCents     int64 `json:"statement_difference_cents"`
-	HasStatementDiff       bool  `json:"has_statement_difference"`
-	PPDMissingComplement   int   `json:"ppd_missing_complement"`
-	CFDICancelled          int   `json:"cfdi_cancelled"`
-	NoDateOrFuture         int   `json:"no_date_or_future"`
-	CreditableIVACents     int64 `json:"creditable_iva_cents"`
-	NonCreditableIVACents  int64 `json:"non_creditable_iva_cents"`
-	PayablesCents          int64 `json:"payables_cents"`
-	ReversalPending        int   `json:"reversal_pending"`
-	ReversalsCents         int64 `json:"reversals_cents"`
-	ReversalIVACents       int64 `json:"reversal_iva_cents"`
+	BatchesTotal              int   `json:"batches_total"`
+	BatchesOpen               int   `json:"batches_open"`
+	BatchesClosed             int   `json:"batches_closed"`
+	DocumentsTotal            int   `json:"documents_total"`
+	ApprovalPending           int   `json:"approval_pending"`
+	ExtemporaneousPending     int   `json:"extemporaneous_pending"`
+	ExtemporaneousApproved    int   `json:"extemporaneous_approved"`
+	ExtemporaneousCents       int64 `json:"extemporaneous_cents"`
+	ReviewDocs                int   `json:"review_docs"`
+	Duplicates                int   `json:"duplicates"`
+	DuplicateReviewPending    int   `json:"duplicate_review_pending"`
+	UnmatchedDocs             int   `json:"unmatched_docs"`
+	UnmatchedDocsCents        int64 `json:"unmatched_docs_cents"`
+	UnmatchedTxns             int   `json:"unmatched_txns"`
+	UnmatchedTxnsCents        int64 `json:"unmatched_txns_cents"`
+	NormalDocsCents           int64 `json:"normal_docs_cents"`
+	BankChargesCents          int64 `json:"bank_charges_cents"`
+	BankCreditsCents          int64 `json:"bank_credits_cents"`
+	MatchedCents              int64 `json:"matched_cents"`
+	DifferenceCents           int64 `json:"difference_cents"`
+	StatementDiffCents        int64 `json:"statement_difference_cents"`
+	HasStatementDiff          bool  `json:"has_statement_difference"`
+	PPDMissingComplement      int   `json:"ppd_missing_complement"`
+	CFDICancelled             int   `json:"cfdi_cancelled"`
+	NoDateOrFuture            int   `json:"no_date_or_future"`
+	CreditableIVACents        int64 `json:"creditable_iva_cents"`
+	PendingCreditableIVACents int64 `json:"pending_creditable_iva_cents"`
+	NonCreditableIVACents     int64 `json:"non_creditable_iva_cents"`
+	PayablesCents             int64 `json:"payables_cents"`
+	ReversalPending           int   `json:"reversal_pending"`
+	ReversalsCents            int64 `json:"reversals_cents"`
+	ReversalIVACents          int64 `json:"reversal_iva_cents"`
 }
 
 type PeriodChecklistItem struct {
@@ -175,7 +176,7 @@ func EvaluatePeriodClose(s PeriodStats) (items []PeriodChecklistItem, blockers, 
 		add("LOTES_ABIERTOS", "bloqueo", fmt.Sprintf("Hay %d lote(s) sin cerrar en el periodo.", s.BatchesOpen), "Cierra cada lote o déjalo explicado; el periodo no cierra con lotes abiertos.", s.BatchesOpen)
 	}
 	if s.ApprovalPending > 0 {
-		add("APROBACION_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d comprobante(s) con aprobación pendiente (%d extemporáneo(s)).", s.ApprovalPending, s.ExtemporaneousPending), "El contador aprueba o rechaza cada uno con motivo; la aprobación pendiente no se salta.", s.ApprovalPending)
+		add("APROBACION_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d comprobante(s) con aprobación pendiente (%d extemporáneo(s)).", s.ApprovalPending, s.ExtemporaneousPending), "Solo el administrador aprueba o rechaza cada uno con motivo en «Aprobaciones pendientes»; el contador concilia y cierra, pero no decide. La aprobación pendiente no se salta.", s.ApprovalPending)
 	}
 	if s.ReviewDocs > 0 {
 		add("REQUIERE_REVISION", "bloqueo", fmt.Sprintf("Hay %d comprobante(s) que requieren revisión (fecha, monto, aritmética o lectura).", s.ReviewDocs), "Corrige contra el original o rechaza con motivo antes de cerrar.", s.ReviewDocs)
@@ -184,13 +185,13 @@ func EvaluatePeriodClose(s PeriodStats) (items []PeriodChecklistItem, blockers, 
 		add("FECHA_INVALIDA", "bloqueo", fmt.Sprintf("Hay %d comprobante(s) sin fecha, con fecha inválida o futura.", s.NoDateOrFuture), "Captura la fecha impresa; sin fecha no se puede ubicar el periodo.", s.NoDateOrFuture)
 	}
 	if s.CFDICancelled > 0 {
-		add("CFDI_CANCELADO", "bloqueo", fmt.Sprintf("Hay %d CFDI cancelado(s) contando en el periodo.", s.CFDICancelled), "Pide reexpedición o exclúyelo con decisión del contador; un CFDI cancelado no comprueba gasto ni IVA.", s.CFDICancelled)
+		add("CFDI_CANCELADO", "bloqueo", fmt.Sprintf("Hay %d CFDI cancelado(s) contando en el periodo.", s.CFDICancelled), "Pide reexpedición o exclúyelo con decisión del administrador; un CFDI cancelado no comprueba gasto ni IVA.", s.CFDICancelled)
 	}
 	if s.ReversalPending > 0 {
-		add("REVERSO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d reverso(s) pendiente(s) de aprobación.", s.ReversalPending), "Otra persona contador/admin aprueba o rechaza el reverso con motivo; un error sin decidir no se cierra.", s.ReversalPending)
+		add("REVERSO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d reverso(s) pendiente(s) de aprobación.", s.ReversalPending), "Solo el administrador aprueba o rechaza el reverso con motivo; el contador lo solicita, no lo decide. Un error sin decidir no se cierra.", s.ReversalPending)
 	}
 	if s.DuplicateReviewPending > 0 {
-		add("NO_DUPLICADO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d solicitud(es) de no duplicado pendiente(s) de decisión.", s.DuplicateReviewPending), "Otra persona contador/admin aprueba o rechaza cada solicitud con motivo en Comprobantes > Ver duplicados; si se aprueba, el comprobante suma en este periodo y debe entrar antes de cerrar.", s.DuplicateReviewPending)
+		add("NO_DUPLICADO_PENDIENTE", "bloqueo", fmt.Sprintf("Hay %d solicitud(es) de no duplicado pendiente(s) de decisión.", s.DuplicateReviewPending), "Solo el administrador aprueba o rechaza cada solicitud con motivo en Comprobantes > Ver duplicados; el contador puede solicitarla, no decidirla. Si se aprueba, el comprobante suma en este periodo y debe entrar antes de cerrar.", s.DuplicateReviewPending)
 	}
 	if s.Duplicates > 0 {
 		add("DUPLICADOS_EXCLUIDOS", "ok", fmt.Sprintf("Hay %d duplicado(s) excluidos de los totales.", s.Duplicates), "Quedan enlazados al original; no suman dos veces.", s.Duplicates)

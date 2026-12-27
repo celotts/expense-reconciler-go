@@ -4,7 +4,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base32"
@@ -17,7 +16,7 @@ import (
 
 func NewTOTPSecret() string {
 	b := make([]byte, 20)
-	_, _ = rand.Read(b)
+	mustRand(b)
 	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
 }
 func TOTPCode(secret string, at time.Time) (string, error) {
@@ -55,8 +54,13 @@ func ValidTOTPCounter(secret, code string) (int64, bool) {
 	}
 	return 0, false
 }
+
+// EncryptSecret v2: la clave se deriva con separación de dominio para
+// que el material JWT no sea directamente la clave AES del MFA.
+// DecryptSecret acepta v2 y el formato anterior (sin prefijo), para no
+// romper secretos MFA ya enrolados; al re-enrolar se guarda como v2.
 func EncryptSecret(keyMaterial, plain string) (string, error) {
-	key := sha256.Sum256([]byte(keyMaterial))
+	key := sha256.Sum256([]byte("expense-reconciler-mfa-v2:" + keyMaterial))
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return "", err
@@ -66,14 +70,19 @@ func EncryptSecret(keyMaterial, plain string) (string, error) {
 		return "", err
 	}
 	nonce := make([]byte, g.NonceSize())
-	_, _ = rand.Read(nonce)
-	return base64.StdEncoding.EncodeToString(g.Seal(nonce, nonce, []byte(plain), nil)), nil
+	mustRand(nonce)
+	return "v2:" + base64.StdEncoding.EncodeToString(g.Seal(nonce, nonce, []byte(plain), nil)), nil
 }
 func DecryptSecret(keyMaterial, enc string) (string, error) {
 	if enc == "" {
 		return "", fmt.Errorf("sin secreto")
 	}
-	key := sha256.Sum256([]byte(keyMaterial))
+	material := keyMaterial
+	if strings.HasPrefix(enc, "v2:") {
+		material = "expense-reconciler-mfa-v2:" + keyMaterial
+		enc = strings.TrimPrefix(enc, "v2:")
+	}
+	key := sha256.Sum256([]byte(material))
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return "", err
@@ -93,8 +102,10 @@ func NewRecoveryCodes() ([]string, []string) {
 	codes := []string{}
 	hashes := []string{}
 	for i := 0; i < 8; i++ {
-		b := make([]byte, 5)
-		_, _ = rand.Read(b)
+		// 64 bits por código (antes 40): sigue siendo tecleable y no se
+		// adivina en línea con el límite de login fallido.
+		b := make([]byte, 8)
+		mustRand(b)
 		c := strings.ToUpper(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b))
 		codes = append(codes, c)
 		hashes = append(hashes, HashToken(c))

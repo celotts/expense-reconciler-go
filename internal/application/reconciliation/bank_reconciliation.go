@@ -161,18 +161,8 @@ func (s BatchService) BankReconciliation(ctx context.Context, a Actor, batchID s
 	return ComputeBankReconciliation(b, f, docs, txns), nil
 }
 
-// countsInTotal: definición única de comprobante que suma en totales.
-// Espejo SQL en reconciliation_repo.go (batchSelect, Dashboard, fundingCols),
-// period_repo.go y board_repo.go: deben cambiar juntos.
-func countsInTotal(d rec.Document) bool {
-	if d.Status != "validado" && d.Status != "conciliado" {
-		return false
-	}
-	if d.ApprovalStatus == "rechazado" {
-		return false
-	}
-	if d.Extemporaneous && d.ApprovalStatus == "pendiente" {
-		return false
-	}
-	return true
-}
+// countsInTotal delega en la definición única del dominio
+// (Document.CountsInTotal: validado/conciliado, nunca cancelado ni
+// tipo E/P/N/T, nunca rechazado ni extemporáneo pendiente). Espejo
+// SQL en reconciliation_repo.go, period_repo.go y board_repo.go.
+func countsInTotal(d rec.Document) bool { return d.CountsInTotal() }

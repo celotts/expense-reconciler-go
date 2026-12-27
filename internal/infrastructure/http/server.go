@@ -62,7 +62,9 @@ func NewApp(cfg configs.Config, pool *pgxpool.Pool) *App {
 		JWT: jwt, RefreshTTL: cfg.RefreshTTL, IdleTimeout: cfg.IdleTimeout, AbsoluteTTL: cfg.AbsoluteTTL, MaxFailedLogin: cfg.MaxFailedLogin, Lockout: cfg.Lockout, Audit: auditFn, MFARequiredRoles: cfg.MFARequiredRoles, MFASecretKey: cfg.JWTSecret,
 	}
 	var extractor ports.DocumentExtractor = ai.MockExtractor{}
-	if cfg.OllamaURL != "" {
+	// "off" es apagado explícito: sin este corte se creaba un extractor
+	// apuntando a la URL literal "off".
+	if cfg.OllamaURL != "" && !strings.EqualFold(cfg.OllamaURL, "off") {
 		extractor = ai.OllamaExtractor{URL: cfg.OllamaURL, Model: cfg.OllamaModel, Fallback: ai.MockExtractor{}}
 	}
 	app.batchSvc = apprec.BatchService{Repo: repo, Audit: auditFn}
@@ -140,13 +142,29 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 		}
 		return true
 	}}
+	// Límite por empresa+usuario ya autenticado: el límite por IP no basta
+	// tras NAT/proxy ni contra una cuenta que abusa desde muchas IPs.
+	userLimit := middleware.AuthenticatedRateLimiter(600, time.Minute)
 	protect := func(roles []string, h http.HandlerFunc) http.Handler {
 		var handler http.Handler = h
 		if len(roles) > 0 {
 			// Cada 403 por rol queda en la auditoría de la empresa del actor.
 			handler = middleware.RequireRoleAudited(roles, auditFn)(handler)
 		}
-		return auth.Handler(handler)
+		return auth.Handler(userLimit.Handler(handler))
+	}
+	// Rutas caras (IA, importación, exportación): límite propio más bajo
+	// por usuario y, en subidas, concurrencia acotada.
+	protectExpensive := func(roles []string, perMinute int, concurrent int, h http.HandlerFunc) http.Handler {
+		var handler http.Handler = h
+		if concurrent > 0 {
+			handler = middleware.ConcurrencyLimit(handler, concurrent)
+		}
+		handler = middleware.AuthenticatedRateLimiter(perMinute, time.Minute).Handler(handler)
+		if len(roles) > 0 {
+			handler = middleware.RequireRoleAudited(roles, auditFn)(handler)
+		}
+		return auth.Handler(userLimit.Handler(handler))
 	}
 	all := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador, domauth.RoleAprobador, domauth.RoleLectura}
 	captura := []string{domauth.RoleAdmin, domauth.RoleContador, domauth.RoleDigitalizador}
@@ -230,10 +248,10 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	mux.Handle("GET /api/documents", protect(all, docH.List))
 	mux.Handle("POST /api/documents/manual", protect(captura, docH.Manual))
-	mux.Handle("POST /api/documents/upload", protect(captura, docH.Upload))
+	mux.Handle("POST /api/documents/upload", protectExpensive(captura, 60, 3, docH.Upload))
 	mux.Handle("GET /api/documents/{id}", protect(all, docH.Get))
 	mux.Handle("PUT /api/documents/{id}", protect(captura, docH.Update))
-	mux.Handle("POST /api/documents/{id}/reprocess", protect(captura, docH.Reprocess))
+	mux.Handle("POST /api/documents/{id}/reprocess", protectExpensive(captura, 60, 3, docH.Reprocess))
 	// Decisiones de aprobación: solo administrador (responsable de la
 	// decisión). Contador/aprobador/digitalizador/lectura reciben 403
 	// en español y el intento queda en auditoría (protect audita).
@@ -241,13 +259,13 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("POST /api/documents/{id}/approval", protect(admin, docH.Approval))
 	mux.Handle("POST /api/documents/{id}/not-duplicate", protect(solicita, docH.RequestNotDuplicate))
 	mux.Handle("POST /api/documents/{id}/not-duplicate/approval", protect(admin, docH.DecideNotDuplicate))
-	mux.Handle("POST /api/documents/{id}/verify-sat", protect(contador, docH.VerifySAT))
+	mux.Handle("POST /api/documents/{id}/verify-sat", protectExpensive(contador, 60, 0, docH.VerifySAT))
 	mux.Handle("GET /api/documents/{id}/original", protect(all, docH.Original))
 	mux.Handle("GET /api/documents/{id}/preview", protect(all, docH.Preview))
 
 	mux.Handle("GET /api/transactions", protect(all, txnH.List))
 	mux.Handle("POST /api/transactions", protect(contador, txnH.Create))
-	mux.Handle("POST /api/transactions/import", protect(contador, txnH.Import))
+	mux.Handle("POST /api/transactions/import", protectExpensive(contador, 30, 3, txnH.Import))
 	mux.Handle("PUT /api/transactions/{id}", protect(contador, txnH.UpdateStatus))
 	mux.Handle("GET /api/bank-statements", protect(all, txnH.ListStatements))
 	mux.Handle("GET /api/bank-statements/{id}/original", protect(all, txnH.StatementOriginal))
@@ -256,7 +274,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/matches", protect(all, matchH.List))
 	mux.Handle("GET /api/matches/suggestions", protect(all, matchH.Suggestions))
 	mux.Handle("POST /api/matches", protect(contador, matchH.Create))
-	mux.Handle("POST /api/matches/auto", protect(contador, matchH.Auto))
+	mux.Handle("POST /api/matches/auto", protectExpensive(contador, 30, 0, matchH.Auto))
 	mux.Handle("DELETE /api/matches/{id}", protect(contador, matchH.Delete))
 
 	mux.Handle("GET /api/users", protect(admin, authH.ListUsers))
@@ -268,7 +286,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
 	mux.Handle("GET /api/security-events", protect(contador, secH.List))
-	mux.Handle("GET /api/export", protect(contador, matchH.ExportFile))
+	mux.Handle("GET /api/export", protectExpensive(contador, 30, 0, matchH.ExportFile))
 
 	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
 	mux.Handle("POST /api/accounting-periods", protect(contador, periodH.Open))
@@ -296,6 +314,14 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 			return
 		}
 		path := strings.TrimPrefix(r.URL.Path, "/")
+		// Dotfiles nunca se sirven ni caen al SPA: /.env y similares dan
+		// 404 aunque algún día entren al embed por error.
+		for _, seg := range strings.Split(path, "/") {
+			if strings.HasPrefix(seg, ".") && seg != ".well-known" {
+				handlers.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "ruta no encontrada"})
+				return
+			}
+		}
 		if path == "" {
 			path = "index.html"
 		}
@@ -310,15 +336,42 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 
 	general := middleware.NewRateLimiter(1200, time.Minute)
 	withIP := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.Config.ForceHTTPS && r.TLS == nil && !(a.Config.TrustProxy && r.Header.Get("X-Forwarded-Proto") == "https") && r.URL.Path != "/health" {
+		if a.Config.ForceHTTPS && r.TLS == nil && !(a.Config.TrustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) && r.URL.Path != "/health" {
+			// Host lo manda el cliente: sin validar sería redirección
+			// abierta/cache envenenada a un dominio ajeno.
+			if !validRedirectHost(r.Host) {
+				handlers.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "host no válido"})
+				return
+			}
 			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
 			return
 		}
-		general.Handler(middleware.JSONBodyLimit(mux)).ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), middleware.ClientIP(r))))
+		general.Handler(middleware.SameOriginGuard(middleware.JSONBodyLimit(mux), a.Config.TrustProxy)).ServeHTTP(w, r)
 	})
-	// Detector fuera de Recovery/rate-limit para ver también 429 y 500;
-	// solo observa y registra, no bloquea peticiones legítimas.
-	return middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy)
+	// La IP se resuelve una sola vez, lo más afuera: detector, login,
+	// rate-limit y auditoría ven la misma (proxy confiable o socket).
+	withClientIP := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip := middleware.ResolveClientIP(r, a.Config.TrustProxy)
+		middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy).
+			ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), ip)))
+	})
+	return withClientIP
+}
+
+// validRedirectHost acepta hostname/IP con puerto opcional, sin
+// userinfo, espacios ni caracteres de control.
+func validRedirectHost(host string) bool {
+	if host == "" || len(host) > 255 || strings.ContainsAny(host, " @/\\\r\n\t") {
+		return false
+	}
+	for _, r := range host {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '-' || r == ':' || r == '[' || r == ']' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (a *App) Server() *http.Server {
@@ -329,11 +382,9 @@ func (a *App) Server() *http.Server {
 		ReadTimeout:       5 * time.Minute,
 		WriteTimeout:      10 * time.Minute, // la lectura con IA puede tardar minutos
 		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    64 << 10,
+		MaxHeaderBytes:    32 << 10,
 	}
 }
-
-var _ = fmt.Sprint
 
 // DisableDemo desactiva las cuentas demo sembradas y revoca sus sesiones.
 // Se corre cuando SEED_DEMO=false para que no quede puerta trasera conocida.
@@ -361,9 +412,8 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		  AND lower(email) LIKE '%@demo.local' AND NOT active`); err != nil {
 		return err
 	}
-	if existing, err := a.users.GetUserByEmail(ctx, "admin@demo.local"); err == nil && existing != nil {
-		return nil // already seeded
-	}
+	// Idempotente y reparable: si una siembra anterior quedó a medias
+	// (usuarios sin fuentes/lote), se completa lo que falta sin duplicar.
 	loc, err := time.LoadLocation("America/Mexico_City")
 	if err != nil {
 		loc = time.UTC
@@ -376,12 +426,15 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		}
 		return fmt.Sprintf("%04d-%02d-%02d", year, month, d)
 	}
-	t := &tenant.Tenant{ID: security.NewID(), Name: "Empresa Demo SA de CV", RFC: "DEM010101AAA"}
-	if err := a.tenants.Create(ctx, t); err != nil {
-		if got, gerr := a.tenants.GetByRFC(ctx, t.RFC); gerr == nil {
-			t = got
-		} else {
-			return err
+	t, err := a.tenants.GetByRFC(ctx, "DEM010101AAA")
+	if err != nil || t == nil {
+		t = &tenant.Tenant{ID: security.NewID(), Name: "Empresa Demo SA de CV", RFC: "DEM010101AAA"}
+		if err := a.tenants.Create(ctx, t); err != nil {
+			if got, gerr := a.tenants.GetByRFC(ctx, t.RFC); gerr == nil && got != nil {
+				t = got
+			} else {
+				return err
+			}
 		}
 	}
 	hasher := security.PasswordHasher{}
@@ -415,9 +468,13 @@ func (a *App) SeedDemo(ctx context.Context) error {
 	actor := apprec.Actor{ID: adminUser.ID, Name: adminUser.Name, TenantID: t.ID, Role: domauth.RoleAdmin}
 	fundings, _ := a.repo.ListFunding(ctx, t.ID)
 	var banco *rec.FundingSource
+	hasCaja := false
 	for i := range fundings {
-		if fundings[i].Type == "banco" {
+		if fundings[i].Type == "banco" && banco == nil {
 			banco = &fundings[i]
+		}
+		if fundings[i].Type == "caja_chica" {
+			hasCaja = true
 		}
 	}
 	if banco == nil {
@@ -425,6 +482,8 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		if err := a.repo.CreateFunding(ctx, banco); err != nil {
 			return err
 		}
+	}
+	if !hasCaja {
 		caja := &rec.FundingSource{ID: security.NewID(), TenantID: t.ID, Name: "Caja chica oficina", Type: "caja_chica", Currency: "MXN", OpeningBalanceCents: 500000, FixedFundCents: 500000, Active: true}
 		if err := a.repo.CreateFunding(ctx, caja); err != nil {
 			return err
@@ -443,12 +502,17 @@ func (a *App) SeedDemo(ctx context.Context) error {
 		return a.ingest.CreateManual(ctx, actor, d)
 	}
 	d1Date, d2Date, d3Date := day(5), day(8), day(10)
+	// Fixture demo local: CFDI tipo I vigente de ejemplo para probar el
+	// flujo completo. No es una verificación SAT real.
 	docCFDI, err := mkDoc(&rec.Document{
-		Kind: "cfdi", IssuerRFC: "ABC010101AA1", IssuerName: "Proveedor Demo SA de CV",
+		Kind: "cfdi", Origin: "cfdi", IssuerRFC: "ABC010101AA1", IssuerName: "Proveedor Demo SA de CV",
 		ReceiverRFC: t.RFC, Folio: "A123", UUID: "12345678-1234-1234-1234-1234567890AB",
-		IssuedAt: &d1Date, SubtotalCents: 100000, TaxCents: 16000, TotalCents: 116000,
+		IssuedAt: &d1Date, SubtotalCents: 100000, TaxCents: 16000, IVACents: 16000, IEPSCents: 0, TotalCents: 116000,
 		Currency: "MXN", Category: "Servicios", Description: "Servicio de consultoría",
-		PaymentForm: "03", PaymentMethod: "PUE", CFDIUse: "G03", AccountingAccount: "601-01", CostCenter: "Administración", ResponsibleName: "Admin Demo",
+		PaymentForm: "03", PaymentMethod: "PUE", CFDIUse: "G03", CFDIStatus: "vigente", CFDIType: "I",
+		SATMessage:           "Dato demo local: vigencia de ejemplo, sin consulta real al SAT.",
+		ExtractionProvenance: "demo_local", ExtractionRawSnapshot: "subtotal=100000 iva=16000 ieps=0 total=116000 uuid=12345678-1234-1234-1234-1234567890AB folio=A123 (centavos, fixture demo)",
+		AccountingAccount: "601-01", CostCenter: "Administración", ResponsibleName: "Admin Demo",
 	})
 	if err != nil {
 		return err

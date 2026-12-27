@@ -13,16 +13,18 @@ func TestDocumentsTotalSoloLoQueCuenta(t *testing.T) {
 	b := &rec.Batch{ID: "b1", Folio: "LOT-1", OpeningBalanceCents: 100000}
 	f := &rec.FundingSource{Type: "banco"}
 	docs := []rec.Document{
-		{Status: "conciliado", ApprovalStatus: "aprobado", TotalCents: 10000},                      // suma
-		{Status: "validado", ApprovalStatus: "aprobado", TotalCents: 20000},                        // suma
-		{Status: "validado", ApprovalStatus: "pendiente", TotalCents: 30000},                       // suma: pendiente por monto, ya validado
-		{Status: "validado", ApprovalStatus: "aprobado", Extemporaneous: true, TotalCents: 40000},  // suma: extemp. aprobado
-		{Status: "duplicado", ApprovalStatus: "aprobado", TotalCents: 99900},                       // no
-		{Status: "validado", ApprovalStatus: "rechazado", TotalCents: 50000},                       // no
-		{Status: "conciliado", ApprovalStatus: "rechazado", TotalCents: 60000},                     // no, ni en conciliado
-		{Status: "requiere_revision", ApprovalStatus: "pendiente", TotalCents: 70000},              // no
-		{Status: "pendiente", ApprovalStatus: "pendiente", TotalCents: 80000},                      // no
-		{Status: "validado", ApprovalStatus: "pendiente", Extemporaneous: true, TotalCents: 90000}, // no: extemp. pendiente
+		{Status: "conciliado", ApprovalStatus: "aprobado", TotalCents: 10000},                        // suma
+		{Status: "validado", ApprovalStatus: "aprobado", TotalCents: 20000},                          // suma
+		{Status: "validado", ApprovalStatus: "pendiente", TotalCents: 30000},                         // suma: pendiente por monto, ya validado
+		{Status: "validado", ApprovalStatus: "aprobado", Extemporaneous: true, TotalCents: 40000},    // suma: extemp. aprobado
+		{Status: "duplicado", ApprovalStatus: "aprobado", TotalCents: 99900},                         // no
+		{Status: "validado", ApprovalStatus: "rechazado", TotalCents: 50000},                         // no
+		{Status: "conciliado", ApprovalStatus: "rechazado", TotalCents: 60000},                       // no, ni en conciliado
+		{Status: "requiere_revision", ApprovalStatus: "pendiente", TotalCents: 70000},                // no
+		{Status: "pendiente", ApprovalStatus: "pendiente", TotalCents: 80000},                        // no
+		{Status: "validado", ApprovalStatus: "pendiente", Extemporaneous: true, TotalCents: 90000},   // no: extemp. pendiente
+		{Status: "validado", ApprovalStatus: "aprobado", CFDIStatus: "cancelado", TotalCents: 11000}, // no: CFDI cancelado
+		{Status: "conciliado", ApprovalStatus: "aprobado", CFDIType: "P", TotalCents: 12000},         // no: REP no es gasto
 	}
 	br := appreconciliation.ComputeBankReconciliation(b, f, docs, nil)
 	if br.DocumentsTotalCents != 100000 {
@@ -31,7 +33,7 @@ func TestDocumentsTotalSoloLoQueCuenta(t *testing.T) {
 	if br.MatchedTotalCents != 10000 {
 		t.Fatalf("MatchedTotalCents=%d, esperado 10000 (el conciliado rechazado no cuenta)", br.MatchedTotalCents)
 	}
-	if br.DocumentsExcludedCents != 99900+50000+60000+70000+80000+90000 {
+	if br.DocumentsExcludedCents != 99900+50000+60000+70000+80000+90000+11000+12000 {
 		t.Fatalf("DocumentsExcludedCents=%d", br.DocumentsExcludedCents)
 	}
 	if br.PorComprobarCents != 70000+80000 {

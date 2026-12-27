@@ -111,6 +111,7 @@ type CustodyReport struct {
 	Validated      int            `json:"validated"`
 	NeedsReview    int            `json:"needs_review"`
 	Duplicates     int            `json:"duplicates"`
+	CFDICancelled  int            `json:"cfdi_cancelled"` // cancelado + no_encontrado: no suma
 	Extemporaneous int            `json:"extemporaneous"`
 	SamplePending  int            `json:"sample_pending"`
 	Origins        []OriginReport `json:"origins"`
@@ -151,6 +152,9 @@ func (s IngestionService) CustodyReport(ctx context.Context, a Actor, batchID st
 		if d.Extemporaneous {
 			rep.Extemporaneous++
 		}
+		if d.CFDIStatus == "cancelado" || d.CFDIStatus == "no_encontrado" {
+			rep.CFDICancelled++
+		}
 		o := d.Origin
 		if o == "" {
 			o = rec.OriginOf(d.Kind, d.Mime)
@@ -185,6 +189,8 @@ func (s IngestionService) CustodyReport(ctx context.Context, a Actor, batchID st
 		rep.Origins = append(rep.Origins, *or)
 	}
 	switch {
+	case rep.CFDICancelled > 0:
+		rep.Verdict = fmt.Sprintf("No cerrar todavía: %d CFDI cancelado(s)/no encontrado(s) ante el SAT no comprueban gasto; pide reexpedición o déjalos fuera con motivo.", rep.CFDICancelled)
 	case rep.SamplePending > 0:
 		rep.Verdict = fmt.Sprintf("No cerrar todavía: faltan %d revisiones de muestra por firmar.", rep.SamplePending)
 	case rep.NeedsReview > 0:

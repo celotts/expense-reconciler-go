@@ -8,6 +8,10 @@ cd "$(dirname "$0")/.."
 if [ ! -f .env ]; then
   echo "Falta .env en la raíz del proyecto. No hago nada." >&2; exit 1
 fi
+if ! grep -Eqi '^APP_ENV=(local|test)[[:space:]]*$' .env; then
+  echo "APP_ENV no es local ni test en .env: la demo no se reinicia fuera de ambientes de prueba." >&2
+  exit 1
+fi
 if ! grep -qi '^SEED_DEMO=true' .env; then
   echo "SEED_DEMO no está en true en .env (falta la línea o está en false): la demo NO se generó y seguirás entrando a tu empresa real." >&2
   echo "Para la demo local: pon SEED_DEMO=true y APP_ENV=local en .env, corre make up (siembra empresa y usuarios demo) y luego make demo-reset." >&2
@@ -16,6 +20,10 @@ fi
 DB_NAME=$(grep -i '^POSTGRES_DB=' .env | tail -1 | cut -d= -f2- | tr -d ' \r')
 DB_USER=$(grep -i '^POSTGRES_USER=' .env | tail -1 | cut -d= -f2- | tr -d ' \r')
 DB_NAME=${DB_NAME:-expense}; DB_USER=${DB_USER:-expense}
+# Van sin comillas en $PSQL: solo nombres simples, nada de inyección
+# de argumentos desde un .env alterado.
+case "$DB_NAME" in *[!A-Za-z0-9_]*) echo "POSTGRES_DB no válido." >&2; exit 1;; esac
+case "$DB_USER" in *[!A-Za-z0-9_]*) echo "POSTGRES_USER no válido." >&2; exit 1;; esac
 case "$DB_NAME" in
   *prod*|*produccion*|*production*)
     echo "POSTGRES_DB parece de producción ($DB_NAME). No hago nada." >&2; exit 1 ;;

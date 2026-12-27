@@ -221,3 +221,17 @@ func TestAdminUpdateUserGuardas(t *testing.T) {
 		t.Fatalf("edición vacía debe ser validación, fue %v", err)
 	}
 }
+
+// Nadie crea ni promueve un administrador alterno con clave conocida:
+// anularía la segregación de aprobaciones.
+func TestNoSeCreaNiPromueveOtroAdministrador(t *testing.T) {
+	_, svc, _ := profileFixture()
+	ctx := context.Background()
+	if _, err := svc.CreateUser(ctx, "t1", "Admin Alterno", "alterno@a.local", "ClaveSegura2026!", domauth.RoleAdmin); !errors.Is(err, shared.ErrValidation) {
+		t.Fatalf("crear admin alterno debe ser validación, fue %v", err)
+	}
+	if _, err := svc.AdminUpdateUser(ctx, "t1", "admin1", "Admin Uno", domauth.RoleAdmin, "digi1",
+		appauth.UserUpdate{Role: strptr(domauth.RoleAdmin)}); !errors.Is(err, shared.ErrValidation) {
+		t.Fatalf("promover a admin debe ser validación, fue %v", err)
+	}
+}

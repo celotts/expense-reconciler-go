@@ -18,7 +18,11 @@ import (
 //     cerrado no se tocan; el efecto entra en ajustes de ese periodo y se
 //     arrastra corregido al siguiente. IVA ya acreditado se revierte en el
 //     periodo abierto y el contador evalúa complementaria si ya declaró.
-func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID string, targetYear, targetMonth int, amountCents, ivaCents int64, reason, originalAdjustmentID string) (*rec.PeriodAdjustment, error) {
+//
+// CreateReversal: el IVA del reverso lo deriva el servidor del IVA
+// acreditable guardado (proporcional al importe reversado); el parámetro
+// ivaCents del cliente se ignora para que nadie imponga un acreditable.
+func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID string, targetYear, targetMonth int, amountCents, _ int64, reason, originalAdjustmentID string) (*rec.PeriodAdjustment, error) {
 	if err := requireContador(a, "crear un reverso"); err != nil {
 		return nil, err
 	}
@@ -55,7 +59,10 @@ func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID s
 	if d.Status == "duplicado" && kind == rec.AdjustmentReversal {
 		return nil, shared.Validation("ese comprobante ya está marcado duplicado y fuera de totales; no necesita reverso")
 	}
-	if amountCents <= 0 {
+	if amountCents < 0 {
+		return nil, shared.Validation("el importe del reverso no puede ser negativo; déjalo en cero para revertir el total")
+	}
+	if amountCents == 0 {
 		amountCents = limit // reverso total por defecto
 	}
 	if amountCents > limit {
@@ -68,11 +75,19 @@ func (s PeriodService) CreateReversal(ctx context.Context, a Actor, documentID s
 	if already+amountCents > limit {
 		return nil, shared.Validation(fmt.Sprintf("ya hay reversos por %s; este excedería el importe original %s", shared.Cents(already), shared.Cents(limit)))
 	}
-	if ivaCents < 0 || ivaCents > amountCents {
-		return nil, shared.Validation("el IVA del reverso no puede ser negativo ni mayor que el importe reversado")
+	// IVA derivado, nunca del cliente: proporcional al IVA acreditable
+	// del comprobante (o del reverso original), redondeado al centavo.
+	ivaBase, ivaTotal := d.CreditableIVACents, d.TotalCents
+	if kind == rec.AdjustmentReversalOfReversal {
+		orig, err := s.Repo.GetPeriodAdjustment(ctx, a.TenantID, originalAdjustmentID)
+		if err != nil {
+			return nil, err
+		}
+		ivaBase, ivaTotal = orig.IVACents, orig.AmountCents
 	}
-	if ivaCents == 0 && amountCents == d.TotalCents && kind == rec.AdjustmentReversal {
-		ivaCents = d.CreditableIVACents
+	ivaCents := proportionalCents(ivaBase, amountCents, ivaTotal)
+	if ivaCents > amountCents {
+		ivaCents = amountCents
 	}
 	originYear, originMonth := batch.PeriodYear, batch.PeriodMonth
 	if d.AccountingPeriodYear > 0 {
@@ -121,6 +136,33 @@ func (s PeriodService) DecideReversal(ctx context.Context, a Actor, id string, a
 	}
 	if err := ensureAccountingPeriodOpen(ctx, s.Repo, a.TenantID, adj.TargetYear, adj.TargetMonth); err != nil {
 		return nil, err
+	}
+	if approve {
+		// Revalidar contra el estado de ahora: el comprobante sigue
+		// existiendo, no es duplicado y los reversos (pendientes +
+		// aprobados) no exceden el importe a corregir, aunque dos
+		// solicitudes se hayan creado a la vez.
+		d, err := s.Repo.GetDocument(ctx, a.TenantID, adj.DocumentID)
+		if err != nil {
+			return nil, err
+		}
+		limit := d.TotalCents
+		if adj.OriginalAdjustmentID != "" {
+			orig, err := s.Repo.GetPeriodAdjustment(ctx, a.TenantID, adj.OriginalAdjustmentID)
+			if err != nil {
+				return nil, err
+			}
+			limit = orig.AmountCents
+		} else if d.Status == "duplicado" {
+			return nil, shared.Validation("ese comprobante ya está marcado duplicado y fuera de totales; el reverso ya no aplica, recházalo con motivo")
+		}
+		total, err := s.Repo.ApprovedReversalCents(ctx, a.TenantID, adj.DocumentID, adj.OriginalAdjustmentID)
+		if err != nil {
+			return nil, err
+		}
+		if total > limit {
+			return nil, shared.Conflict(fmt.Sprintf("los reversos de ese comprobante ya suman %s y exceden el importe a corregir %s; no se aprueba otro hasta resolver el exceso", shared.Cents(total), shared.Cents(limit)))
+		}
 	}
 	status := rec.AdjustmentRejected
 	if approve {
@@ -203,4 +245,16 @@ func (s PeriodService) AnnualClose(ctx context.Context, a Actor, year int, reaso
 	out.Balances = opening
 	out.Explanation = fmt.Sprintf("Ejercicio %d cerrado. Se arrastran banco, caja, proveedores, IVA y tránsito; el gasto acumulado del ejercicio se reinicia en enero %d. Este producto controla conciliación de gastos, no sustituye contabilidad general ni determinación fiscal.", year, year+1)
 	return out, nil
+}
+
+// proportionalCents reparte base en la proporción amount/total con
+// redondeo al centavo más cercano, sin flotantes.
+func proportionalCents(base, amount, total int64) int64 {
+	if base <= 0 || amount <= 0 || total <= 0 {
+		return 0
+	}
+	if amount >= total {
+		return base
+	}
+	return (base*amount + total/2) / total
 }

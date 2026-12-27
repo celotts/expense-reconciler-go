@@ -27,6 +27,23 @@ func (s IngestionService) dupRepo() (duplicateReviewRepo, error) {
 	return r, nil
 }
 
+// sameCFDIUUIDConflict: dos comprobantes con el mismo UUID de CFDI no
+// pueden contar a la vez (índice único 000018). Error en español, nunca
+// el error SQL crudo.
+func (s IngestionService) sameCFDIUUIDConflict(ctx context.Context, a Actor, d *rec.Document) error {
+	if !validCFDIUUID(d.UUID) {
+		return nil
+	}
+	existing, err := s.findExistingByUUID(ctx, a.TenantID, d.UUID, d.ID)
+	if err != nil {
+		return err
+	}
+	if existing != nil {
+		return shared.Conflict("ese comprobante tiene el mismo UUID de CFDI que el original ya registrado; dos comprobantes con el mismo UUID no pueden contar a la vez. Déjalo como duplicado o corrige el UUID contra el XML si fue captura errónea")
+	}
+	return nil
+}
+
 // RequestNotDuplicate marca un duplicado como posible falso positivo.
 // Quien captura/contador/aprobador solicita con motivo obligatorio; la
 // decisión es solo del administrador, nunca de quien solicitó.
@@ -52,6 +69,12 @@ func (s IngestionService) RequestNotDuplicate(ctx context.Context, a Actor, docu
 	if d.Status != "duplicado" && d.DuplicateOf == nil {
 		return nil, shared.Validation("ese comprobante no está marcado como duplicado; no necesita esta solicitud")
 	}
+	if d.CFDIStatus == "cancelado" {
+		return nil, shared.Validation("ese CFDI está cancelado ante el SAT; no se restaura como gasto aunque no sea duplicado")
+	}
+	if err := s.sameCFDIUUIDConflict(ctx, a, d); err != nil {
+		return nil, err
+	}
 	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
@@ -59,9 +82,11 @@ func (s IngestionService) RequestNotDuplicate(ctx context.Context, a Actor, docu
 		if latest.Status == rec.DuplicateReviewPending {
 			return nil, shared.Conflict(fmt.Sprintf("ya hay una solicitud de no duplicado pendiente, pedida por %s; espera a que el administrador la decida", latest.RequestedByName))
 		}
-		if latest.Status == rec.DuplicateReviewApproved {
+		if latest.Status == rec.DuplicateReviewApproved && d.Status != "duplicado" && d.DuplicateOf == nil {
 			return nil, shared.Conflict("ese comprobante ya fue aprobado como no duplicado")
 		}
+		// Si volvió a marcarse duplicado contra otro original, puede
+		// pedirse una revisión nueva: la aprobada anterior no lo bloquea.
 	} else if err != nil && !errors.Is(err, shared.ErrNotFound) {
 		return nil, err
 	}
@@ -126,6 +151,17 @@ func (s IngestionService) DecideNotDuplicate(ctx context.Context, a Actor, docum
 	}
 	if rev.RequestedBy != "" && rev.RequestedBy == a.ID {
 		return nil, nil, shared.Validation("no puedes decidir tu propia solicitud de no duplicado; la aprueba o rechaza otro administrador")
+	}
+	if d.CreatedBy != "" && d.CreatedBy == a.ID {
+		return nil, nil, shared.Validation("no puedes decidir el no duplicado de un comprobante que tú capturaste; lo decide otro administrador")
+	}
+	if decision == rec.DuplicateReviewApproved && d.CFDIStatus == "cancelado" {
+		return nil, nil, shared.Validation("ese CFDI está cancelado ante el SAT; no se restaura como gasto aunque no sea duplicado")
+	}
+	if decision == rec.DuplicateReviewApproved {
+		if err := s.sameCFDIUUIDConflict(ctx, a, d); err != nil {
+			return nil, nil, err
+		}
 	}
 	var restored *rec.Document
 	if decision == rec.DuplicateReviewApproved {

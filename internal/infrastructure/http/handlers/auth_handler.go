@@ -113,7 +113,7 @@ func (h AuthHandler) authResponse(w http.ResponseWriter, status int, u *domauth.
 	h.setSessionCookies(w, tokens.RefreshToken)
 	WriteJSON(w, status, map[string]any{
 		"access_token": tokens.AccessToken,
-		"user": u, "tenant": t,
+		"user":         u, "tenant": t,
 	})
 }
 
@@ -165,12 +165,14 @@ func (h AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
-	if !validCSRF(r) {
-		writeCSRFError(w)
-		return
-	}
+	// Sin sesión es 401; con sesión, el CSRF sigue siendo obligatorio
+	// antes de revocar nada.
 	claims, ok := claimsOr401(w, r)
 	if !ok {
+		return
+	}
+	if !validCSRF(r) {
+		writeCSRFError(w)
 		return
 	}
 	if err := h.Users.RevokeByJTI(r.Context(), claims.JTI); err != nil {

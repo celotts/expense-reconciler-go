@@ -263,3 +263,22 @@ func TestAnnualCloseExigeDiciembreCerrado(t *testing.T) {
 		}
 	}
 }
+
+// El IVA del reverso lo deriva el servidor del acreditable guardado,
+// proporcional al importe; el valor que mande el cliente se ignora.
+func TestReversalIVADerivadoNoDelCliente(t *testing.T) {
+	repo := &fakePeriodRepo{
+		periods:  []rec.AccountingPeriod{{ID: "p11", PeriodYear: 2026, PeriodMonth: 11, Status: "abierto"}},
+		doc:      &rec.Document{ID: "d1", BatchID: "b1", TotalCents: 10000, CreditableIVACents: 1379, Status: "conciliado", AccountingPeriodYear: 2026, AccountingPeriodMonth: 3},
+		batch:    &rec.Batch{ID: "b1", PeriodYear: 2026, PeriodMonth: 3, Status: "cerrado"},
+		balances: map[string][]rec.PeriodBalance{},
+	}
+	svc := appreconciliation.PeriodService{Repo: repo}
+	adj, err := svc.CreateReversal(context.Background(), contadorActor(), "d1", 2026, 11, 4000, 9999, "monto mal capturado", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adj.IVACents != 552 {
+		t.Fatalf("IVA derivado = %d, quiero 552 (1379 x 4000/10000), no el del cliente", adj.IVACents)
+	}
+}

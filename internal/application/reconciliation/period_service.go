@@ -155,6 +155,8 @@ func (s PeriodService) balancesFor(ctx context.Context, a Actor, p *rec.Accounti
 			MovementsCents: stats.PayablesCents, Note: "Obligación por facturas PPD aún sin complemento de pago; al pagarse baja y el IVA pasa a acreditable."},
 		{AccountKey: "iva_acreditable", AccountLabel: "IVA acreditable del periodo", Currency: "MXN",
 			MovementsCents: stats.CreditableIVACents + stats.ReversalIVACents, Note: "IVA de comprobantes validados/conciliados menos reversos aprobados; en PPD solo al pagarse y con complemento."},
+		{AccountKey: "iva_por_acreditar", AccountLabel: "IVA por acreditar (PPD sin REP)", Currency: "MXN",
+			MovementsCents: stats.PendingCreditableIVACents, Note: "IVA de facturas PPD deducibles aún sin complemento de pago (REP): no se acredita hasta pagarse y ligarse el REP."},
 		{AccountKey: "iva_no_acreditable", AccountLabel: "IVA no acreditable del periodo", Currency: "MXN",
 			MovementsCents: stats.NonCreditableIVACents, Note: "IVA que no se acredita; forma parte del costo o gasto no deducible según el contador."},
 		{AccountKey: "partidas_transito_banco", AccountLabel: "Partidas en tránsito · banco sin comprobante", Currency: "MXN",

@@ -14,10 +14,10 @@ http://localhost:8083, cerrar sesión de la empresa real y entrar con
    lista sin duplicados $3,260. El duplicado no está en la tabla
    principal; su original lleva la marca. En Ver duplicados: motivo,
    original enlazado, Ver hallazgos y «Marcar: no es duplicado» con
-   motivo obligatorio; lo decide otra persona contador/admin.
+   motivo obligatorio; lo decide solo el administrador.
 3. **Extemporáneo (1 min).** Ticket de noviembre en lote de diciembre:
    no se mete en silencio ni reescribe noviembre; queda extemporáneo
-   esperando aprobación del contador y entra como ajuste separado.
+   esperando aprobación solo del administrador y entra como ajuste separado.
 4. **Movimientos (1 min).** Estado de cuenta CSV o PDF; cargos
    conciliados y dos sin conciliar (gasolinera $250 y no identificado
    $999) que suman los $1,249 sin comprobante del tablero. El saldo

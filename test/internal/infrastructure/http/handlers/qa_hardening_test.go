@@ -3,6 +3,10 @@ package handlers_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"mime/multipart"
@@ -35,6 +39,27 @@ func qaToken(t *testing.T, role string) string {
 	return tok
 }
 
+// qaExpiredToken firma un JWT ya vencido a mano: Issue rechaza TTL<=0
+// a propósito (nadie emite tokens muertos en producción), así que el
+// vencido de prueba se construye con la misma firma HS256.
+func qaExpiredToken(t *testing.T) string {
+	t.Helper()
+	now := time.Now()
+	claims := security.Claims{
+		Subject: "u1", TenantID: "t1", Role: "contador", JTI: "jti-vencido",
+		Iat: now.Add(-2 * time.Hour).Unix(), Exp: now.Add(-time.Hour).Unix(),
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsigned := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) +
+		"." + base64.RawURLEncoding.EncodeToString(payload)
+	mac := hmac.New(sha256.New, qaJWT.Secret)
+	mac.Write([]byte(unsigned))
+	return unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func qaChain(roles []string, audit func(ctx context.Context, tenantID, actorID, actorName, action, summary string), next http.HandlerFunc) http.Handler {
 	return middleware.Authenticator{JWT: qaJWT}.Handler(
 		middleware.RequireRoleAudited(roles, audit)(next))
@@ -43,12 +68,7 @@ func qaChain(roles []string, audit func(ctx context.Context, tenantID, actorID, 
 // Sin token, token vencido, mal formado o alterado: 401 en español, sin 500
 // y sin llegar al handler. El esquema bearer en minúsculas sí es válido.
 func TestQASinTokenYTokenInvalido401(t *testing.T) {
-	vencido, err := security.JWTManager{Secret: qaJWT.Secret, TTL: -time.Hour}.Issue(security.Claims{
-		Subject: "u1", TenantID: "t1", Role: "contador", JTI: "jti-vencido",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	vencido := qaExpiredToken(t)
 	valido := qaToken(t, "contador")
 	partes := strings.Split(valido, ".")
 	alterado := partes[0] + "." + "A" + partes[1][1:] + "." + partes[2]
@@ -363,6 +383,16 @@ func TestQAClaimsAusentes401SinPanic(t *testing.T) {
 	handlers.AuthHandler{}.Logout(recorder, httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil))
 	if recorder.Code != http.StatusUnauthorized {
 		t.Fatalf("logout sin claims: código %d", recorder.Code)
+	}
+	// Con sesión válida pero sin CSRF: 403 y no revoca (Users nil
+	// tronaría si llegara a RevokeByJTI).
+	chain := middleware.Authenticator{JWT: qaJWT}.Handler(http.HandlerFunc(handlers.AuthHandler{}.Logout))
+	reqLogout := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	reqLogout.Header.Set("Authorization", "Bearer "+qaToken(t, "contador"))
+	recorder = httptest.NewRecorder()
+	chain.ServeHTTP(recorder, reqLogout)
+	if recorder.Code != http.StatusForbidden {
+		t.Fatalf("logout con sesión sin CSRF: código %d cuerpo %s", recorder.Code, recorder.Body.String())
 	}
 	recorder = httptest.NewRecorder()
 	handlers.AuthHandler{}.Me(recorder, httptest.NewRequest(http.MethodGet, "/api/me", nil))

@@ -31,17 +31,66 @@ func SafeName(name string) string {
 	return s
 }
 
+// validSegment: tenant/lote/documento son ids del servidor, nunca rutas.
+// Sin esto, un id con ../ en Save escribía fuera de la custodia.
+func validSegment(s string) bool {
+	if s == "" || len(s) > 128 || s == "." || s == ".." {
+		return false
+	}
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 func (s LocalStorage) Save(_ context.Context, tenantID, batchID, docID, fileName string, data []byte) (string, error) {
+	if !validSegment(tenantID) || !validSegment(batchID) || !validSegment(docID) {
+		return "", shared.ErrValidation
+	}
 	rel := filepath.Join(tenantID, batchID, docID+"-"+SafeName(fileName))
-	full := filepath.Join(s.Dir, rel)
-	if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+	dir := filepath.Join(s.Dir, tenantID, batchID)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(full, data, 0o640); err != nil {
+	// La carpeta destino, ya resueltos symlinks, debe seguir dentro de la
+	// custodia: un symlink plantado no redirige el original fuera.
+	realDir, err := s.resolveExisting(dir)
+	if err != nil {
+		return "", err
+	}
+	full := filepath.Join(realDir, docID+"-"+SafeName(fileName))
+	// Escritura atómica: temporal en la misma carpeta + rename. Un corte
+	// a mitad no deja un original truncado que parezca íntegro.
+	tmp, err := os.CreateTemp(realDir, ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o640); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, full); err != nil {
 		return "", err
 	}
 	return rel, nil
 }
+
 func (s LocalStorage) Read(_ context.Context, path string) ([]byte, error) {
 	full, err := s.resolve(path)
 	if err != nil {
@@ -53,6 +102,7 @@ func (s LocalStorage) Read(_ context.Context, path string) ([]byte, error) {
 	}
 	return b, err
 }
+
 func (s LocalStorage) Delete(_ context.Context, path string) error {
 	full, err := s.resolve(path)
 	if err != nil {
@@ -64,6 +114,9 @@ func (s LocalStorage) Delete(_ context.Context, path string) error {
 	}
 	return err
 }
+
+// resolve: contención léxica (../) y real (symlinks). Un symlink dentro
+// de la custodia que apunte fuera no se lee ni se borra a través de él.
 func (s LocalStorage) resolve(path string) (string, error) {
 	base, err := filepath.Abs(s.Dir)
 	if err != nil {
@@ -76,5 +129,29 @@ func (s LocalStorage) resolve(path string) (string, error) {
 	if full != base && !strings.HasPrefix(full, base+string(os.PathSeparator)) {
 		return "", shared.ErrValidation
 	}
-	return full, nil
+	if _, err := os.Lstat(full); err != nil {
+		if os.IsNotExist(err) {
+			return full, nil // Read/Delete traducen a no-encontrado
+		}
+		return "", err
+	}
+	return s.resolveExisting(full)
+}
+
+func (s LocalStorage) resolveExisting(full string) (string, error) {
+	base, err := filepath.Abs(s.Dir)
+	if err != nil {
+		return "", err
+	}
+	if realBase, err := filepath.EvalSymlinks(base); err == nil {
+		base = realBase
+	}
+	real, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", err
+	}
+	if real != base && !strings.HasPrefix(real, base+string(os.PathSeparator)) {
+		return "", shared.ErrValidation
+	}
+	return real, nil
 }

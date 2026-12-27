@@ -79,11 +79,13 @@ contenido, uno que requiere revisión y movimientos sin conciliar.
 ## Roles
 
 - **digitalizador**: sube y captura comprobantes, corrige datos, consulta.
-- **aprobador**: aprueba gastos y firma la revisión de muestra; no captura.
+- **aprobador**: no decide aprobaciones ni firma la revisión de muestra; solo el administrador decide.
 - **lectura**: solo consulta, no modifica nada.
-- **contador**: además concilia (manual/automática/grupo), importa el banco,
-  cierra/reabre lotes y exporta.
-- **admin**: todo lo anterior, más usuarios y fuentes de fondos.
+- **contador**: concilia (manual/automática/grupo), importa el banco,
+  cierra/reabre lotes y exporta; solicita reversos y «No es duplicado»,
+  pero no decide aprobaciones.
+- **admin**: todo lo anterior, más usuarios, fuentes de fondos y la
+  decisión de aprobaciones, «No es duplicado», reversos y muestra.
 
 ## Reglas clave
 
@@ -121,7 +123,8 @@ contenido, uno que requiere revisión y movimientos sin conciliar.
 - Política y aprobación: responsable que gastó, estado
   pendiente/aprobado/rechazado con aprobador, fecha y motivo. Arriba del
   límite de la empresa (Usuarios → Empresa, $5,000 por defecto, 0 = todo
-  exige) aprueba contador/admin; nadie aprueba lo que capturó.
+  exige) decide solo el administrador; nadie aprueba lo que capturó y el
+  contador no decide aprobaciones.
 - Caja chica: fondo fijo en la fuente; Panel y Fuentes muestran
   comprobado, por comprobar y por reponer (fondo − comprobado), y gastos
   por responsable en la conciliación formal.
@@ -218,8 +221,8 @@ conciliación, cierre con diferencia, refresh/logout y seed idempotente.
    saldo inicial + abonos − cargos debe dar el saldo del estado; las
    partidas en tránsito explican la diferencia.
 6. Clasifica cada comprobante en su detalle (cuenta, centro de costo,
-   deducible, IVA acreditable) y aprueba los gastos arriba del límite
-   (contador/admin, nunca quien lo capturó).
+   deducible, IVA acreditable); los gastos arriba del límite los decide
+   solo el administrador (nunca quien lo capturó; el contador no decide).
 7. Cuando cuadre, **cierra el lote** y exporta CSV o XLSX para el contador,
    incluida la clasificación contable desde el detalle del lote.
 8. Si tienes varios bancos, repite el flujo con un lote separado por cada

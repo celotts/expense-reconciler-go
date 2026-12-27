@@ -28,8 +28,9 @@ casos de negocio conocidos.
    cambia ni se borra ahí.
 6. Documento de otro periodo en el lote abierto: primero duplicado. Si ya
    estaba procesado, es duplicado enlazado al original y no suma. Si no,
-   queda extemporáneo pendiente; no afecta saldos hasta que contador/admin
-   aprueba con motivo (nadie aprueba lo suyo). Aprobado, entra como ajuste
+   queda extemporáneo pendiente; no afecta saldos hasta que solo el
+   administrador aprueba con motivo (nadie aprueba lo suyo; el contador
+   concilia y cierra, no decide). Aprobado, entra como ajuste
    separado en el periodo abierto: saldo inicial, movimientos normales,
    ajustes extemporáneos/reversos, saldo final. Se ven las dos fechas:
    pertenece a su mes, se registró en el mes abierto.
@@ -49,8 +50,8 @@ casos de negocio conocidos.
   el original ni el mes cerrado.
 - Total o parcial; la suma de reversos nunca excede el importe original.
   Reverso de reverso enlaza al ajuste aprobado y vuelve a sumar.
-- Lo crea contador/admin con motivo; lo aprueba **otra** persona
-  contador/admin con motivo. Pendiente bloquea el cierre del periodo destino.
+- Lo solicita el contador (o lo crea el administrador) con motivo; lo
+  decide solo el administrador con motivo, nunca quien lo solicitó. Pendiente bloquea el cierre del periodo destino.
 - Efecto: resta gasto (y el IVA indicado) en ajustes del periodo destino;
   el saldo corregido se arrastra al siguiente. Reporte y exportación
   `type=periodo` muestran origen, destino, motivo y efecto comparativo.
@@ -78,17 +79,17 @@ Exige diciembre cerrado y ningún mes del año abierto; una sola vez por año.
 Bloquea el ejercicio: ya no se abre/captura en ese año. Enero abre con
 banco, caja, proveedores, IVA y tránsito arrastrados; gasto acumulado en
 cero. Documento del año cerrado: ajuste extemporáneo de ejercicio anterior
-en el periodo abierto, aprobación contador/admin con motivo.
+en el periodo abierto, aprobación solo del administrador con motivo.
 
 ## Reglas de negocio de conciliación de gastos (alcance real)
 
 | Área | Bloquea | Advierte / pide aprobación | Solo informa |
 |---|---|---|---|
 | CFDI/ticket | Sin fecha, fecha futura/inválida, monto cero/negativo, aritmética que no cuadra (total impreso manda; IVA incluido no se suma; IVA+IEPS se suman; AHORRASTE no es descuento), RFC receptor de otra empresa, CFDI cancelado contando | Extemporáneo, ejercicio anterior, periodo posterior, moneda distinta | Original intacto con SHA-256 junto a datos |
-| Deducibilidad/IVA | IVA acreditable en PPD sin pago/complemento no se acredita | No deducible o sin CFDI válido: clasifica y decide contador; IVA no acreditable separado | Cuenta, centro de costo, categoría, deducible y motivo en exportación |
+| Deducibilidad/IVA | IVA acreditable en PPD sin pago/complemento no se acredita | No deducible o sin CFDI válido: el contador clasifica y el administrador decide la aprobación; IVA no acreditable separado | Cuenta, centro de costo, categoría, deducible y motivo en exportación |
 | PUE/PPD | — | PPD sin complemento: proveedores por pagar + seguimiento; PUE sin pago: revisión | Método/forma de pago, uso CFDI, retenciones ISR/IVA capturadas |
 | Duplicados | Exacto (hash/UUID/contenido) fuera de totales | Probable en revisión | Enlace al original, lote/periodo de origen |
-| Aprobaciones | Nadie aprueba lo suyo; extemporáneo/reverso solo contador/admin con motivo; pendiente bloquea cierre y conciliación | Límite de aprobación de la empresa según configuración existente | Aprobador, fecha y motivo en auditoría |
+| Aprobaciones | Nadie aprueba lo suyo; extemporáneo/reverso los decide solo el administrador con motivo (el contador solicita el reverso); pendiente bloquea cierre y conciliación | Límite de aprobación de la empresa según configuración existente | Aprobador, fecha y motivo en auditoría |
 | Caja chica | Gasto sin fondo/saldo negativo se explica antes de cerrar | Fondo fijo: efectivo + comprobantes = fondo; por reponer visible; reposición no duplica gasto | Comprobado/por comprobar/por reponer por fuente y responsable |
 | Banco/tarjeta | Periodo cerrado inmutable | Cargos/abonos sin conciliar = tránsito explicado; diferencia vs estado de cuenta | Conciliación formal: inicial + abonos − cargos = final vs estado |
 | Conciliación | Duplicado/revisión/extemporáneo pendiente no concilia; lote/periodo cerrado no cambia | Uno a uno, muchos a uno y parcial según montos; diferencia explicada | Puntaje y explicación de cada emparejamiento |

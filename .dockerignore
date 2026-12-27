@@ -1,0 +1,21 @@
+# Nunca al contexto de build: secretos, datos ni respaldos.
+# Sin esto, COPY . . metía .env/backups/data en la caché del builder.
+.git
+.env
+.env.*
+!.env.example
+backups/
+data/
+*.log
+*.pem
+*.key
+*.p12
+*.pfx
+.DS_Store
+# No se necesitan para compilar el binario.
+docs/
+test/
+scripts/
+README.md
+AGENTS.md
+.continue/

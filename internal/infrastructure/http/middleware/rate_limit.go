@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -15,10 +14,57 @@ import (
 )
 
 type RateLimiter struct {
-	mu     sync.Mutex
-	hits   map[string][]time.Time
-	Limit  int
-	Window time.Duration
+	mu        sync.Mutex
+	hits      map[string][]time.Time
+	lastPrune time.Time
+	Limit     int
+	Window    time.Duration
+	// KeyFunc permite limitar por usuario/empresa ya autenticado; nil =
+	// por IP + ruta normalizada.
+	KeyFunc func(r *http.Request) string
+}
+
+// NormalizeRatePath colapsa ids variables (UUID, números, segmentos
+// largos) para que rotar el id en la ruta no abra un cubo nuevo de
+// rate-limit por cada recurso enumerado.
+func NormalizeRatePath(path string) string {
+	parts := strings.Split(path, "/")
+	for i, p := range parts {
+		if len(p) > 24 || isAllDigits(p) {
+			parts[i] = "{id}"
+		}
+	}
+	out := strings.Join(parts, "/")
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// AuthenticatedRateLimiter limita por empresa+usuario del JWT (nunca de
+// datos del cliente) + ruta normalizada. Debe ir después de Authenticator.
+func AuthenticatedRateLimiter(limit int, window time.Duration) *RateLimiter {
+	rl := NewRateLimiter(limit, window)
+	rl.KeyFunc = func(r *http.Request) string {
+		c := ClaimsFrom(r.Context())
+		if c == nil {
+			return "sin-sesion " + ClientIP(r) + " " + NormalizeRatePath(r.URL.Path)
+		}
+		return c.TenantID + ":" + c.Subject + " " + r.Method + " " + NormalizeRatePath(r.URL.Path)
+	}
+	return rl
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
@@ -27,15 +73,22 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 
 func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
+		key := ""
+		if rl.KeyFunc != nil {
+			key = rl.KeyFunc(r)
+		} else {
+			key = ClientIP(r) + " " + r.Method + " " + NormalizeRatePath(r.URL.Path)
 		}
-		key := ip + " " + r.URL.Path
+		if len(key) > 300 {
+			key = key[:300]
+		}
 		now := time.Now()
 		rl.mu.Lock()
-		// Poda: sin esto el mapa crece sin límite variando IP/ruta (DoS de memoria).
-		if len(rl.hits) > 10000 {
+		// Poda acotada en frecuencia: sin esto el mapa crece sin límite
+		// variando IP/ruta (DoS de memoria), pero podar en cada petición
+		// con el mapa lleno convierte la poda en DoS de CPU bajo el mutex.
+		if len(rl.hits) > 10000 && now.Sub(rl.lastPrune) > 10*time.Second {
+			rl.lastPrune = now
 			for k, ts := range rl.hits {
 				alive := ts[:0]
 				for _, t := range ts {
@@ -56,11 +109,15 @@ func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
 				kept = append(kept, t)
 			}
 		}
-		if len(kept) >= rl.Limit {
+		if rl.Limit > 0 && len(kept) >= rl.Limit {
 			rl.hits[key] = kept
+			retry := int((rl.Window - now.Sub(kept[0])).Round(time.Second).Seconds())
+			if retry < 1 {
+				retry = 1
+			}
 			rl.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.Header().Set("Retry-After", "60")
+			w.Header().Set("Retry-After", strconv.Itoa(retry))
 			w.WriteHeader(http.StatusTooManyRequests)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": "demasiadas peticiones, espera un momento e intenta de nuevo"})
 			return
@@ -80,29 +137,36 @@ func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
 type FailedLoginLimiter struct {
 	mu           sync.Mutex
 	failures     map[string][]time.Time
+	lastPrune    time.Time
 	AccountLimit int
-	IPLimit      int
-	Window       time.Duration
-	Now          func() time.Time
+	// AccountGlobalLimit: fallos contra la misma cuenta desde cualquier
+	// IP (ataque distribuido). Más alto que AccountLimit para no facilitar
+	// bloquear a la víctima, pero acota la fuerza bruta repartida.
+	AccountGlobalLimit int
+	IPLimit            int
+	Window             time.Duration
+	Now                func() time.Time
 }
 
 func NewFailedLoginLimiter() *FailedLoginLimiter {
 	return &FailedLoginLimiter{
-		failures:     map[string][]time.Time{},
-		AccountLimit: 5,
-		IPLimit:      20,
-		Window:       5 * time.Minute,
-		Now:          time.Now,
+		failures:           map[string][]time.Time{},
+		AccountLimit:       5,
+		AccountGlobalLimit: 20,
+		IPLimit:            20,
+		Window:             5 * time.Minute,
+		Now:                time.Now,
 	}
 }
 
 func (rl *FailedLoginLimiter) Handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := ClientIP(r)
-		accountKey := ""
+		accountKey, accountGlobalKey := "", ""
 		if email := loginEmail(r); email != "" {
 			sum := sha256.Sum256([]byte(email))
 			accountKey = "cuenta:" + ip + ":" + hex.EncodeToString(sum[:])
+			accountGlobalKey = "cuenta-global:" + hex.EncodeToString(sum[:])
 		}
 		ipKey := "ip:" + ip
 		now := rl.now()
@@ -110,6 +174,11 @@ func (rl *FailedLoginLimiter) Handler(next http.Handler) http.Handler {
 		rl.mu.Lock()
 		rl.pruneLocked(now)
 		if retry, blocked := rl.blockedLocked(accountKey, rl.AccountLimit, now); blocked {
+			rl.mu.Unlock()
+			writeTooManyLogins(w, retry)
+			return
+		}
+		if retry, blocked := rl.blockedLocked(accountGlobalKey, rl.AccountGlobalLimit, now); blocked {
 			rl.mu.Unlock()
 			writeTooManyLogins(w, retry)
 			return
@@ -123,6 +192,7 @@ func (rl *FailedLoginLimiter) Handler(next http.Handler) http.Handler {
 		// solo cuando bcrypt termina y responde 401.
 		if accountKey != "" {
 			rl.failures[accountKey] = append(rl.failures[accountKey], now)
+			rl.failures[accountGlobalKey] = append(rl.failures[accountGlobalKey], now)
 		}
 		rl.failures[ipKey] = append(rl.failures[ipKey], now)
 		rl.mu.Unlock()
@@ -138,11 +208,13 @@ func (rl *FailedLoginLimiter) Handler(next http.Handler) http.Handler {
 		case sw.status >= 200 && sw.status < 300:
 			if accountKey != "" {
 				delete(rl.failures, accountKey)
+				delete(rl.failures, accountGlobalKey)
 			}
 			rl.removeLocked(ipKey, now)
 		default:
 			if accountKey != "" {
 				rl.removeLocked(accountKey, now)
+				rl.removeLocked(accountGlobalKey, now)
 			}
 			rl.removeLocked(ipKey, now)
 		}
@@ -194,9 +266,10 @@ func (rl *FailedLoginLimiter) keptLocked(key string, now time.Time) []time.Time 
 }
 
 func (rl *FailedLoginLimiter) pruneLocked(now time.Time) {
-	if len(rl.failures) <= 10000 {
+	if len(rl.failures) <= 10000 || now.Sub(rl.lastPrune) <= 10*time.Second {
 		return
 	}
+	rl.lastPrune = now
 	for key := range rl.failures {
 		rl.keptLocked(key, now)
 	}
@@ -265,14 +338,24 @@ func SecurityHeaders(next http.Handler, trustProxy ...bool) http.Handler {
 	trust := len(trustProxy) > 0 && trustProxy[0]
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
-		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		// script-src sin unsafe-inline/eval: un XSS inyectado no ejecuta.
+		// style conserva unsafe-inline (estilos inline del front); img/frame
+		// blob: es el visor del original. upgrade-insecure-requests solo
+		// bajo HTTPS real: en http://localhost rompería la demo local.
+		csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'self' blob:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		isHTTPS := r.TLS != nil || (trust && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+		if isHTTPS {
+			csp += "; upgrade-insecure-requests"
+		}
+		h.Set("Content-Security-Policy", csp)
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=()")
+		h.Set("Permissions-Policy", "camera=(self), microphone=(), geolocation=(), payment=(), usb=()")
 		h.Set("Cross-Origin-Opener-Policy", "same-origin")
 		h.Set("Cross-Origin-Resource-Policy", "same-origin")
-		if r.TLS != nil || (trust && r.Header.Get("X-Forwarded-Proto") == "https") {
+		h.Set("X-Permitted-Cross-Domain-Policies", "none")
+		if isHTTPS {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		if len(r.URL.Path) >= 4 && r.URL.Path[:4] == "/api" {

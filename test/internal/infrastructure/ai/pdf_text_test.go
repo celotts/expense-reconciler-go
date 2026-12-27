@@ -39,7 +39,8 @@ Cantidad con letra: MIL PESOS 00/100 MXN`
 
 func TestParseInvoiceTextFactura(t *testing.T) {
 	out, ok := ai.ParseInvoiceText(facturaTexto)
-	if !ok || out.Pending {
+	// Factura PDF nunca auto-valida: montos leídos, pero Pending.
+	if !ok || !out.Pending || out.Provenance == "" || out.RawSnapshot == "" {
 		t.Fatalf("ok=%v pending=%v reason=%q", ok, out != nil && out.Pending, out.Reason)
 	}
 	if out.TotalCents != 100000 || out.SubtotalCents != 86207 || out.TaxCents != 13793 {
@@ -156,7 +157,7 @@ func TestExtractPDFTextoSinOllama(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out.Pending || out.TotalCents != 100000 || out.IssuerRFC != "PCE120315AB1" {
+	if !out.Pending || out.TotalCents != 100000 || out.IssuerRFC != "PCE120315AB1" {
 		t.Fatalf("out=%+v", out)
 	}
 }
@@ -206,7 +207,7 @@ func TestExtractPDFEscaneadoVaAOllamaConReintento(t *testing.T) {
 	if calls.Load() != 2 {
 		t.Fatalf("llamadas=%d, esperaba reintento", calls.Load())
 	}
-	if out.Pending || out.TotalCents != 116000 || out.IssuerRFC != "STI180101AA1" || out.Kind != "factura" {
+	if !out.Pending || out.TotalCents != 116000 || out.IssuerRFC != "STI180101AA1" || out.Kind != "factura" || out.RawSnapshot == "" {
 		t.Fatalf("out=%+v", out)
 	}
 }
@@ -230,5 +231,24 @@ func TestExtractPDFEscaneadoSinTotalMotivoPreciso(t *testing.T) {
 	}
 	if !strings.Contains(out.Reason, "dos intentos") || !strings.Contains(out.Reason, "qwen3.5:4b") {
 		t.Fatalf("motivo impreciso: %q", out.Reason)
+	}
+}
+
+func TestExtractIAnoAjustaMasDeUnCentavo(t *testing.T) {
+	var calls atomic.Int32
+	// Subtotal+IVA = 1160 pero TOTAL impreso leído 1200: diferencia $40.
+	// No se ajusta el IVA ni el subtotal; queda crudo en revisión.
+	srv := ollamaStub(t, []string{
+		`{"issuer_rfc":"STI180101AA1","issuer_name":"TIENDA","folio":"1","issued_at":"2026-12-01","subtotal":"1000.00","tax":"160.00","discount":"0","total":"1200.00","currency":"MXN","description":""}`,
+	}, &calls)
+	defer srv.Close()
+	ext := ai.OllamaExtractor{URL: srv.URL, Model: "qwen3.5:4b"}
+	out, err := ext.Extract(context.Background(), "ticket.jpg", "image/jpeg", []byte{0xFF, 0xD8, 0xFF, 0x00})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out.Pending || out.SubtotalCents != 100000 || out.TaxCents != 16000 || out.TotalCents != 120000 ||
+		out.Provenance == "" || !strings.Contains(out.RawSnapshot, "total=1200.00") {
+		t.Fatalf("no debió ajustar: %+v", out)
 	}
 }

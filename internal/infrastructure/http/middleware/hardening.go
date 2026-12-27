@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -14,6 +15,13 @@ import (
 const (
 	// MaxJSONBodyBytes es el límite de los cuerpos JSON de la API.
 	MaxJSONBodyBytes = 1 << 20
+	// MaxMultipartBodyBytes es el tope global de subidas (lote de tickets
+	// o estado de cuenta). Los handlers conservan límites por archivo;
+	// esto evita un chunked sin fin antes de auth/handler (DoS de disco/
+	// memoria y parsers XML/PDF/IA con entradas enormes: XXE/billion
+	// laughs quedan acotados en tamaño, el parser sigue siendo del handler).
+	MaxMultipartBodyBytes  = 128 << 20
+	maxMultipartDrainBytes = 8 << 20
 	// Drenar un poco más que el límite permite entregar el 413 sin que el
 	// servidor cierre el socket mientras el cliente todavía sube el cuerpo
 	// (eso convertía la respuesta en un URLError/reset para el cliente).
@@ -28,12 +36,21 @@ const (
 func JSONBodyLimit(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body == nil || !strings.HasPrefix(r.URL.Path, "/api/") ||
-			(r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch) {
+			(r.Method != http.MethodPost && r.Method != http.MethodPut && r.Method != http.MethodPatch && r.Method != http.MethodDelete) {
 			next.ServeHTTP(w, r)
 			return
 		}
 		media := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
 		if media == "multipart/form-data" {
+			if r.ContentLength > MaxMultipartBodyBytes {
+				drainRequestBody(w, r, maxMultipartDrainBytes)
+				w.Header().Set("Connection", "close")
+				writeJSONError(w, http.StatusRequestEntityTooLarge, "la subida supera el límite total de 128 MB; sube el lote en partes")
+				return
+			}
+			// Chunked o declarado menor: el lector corta al pasar el tope
+			// aunque el cliente mienta en Content-Length.
+			r.Body = http.MaxBytesReader(w, r.Body, MaxMultipartBodyBytes)
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -120,6 +137,67 @@ func (t *trackingWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter 
 func MethodNotAllowedJSON(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(&trackingWriter{ResponseWriter: w}, r)
+	})
+}
+
+// SameOriginGuard: defensa CSRF en profundidad para toda mutación /api.
+// La API usa Bearer (no cookie) salvo refresh/logout, que ya exigen doble
+// envío; aun así, si el navegador manda Origin/Referer de otro host o
+// Sec-Fetch-Site=cross-site, se rechaza. Sin Origin (Postman/curl) pasa:
+// ahí no hay cookie que un sitio ajeno pueda abusar. Con TrustProxy el
+// host esperado puede venir de X-Forwarded-Host (proxy propio que lo
+// sobrescribe); sin TrustProxy ese header se ignora.
+func SameOriginGuard(next http.Handler, trustProxy bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mutating := r.Method == http.MethodPost || r.Method == http.MethodPut ||
+			r.Method == http.MethodPatch || r.Method == http.MethodDelete
+		if !mutating || !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+			writeJSONError(w, http.StatusForbidden, "la petición viene de otro sitio y fue rechazada; recarga la página e intenta de nuevo")
+			return
+		}
+		expected := r.Host
+		if trustProxy {
+			if fh := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0]); fh != "" && len(fh) <= 255 {
+				expected = fh
+			}
+		}
+		for _, raw := range []string{r.Header.Get("Origin"), r.Header.Get("Referer")} {
+			if raw == "" {
+				continue
+			}
+			u, err := url.Parse(raw)
+			if err != nil || u.Host == "" || !strings.EqualFold(u.Host, expected) {
+				writeJSONError(w, http.StatusForbidden, "la petición viene de otro sitio y fue rechazada; recarga la página e intenta de nuevo")
+				return
+			}
+			break
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// ConcurrencyLimit acota operaciones caras simultáneas (subida+IA,
+// importación, reproceso): sin esto, N subidas paralelas saturan CPU/
+// memoria aunque cada una respete su tamaño. No encola: responde 429
+// claro para reintentar, en vez de acumular trabajo hasta colapsar.
+func ConcurrencyLimit(next http.Handler, max int) http.Handler {
+	if max <= 0 {
+		max = 3
+	}
+	sem := make(chan struct{}, max)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+			next.ServeHTTP(w, r)
+		default:
+			w.Header().Set("Retry-After", "30")
+			writeJSONError(w, http.StatusTooManyRequests, "hay varias lecturas en curso; espera unos segundos e intenta de nuevo")
+		}
 	})
 }
 

@@ -106,13 +106,30 @@ func (r ReconciliationRepo) DecideDuplicateReviewTx(ctx context.Context, tenantI
 		return nil, mapErr(err)
 	}
 	if restored != nil {
+		prepareDocumentForWrite(restored)
 		ct, err := tx.Exec(ctx, `UPDATE documents
 			SET status=$3,duplicate_of=NULL,review_reason=$4,extemporaneous=$5,
-			    approval_status=$6,requires_approval=$7,approval_reason=$8
+			    approval_status=$6,requires_approval=$7,approval_reason=$8,
+			    tax_cents=$9,iva_cents=$10,ieps_cents=$11,creditable_iva_cents=$12,
+			    non_creditable_iva_cents=$13,pending_creditable_iva_cents=$14,
+			    payment_complement_uuid=$15,has_payment_complement=$16,missing_complement=$17,
+			    cfdi_type=$18,cfdi_relation_type=$19,related_cfdi_uuids=$20,
+			    extraction_provenance=$21,extraction_raw_snapshot=$22,
+			    cfdi_status=$23,sat_checked_at=$24,sat_message=$25,deductible=$26,deductible_reason=$27
 			WHERE tenant_id=$1 AND id=$2 AND status='duplicado'`,
 			tenantID, restored.ID, restored.Status, restored.ReviewReason, restored.Extemporaneous,
-			restored.ApprovalStatus, restored.RequiresApproval, restored.ApprovalReason)
+			restored.ApprovalStatus, restored.RequiresApproval, restored.ApprovalReason,
+			restored.TaxCents, restored.IVACents, restored.IEPSCents, restored.CreditableIVACents,
+			restored.NonCreditableIVACents, restored.PendingCreditableIVACents,
+			restored.PaymentComplementUUID, restored.HasPaymentComplement, restored.MissingComplement,
+			restored.CFDIType, restored.CFDIRelationType, relatedUUIDsArg(restored),
+			restored.ExtractionProvenance, restored.ExtractionRawSnapshot,
+			restored.CFDIStatus, restored.SATCheckedAt, restored.SATMessage, restored.Deductible, restored.DeductibleReason)
 		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return nil, shared.Conflict("ese comprobante tiene el mismo UUID de CFDI que el original ya registrado; dos comprobantes con el mismo UUID no pueden contar a la vez. Déjalo como duplicado o corrige el UUID contra el XML si fue captura errónea")
+			}
 			return nil, mapErr(err)
 		}
 		if ct.RowsAffected() == 0 {

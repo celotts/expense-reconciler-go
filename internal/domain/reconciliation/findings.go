@@ -208,13 +208,34 @@ func EvaluateFindings(d Document, batch *Batch, now time.Time) []Finding {
 		}
 	}
 
-	// CFDI cancelado.
-	if strings.EqualFold(strings.TrimSpace(d.CFDIStatus), "cancelado") {
+	// CFDI cancelado / no encontrado ante el SAT. El documento sigue
+	// visible con este hallazgo, pero no cuenta en totales, conciliación,
+	// exportación contable ni póliza (CountsInTotal).
+	switch NormalizeCFDIStatus(d.CFDIStatus, d.UUID) {
+	case CFDIStatusCancelado:
 		add(Finding{
 			Code:     "CFDI_CANCELADO",
 			Severity: "error",
-			Message:  "El CFDI está cancelado ante el SAT.",
-			Action:   "Pide al proveedor que lo reexpida vigente; un CFDI cancelado no comprueba el gasto.",
+			Message:  "El CFDI está cancelado ante el SAT: queda visible, pero fuera de totales, conciliación, exportación contable y póliza.",
+			Action:   "Pide al proveedor que lo reexpida vigente; un CFDI cancelado no comprueba el gasto ni acredita IVA. Si ya estaba conciliado, desvincula el movimiento.",
+		})
+	case CFDIStatusNoEncontrado:
+		add(Finding{
+			Code:     "CFDI_NO_ENCONTRADO",
+			Severity: "error",
+			Message:  "El SAT no encontró este CFDI con los datos capturados.",
+			Action:   "Revisa UUID, RFC emisor/receptor y total contra el XML original; sin CFDI localizado no se acredita IVA.",
+		})
+	}
+
+	// Desglose IVA/IEPS: si viene separado, debe sumar el total de
+	// impuestos. El IEPS nunca es IVA acreditable.
+	if (d.IVACents > 0 || d.IEPSCents > 0) && d.IVACents+d.IEPSCents != d.TaxCents {
+		add(Finding{
+			Code:     "IMPUESTOS_NO_CUADRAN",
+			Severity: "error",
+			Message:  "El IVA y el IEPS desglosados no suman el total de impuestos del comprobante.",
+			Action:   "Revisa el desglose contra el comprobante original: IVA e IEPS van separados y solo el IVA puede acreditarse.",
 		})
 	}
 
@@ -258,13 +279,18 @@ func EvaluateFindings(d Document, batch *Batch, now time.Time) []Finding {
 		})
 	}
 
-	// PPD sin complemento de pago.
-	if d.MissingComplement || (strings.EqualFold(strings.TrimSpace(d.PaymentMethod), "PPD") && !d.HasPaymentComplement) {
+	// PPD sin complemento de pago: el IVA queda por acreditar, no
+	// acreditado ni como gasto definitivo.
+	if d.MissingComplement || d.IsPPDWithoutREP() {
+		action := "Pide al proveedor el complemento de pago (REP) cuando se pague; sin él, el IVA queda por acreditar y no se acredita todavía."
+		if d.PendingCreditableIVACents > 0 {
+			action = fmt.Sprintf("Pide al proveedor el complemento de pago (REP) cuando se pague; el IVA por acreditar es de $%d.%02d y no se acredita hasta tener el REP.", d.PendingCreditableIVACents/100, d.PendingCreditableIVACents%100)
+		}
 		add(Finding{
 			Code:     "PPD_SIN_COMPLEMENTO",
 			Severity: "advertencia",
 			Message:  "La factura es PPD (pago en parcialidades o diferido) y falta su complemento de pago.",
-			Action:   "Pide al proveedor el complemento de pago (REP) cuando se pague; sin él, el IVA no se puede acreditar todavía.",
+			Action:   action,
 		})
 	}
 

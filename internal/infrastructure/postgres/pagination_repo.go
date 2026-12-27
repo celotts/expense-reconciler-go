@@ -94,7 +94,9 @@ func (r ReconciliationRepo) DocumentsSummarySQL(ctx context.Context, tenantID, b
 	}
 	var total int64
 	var originales, duplicados, ext int
-	err := r.Pool.QueryRow(ctx, `SELECT COALESCE(sum(total_cents) FILTER (WHERE status<>'duplicado' AND duplicate_of IS NULL),0),
+	// Total principal: sin duplicados y sin CFDI cancelado ni tipo E/P/N/T
+	// (esos quedan visibles en su fila, fuera del dinero que cuenta).
+	err := r.Pool.QueryRow(ctx, `SELECT COALESCE(sum(total_cents) FILTER (WHERE status<>'duplicado' AND duplicate_of IS NULL AND cfdi_status<>'cancelado' AND cfdi_type IN ('','I')),0),
 		count(*) FILTER (WHERE status<>'duplicado' AND duplicate_of IS NULL),
 		count(*) FILTER (WHERE status='duplicado' OR duplicate_of IS NOT NULL),
 		count(*) FILTER (WHERE status<>'duplicado' AND duplicate_of IS NULL AND extemporaneous)
@@ -103,7 +105,7 @@ func (r ReconciliationRepo) DocumentsSummarySQL(ctx context.Context, tenantID, b
 		return nil, mapErr(err)
 	}
 	porEstado := map[string]int64{}
-	rows, err := r.Pool.Query(ctx, `SELECT status, COALESCE(sum(total_cents),0) FROM documents`+where+` AND status<>'duplicado' AND duplicate_of IS NULL GROUP BY status`, args...)
+	rows, err := r.Pool.Query(ctx, `SELECT status, COALESCE(sum(total_cents),0) FROM documents`+where+` AND status<>'duplicado' AND duplicate_of IS NULL AND cfdi_status<>'cancelado' AND cfdi_type IN ('','I') GROUP BY status`, args...)
 	if err != nil {
 		return nil, mapErr(err)
 	}

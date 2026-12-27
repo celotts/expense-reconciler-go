@@ -281,7 +281,7 @@ sin duplicados.
 
 
    ¿No es duplicado? Si de verdad son dos gastos distintos, en «Ver duplicados» o en el detalle usa «No
-   es duplicado» y escribe el motivo. Lo decide un contador o administrador, y nadie decide lo suyo. Si
+   es duplicado» y escribe el motivo. Lo decide solo el administrador, y nadie decide lo suyo; el contador puede solicitarlo, no decidirlo. Si
    se aprueba, regresa a Originales y vuelve a sumar.
 
 
@@ -364,7 +364,7 @@ Antes de cerrar
 Corregir sin borrar: el reverso
 Si después del cierre aparece un error, no se borra ni se reescribe la historia. Desde el detalle del
 comprobante se usa «Crear reverso»: nace un movimiento contrario, trazable, que compensa el original. El
-reverso no se autoaprueba: lo revisa otra persona según el rol.
+reverso no se autoaprueba: el contador lo solicita y solo el administrador lo decide.
 
 
    Extemporáneo después del cierre. Un ticket de noviembre que llega en diciembre se registra en
@@ -443,9 +443,9 @@ Roles en el trabajo diario
 
   Rol                                 Normalmente puede
 
-  Administrador                       Configurar la empresa, usuarios y fuentes; aprobar casos especiales.
+  Administrador                       Configurar la empresa, usuarios y fuentes; único que decide aprobaciones, «No es duplicado», reversos y muestra.
 
-  Contador                            Revisar, aprobar, resolver «No es duplicado», conciliar y cerrar.
+  Contador                            Conciliar, cerrar y exportar; solicita «No es duplicado» y reversos, no decide aprobaciones.
 
   Capturista / empleado               Subir y capturar sus comprobantes y atender sus hallazgos.
 

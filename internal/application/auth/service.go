@@ -267,7 +267,16 @@ func (s Service) Refresh(ctx context.Context, refreshToken string) (*SessionToke
 	return &SessionTokens{AccessToken: access, RefreshToken: newRefresh, ExpiresAt: sess.ExpiresAt}, nil
 }
 
+// CreateUser crea cuentas del equipo con contraseña temporal que conoce
+// quien la crea. Por eso NUNCA crea otro administrador: un admin alterno
+// con clave conocida por el primero anula la segregación (nadie aprueba lo
+// suyo si puede entrar como el otro). El administrador de la empresa es el
+// del registro inicial; un segundo administrador requiere invitación con
+// activación propia, que este producto aún no tiene, así que se bloquea.
 func (s Service) CreateUser(ctx context.Context, tenantID, name, email, password, role string) (*domauth.User, error) {
+	if role == domauth.RoleAdmin {
+		return nil, shared.Validation("no se crea otro administrador con una contraseña que tú conoces: eso permitiría aprobar tus propios gastos entrando como la otra cuenta. Crea la cuenta como contador, aprobador, digitalizador o lectura")
+	}
 	if !domauth.ValidRole(role) {
 		return nil, shared.Validation("el rol debe ser admin, contador, aprobador, digitalizador o lectura")
 	}
@@ -356,6 +365,12 @@ func (s Service) AdminUpdateUser(ctx context.Context, tenantID, actorID, actorNa
 	}
 	if up.Active != nil {
 		active = *up.Active
+	}
+	// Promover a administrador a una cuenta cuya contraseña temporal creó
+	// el propio administrador es el mismo atajo que crear el admin alterno:
+	// se bloquea. Editar/reactivar a quien ya era administrador sí se puede.
+	if role == domauth.RoleAdmin && target.Role != domauth.RoleAdmin {
+		return nil, shared.Validation("no se promueve a administrador una cuenta creada con contraseña temporal conocida; el administrador es el del registro inicial y un segundo requiere activación propia")
 	}
 	if target.ID == actorID && (!active || role != target.Role) {
 		return nil, shared.Conflict("no puedes desactivarte ni cambiar tu propio rol; pide a otro administrador que lo haga")

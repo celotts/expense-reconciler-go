@@ -15,9 +15,20 @@ func TestValidateProduction(t *testing.T) {
 	if bad2.Validate() == nil {
 		t.Fatal("demo con HTTPS debe rechazarse")
 	}
-	ok := configs.Config{JWTSecret: "0123456789abcdef0123456789abcdef", ForceHTTPS: true, SATURL: "https://example.com/svc"}
+	// ForceHTTPS sin certificado propio solo es válido detrás del proxy
+	// HTTPS propio (TrustProxy); sin eso Validate rechaza el arranque.
+	ok := configs.Config{JWTSecret: "0123456789abcdef0123456789abcdef", ForceHTTPS: true, TrustProxy: true, SATURL: "https://example.com/svc"}
 	if err := ok.Validate(); err != nil {
 		t.Fatalf("config válida rechazada: %v", err)
+	}
+	// Negativo aislado: secreto fuerte pero ForceHTTPS sin certificado
+	// ni proxy confiable redirigiría en círculo; debe rechazarse.
+	if (configs.Config{JWTSecret: "0123456789abcdef0123456789abcdef", ForceHTTPS: true}).Validate() == nil {
+		t.Fatal("ForceHTTPS sin certificado ni TrustProxy debe rechazarse")
+	}
+	// Con certificado propio no hace falta TrustProxy.
+	if err := (configs.Config{JWTSecret: "0123456789abcdef0123456789abcdef", ForceHTTPS: true, TLSCertFile: "cert.pem", TLSKeyFile: "key.pem"}).Validate(); err != nil {
+		t.Fatalf("ForceHTTPS con certificado propio debe pasar: %v", err)
 	}
 	ssrf := configs.Config{AppEnv: "local", JWTSecret: "x", SATURL: "http://169.254.169.254/latest"}
 	if ssrf.Validate() == nil {

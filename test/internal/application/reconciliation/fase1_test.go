@@ -22,10 +22,10 @@ func (f fakeTenants) GetByRFC(context.Context, string) (*tenant.Tenant, error) {
 func (f fakeTenants) Update(context.Context, *tenant.Tenant) error { return nil }
 
 const cfdiPPD = `<?xml version="1.0"?>
-<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="A" Folio="10" Fecha="2026-12-01T10:00:00" SubTotal="1000.00" Total="1060.00" Moneda="MXN" FormaPago="99" MetodoPago="PPD">
- <cfdi:Emisor Rfc="ABC010101AA1" Nombre="Proveedor"/>
- <cfdi:Receptor Rfc="DEM010101AAA" Nombre="Empresa" UsoCFDI="G03"/>
- <cfdi:Conceptos><cfdi:Concepto Descripcion="Honorarios">
+<cfdi:Comprobante xmlns:cfdi="http://www.sat.gob.mx/cfd/4" Version="4.0" Serie="A" Folio="10" Fecha="2026-12-01T10:00:00" Sello="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" NoCertificado="00001000000500000001" Certificado="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" SubTotal="1000.00" Total="1060.00" Moneda="MXN" TipoDeComprobante="I" FormaPago="99" MetodoPago="PPD" LugarExpedicion="76000">
+ <cfdi:Emisor Rfc="ABC010101AA1" Nombre="Proveedor" RegimenFiscal="601"/>
+ <cfdi:Receptor Rfc="DEM010101AAA" Nombre="Empresa" DomicilioFiscalReceptor="76000" RegimenFiscalReceptor="601" UsoCFDI="G03"/>
+ <cfdi:Conceptos><cfdi:Concepto ClaveProdServ="80101500" Cantidad="1" ClaveUnidad="E48" Descripcion="Honorarios" ValorUnitario="1000.00" Importe="1000.00">
    <cfdi:Impuestos><cfdi:Retenciones><cfdi:Retencion Impuesto="001" Importe="999.00"/></cfdi:Retenciones></cfdi:Impuestos>
  </cfdi:Concepto></cfdi:Conceptos>
  <cfdi:Impuestos TotalImpuestosTrasladados="160.00" TotalImpuestosRetenidos="100.00">
@@ -33,8 +33,9 @@ const cfdiPPD = `<?xml version="1.0"?>
    <cfdi:Retencion Impuesto="001" Importe="100.00"/>
    <cfdi:Retencion Impuesto="002" Importe="0.00"/>
   </cfdi:Retenciones>
+  <cfdi:Traslados><cfdi:Traslado Base="1000.00" Impuesto="002" TipoFactor="Tasa" TasaOCuota="0.160000" Importe="160.00"/></cfdi:Traslados>
  </cfdi:Impuestos>
- <cfdi:Complemento><tfd:TimbreFiscalDigital xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" UUID="12345678-1234-1234-1234-1234567890AB"/></cfdi:Complemento>
+ <cfdi:Complemento><tfd:TimbreFiscalDigital xmlns:tfd="http://www.sat.gob.mx/TimbreFiscalDigital" Version="1.1" UUID="12345678-1234-1234-1234-1234567890AB" FechaTimbrado="2026-12-01T10:01:00" RfcProvCertif="SAT970701NN3" SelloCFD="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" NoCertificadoSAT="00001000000500000002" SelloSAT="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"/></cfdi:Complemento>
 </cfdi:Comprobante>`
 
 func TestParseCFDIPPDYRetenciones(t *testing.T) {
@@ -56,19 +57,21 @@ func TestParseCFDIPPDYRetenciones(t *testing.T) {
 func TestFinalizeCFDIReceptorPPDDeducible(t *testing.T) {
 	svc := appreconciliation.IngestionService{Tenants: fakeTenants{t: &tenant.Tenant{ID: "t1", RFC: "DEM010101AAA", ApprovalLimitCents: 500000}}}
 	d := &rec.Document{TenantID: "t1", FundingSourceID: "f1", Kind: "cfdi", IssuerRFC: "ABC010101AA1", ReceiverRFC: "DEM010101AAA",
-		UUID: "U1", PaymentMethod: "PPD", IssuedAt: strptr("2026-12-01"), SubtotalCents: 100000, TaxCents: 16000, RetentionISRCents: 10000, TotalCents: 106000}
+		UUID: "12345678-1234-1234-1234-1234567890AB", CFDIStatus: "vigente", CFDIType: "I", PaymentMethod: "PPD", IssuedAt: strptr("2026-12-01"), SubtotalCents: 100000, TaxCents: 16000, IVACents: 16000, RetentionISRCents: 10000, NonCreditableIVACents: 16000, TotalCents: 106000}
 	if err := svc.Finalize(context.Background(), d, false, ""); err != nil {
 		t.Fatal(err)
 	}
 	if d.Status != "validado" || !d.MissingComplement {
 		t.Fatalf("PPD debe validar y marcar falta complemento: %+v", d)
 	}
-	if d.Deductible == nil || !*d.Deductible || d.CreditableIVACents != 16000 || d.NonCreditableIVACents != 0 {
-		t.Fatalf("deducible/IVA: %+v", d)
+	// PPD sin REP: deducible, pero el IVA queda POR acreditar, no
+	// acreditable, hasta ligarse el complemento de pago.
+	if d.Deductible == nil || !*d.Deductible || d.CreditableIVACents != 0 || d.PendingCreditableIVACents != 16000 || d.NonCreditableIVACents != 0 {
+		t.Fatalf("deducible/IVA por acreditar: %+v", d)
 	}
 	// Receptor distinto: revisión + no deducible
 	d2 := &rec.Document{TenantID: "t1", FundingSourceID: "f1", Kind: "cfdi", IssuerRFC: "ABC010101AA1", ReceiverRFC: "XAXX010101000",
-		UUID: "U2", IssuedAt: strptr("2026-12-01"), SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
+		UUID: "12345678-1234-1234-1234-1234567890AC", IssuedAt: strptr("2026-12-01"), SubtotalCents: 10000, TaxCents: 1600, TotalCents: 11600}
 	_ = svc.Finalize(context.Background(), d2, false, "")
 	if d2.Status != "requiere_revision" || d2.Deductible == nil || *d2.Deductible || !strings.Contains(d2.ReviewReason, "no es el de la empresa") {
 		t.Fatalf("receptor distinto: %+v", d2)

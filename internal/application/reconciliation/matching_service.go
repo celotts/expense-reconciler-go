@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
@@ -35,10 +36,15 @@ func (s MatchingService) Suggestions(ctx context.Context, tenantID, batchID stri
 	}
 	out := []rec.Suggestion{}
 	for _, d := range docs {
-		if !matchable(d) || !fundingMatchable(d, batch) {
+		if !matchable(d) || !fundingMatchable(d, batch) || !s.currencyMatchable(ctx, tenantID, d) {
 			continue
 		}
 		for _, t := range txns {
+			// Un gasto se concilia contra un cargo (negativo), nunca contra
+			// un abono/depósito del mismo monto.
+			if t.AmountCents >= 0 || t.Status == "ignorado" {
+				continue
+			}
 			// a transaction partially matched can still take more documents
 			remaining := t.AmountCents
 			if remaining < 0 {
@@ -75,14 +81,22 @@ func (s MatchingService) ensureOpen(ctx context.Context, tenantID, batchID strin
 	return ensureAccountingPeriodOpen(ctx, s.Repo, tenantID, b.PeriodYear, b.PeriodMonth)
 }
 
-// matchable: duplicado y requiere_revision no se concilian; un
-// extemporáneo con aprobación pendiente tampoco, hasta que contador o
-// admin lo apruebe con motivo.
+// matchable: solo se concilia un gasto validado y aprobado (o aprobado
+// por política), no cancelado ni duplicado. Duplicado, requiere_revision,
+// pendiente, aprobación pendiente/rechazada y CFDI cancelado quedan fuera
+// hasta resolverlos; el extemporáneo pendiente tampoco, hasta que el
+// administrador lo apruebe con motivo.
 func matchable(d rec.Document) bool {
-	if d.Status == "duplicado" || d.Status == "requiere_revision" {
+	if d.Status != "validado" {
 		return false
 	}
-	if d.Extemporaneous && d.ApprovalStatus == "pendiente" {
+	if d.DuplicateOf != nil && *d.DuplicateOf != "" {
+		return false
+	}
+	if d.CFDIStatus == "cancelado" || d.TotalCents <= 0 {
+		return false
+	}
+	if d.ApprovalStatus == "pendiente" || d.ApprovalStatus == "rechazado" {
 		return false
 	}
 	return true
@@ -90,12 +104,46 @@ func matchable(d rec.Document) bool {
 
 func matchBlockReason(d *rec.Document) string {
 	switch {
-	case d.Status == "duplicado":
+	case d.Status == "duplicado" || (d.DuplicateOf != nil && *d.DuplicateOf != ""):
 		return "ese comprobante es duplicado y no se concilia; concilia el original"
+	case d.CFDIStatus == "cancelado":
+		return "ese CFDI está cancelado ante el SAT y no se concilia como gasto"
 	case d.Extemporaneous && d.ApprovalStatus == "pendiente":
-		return "ese comprobante es extemporáneo y tiene la aprobación pendiente; lo aprueba contador o administrador con un motivo antes de conciliarlo"
+		return "ese comprobante es extemporáneo y tiene la aprobación pendiente; lo aprueba el administrador con un motivo antes de conciliarlo"
+	case d.ApprovalStatus == "pendiente":
+		return "ese comprobante tiene la aprobación pendiente del administrador; no se concilia hasta que lo apruebe"
+	case d.ApprovalStatus == "rechazado":
+		return "ese comprobante fue rechazado y no se concilia"
 	case d.Status == "requiere_revision":
 		return "ese comprobante requiere revisión y no se concilia hasta corregirlo o aprobarlo: " + d.ReviewReason
+	case d.Status == "conciliado":
+		return "ese comprobante ya está conciliado"
+	case d.Status != "validado":
+		return "ese comprobante aún no está validado y no se concilia"
+	case d.TotalCents <= 0:
+		return "ese comprobante no tiene total capturado y no se concilia"
+	}
+	return ""
+}
+
+// currencyMatchable: la moneda del comprobante debe ser la de su origen
+// (la cuenta/tarjeta del movimiento). El movimiento bancario no trae
+// moneda propia en el modelo; manda la fuente. Sin fuente o sin moneda
+// capturada no se inventa un bloqueo.
+func (s MatchingService) currencyMatchable(ctx context.Context, tenantID string, d rec.Document) bool {
+	return s.currencyBlockReason(ctx, tenantID, &d) == ""
+}
+
+func (s MatchingService) currencyBlockReason(ctx context.Context, tenantID string, d *rec.Document) string {
+	if d.FundingSourceID == "" || strings.TrimSpace(d.Currency) == "" {
+		return ""
+	}
+	src, err := s.Repo.GetFunding(ctx, tenantID, d.FundingSourceID)
+	if err != nil || src == nil || strings.TrimSpace(src.Currency) == "" {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(d.Currency), strings.TrimSpace(src.Currency)) {
+		return fmt.Sprintf("la moneda del comprobante (%s) no coincide con la de la cuenta «%s» (%s); no se concilia ni se convierte en silencio", d.Currency, src.Name, src.Currency)
 	}
 	return ""
 }
@@ -121,9 +169,29 @@ func fundingMatchBlockReason(d *rec.Document, batch *rec.Batch) string {
 }
 
 func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, txnID string) ([]rec.Match, error) {
+	// Sin repetidos: el mismo comprobante dos veces no suma dos veces.
+	seen := map[string]bool{}
+	unique := make([]string, 0, len(docIDs))
+	for _, id := range docIDs {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	docIDs = unique
+	if len(docIDs) == 0 {
+		return nil, shared.Validation("elige al menos un comprobante para conciliar")
+	}
 	txn, err := s.Repo.GetTransaction(ctx, a.TenantID, txnID)
 	if err != nil {
 		return nil, err
+	}
+	if txn.AmountCents >= 0 {
+		return nil, shared.Validation("ese movimiento es un abono, no un cargo; un gasto se concilia contra el cargo del banco o la tarjeta")
+	}
+	if txn.Status == "ignorado" {
+		return nil, shared.Validation("ese movimiento está ignorado y no se puede conciliar")
 	}
 	if err := s.ensureOpen(ctx, a.TenantID, txn.BatchID); err != nil {
 		return nil, err
@@ -141,6 +209,12 @@ func (s MatchingService) Manual(ctx context.Context, a Actor, docIDs []string, t
 			return nil, shared.Validation(reason)
 		}
 		if reason := fundingMatchBlockReason(d, batch); reason != "" {
+			return nil, shared.Validation(reason)
+		}
+		if d.BatchID != txn.BatchID {
+			return nil, shared.Validation("el comprobante y el movimiento pertenecen a lotes distintos")
+		}
+		if reason := s.currencyBlockReason(ctx, a.TenantID, d); reason != "" {
 			return nil, shared.Validation(reason)
 		}
 		if score, exp, ok := rec.ScoreMatch(*d, *txn, 1<<62, -1); ok {
@@ -181,6 +255,11 @@ func (s MatchingService) Auto(ctx context.Context, a Actor, batchID string, tole
 	matched := 0
 	for _, sug := range suggestions {
 		if usedDoc[sug.DocumentID] || usedTxn[sug.BankTransactionID] {
+			continue
+		}
+		// Revalidar al momento de conciliar: pudo cancelarse, editarse o
+		// quedar pendiente entre la sugerencia y este paso.
+		if current, gerr := s.Repo.GetDocument(ctx, a.TenantID, sug.DocumentID); gerr != nil || !matchable(*current) {
 			continue
 		}
 		_, err := s.Repo.CreateMatches(ctx, a.TenantID, a.ID, sug.BankTransactionID, []string{sug.DocumentID}, "automatico",

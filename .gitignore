@@ -1,4 +1,11 @@
 .env
+.env.*
+!.env.example
 backups/
 data/
 *.log
+*.pem
+*.key
+*.p12
+*.pfx
+.DS_Store

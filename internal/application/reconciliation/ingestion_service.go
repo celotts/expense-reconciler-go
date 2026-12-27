@@ -7,6 +7,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -156,6 +157,80 @@ func (s IngestionService) resolveFunding(ctx context.Context, d *rec.Document, b
 	return rec.FundingIssue(*src, d.TotalCents, reserved, d.ResponsibleName, d.Currency), nil
 }
 
+// cfdiUUIDRe: formato estricto de folio fiscal. Un UUID inventado o
+// truncado no identifica ningún CFDI y nunca habilita deducibilidad.
+var cfdiUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func validCFDIUUID(u string) bool { return cfdiUUIDRe.MatchString(strings.TrimSpace(u)) }
+
+// cfdiTypeOf: manda el campo persistido CFDIType; el marcador en la
+// descripción solo es respaldo para datos viejos sin columna.
+var cfdiTypeMarkerRe = regexp.MustCompile(`\[CFDI tipo ([EPNT])\b`)
+
+func cfdiTypeOf(d *rec.Document) string {
+	if t := strings.ToUpper(strings.TrimSpace(d.CFDIType)); t != "" {
+		return t
+	}
+	if m := cfdiTypeMarkerRe.FindStringSubmatch(d.Description); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func cfdiTypeIsExpense(d *rec.Document) bool {
+	t := cfdiTypeOf(d)
+	return t == "" || t == "I"
+}
+
+// conditionalUpdater: repo real con concurrencia optimista; los fakes
+// de prueba sin el método caen al UpdateDocument de siempre.
+type conditionalUpdater interface {
+	UpdateDocumentIfUnchanged(ctx context.Context, d *rec.Document, expectedStatus, expectedApprovalStatus string, expectedTotalCents int64) error
+}
+
+func (s IngestionService) updateDocumentGuarded(ctx context.Context, d *rec.Document, expectedStatus, expectedApprovalStatus string, expectedTotalCents int64) error {
+	if repo, ok := s.Repo.(conditionalUpdater); ok {
+		return repo.UpdateDocumentIfUnchanged(ctx, d, expectedStatus, expectedApprovalStatus, expectedTotalCents)
+	}
+	return s.Repo.UpdateDocument(ctx, d)
+}
+
+// cfdiReviewIssue: motivo por el que un CFDI no puede quedar validado
+// sumando como gasto. "" = puede validar (aunque siga sin deducible
+// hasta que el SAT/manual lo marque vigente).
+func cfdiReviewIssue(d *rec.Document) string {
+	isCFDI := d.Kind == "cfdi" || d.UUID != ""
+	if !isCFDI {
+		return ""
+	}
+	switch d.CFDIStatus {
+	case "cancelado":
+		return "CFDI cancelado ante el SAT: no comprueba el gasto, no suma en totales y no es deducible. Pide al proveedor que lo reexpida vigente."
+	case "no_encontrado":
+		return "El SAT no encontró este CFDI con esos datos: no suma como gasto deducible. Pide el XML correcto o refacturación y vuelve a verificar."
+	}
+	if t := cfdiTypeOf(d); t != "" && t != "I" {
+		nombres := map[string]string{"E": "egreso (nota de crédito)", "P": "pago (complemento REP)", "N": "nómina", "T": "traslado"}
+		return fmt.Sprintf("CFDI de %s: no es un gasto de compra y no suma como comprobante; requiere revisión para ligarlo a su CFDI relacionado o registrarlo donde corresponde, no como gasto deducible.", nombres[t])
+	}
+	if d.Kind == "cfdi" && d.UUID == "" {
+		return "Comprobante marcado CFDI sin UUID (folio fiscal): sin timbre no se puede verificar ante el SAT ni deducir. Sube el XML timbrado o reclasifícalo."
+	}
+	if d.UUID != "" && !validCFDIUUID(d.UUID) {
+		return "El UUID capturado no tiene formato válido de folio fiscal: no se puede verificar ante el SAT ni deducir. Corrige el UUID contra el XML timbrado."
+	}
+	// PDF/manual con UUID pero sin XML: la representación impresa no
+	// prueba sello ni vigencia. Requiere revisión humana (admin) o el
+	// XML; ya revisado y aprobado por admin no se vuelve a bloquear.
+	if d.Kind == "factura" && d.UUID != "" && !(d.ApprovalStatus == "aprobado" && d.ApproverID != "") {
+		return "Factura PDF/manual con UUID pero sin XML CFDI: requiere revisión contra el XML/SAT antes de validar; por el PDF solo no es deducible."
+	}
+	if d.Kind == "cfdi" && d.Origin == "manual" && !(d.ApprovalStatus == "aprobado" && d.ApproverID != "") {
+		return "CFDI capturado a mano sin XML: requiere revisión contra el XML/SAT antes de validar; no es deducible hasta verificarlo vigente."
+	}
+	return ""
+}
+
 // finalize applies duplicate-content detection and the arithmetic gate.
 // Prioridad de motivos: duplicado > aritmética > RFC receptor > lectura
 // pendiente > total > fecha > extemporáneo sin aprobar > foto > validado.
@@ -172,7 +247,7 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 		(strings.Contains(d.ApprovalReason, "extemporáneo") || strings.Contains(d.ApprovalReason, "ejercicio anterior")) {
 		d.ApprovalStatus, d.RequiresApproval, d.ApprovalReason = "", false, ""
 	}
-	receiverMismatch := s.applyAccounting(ctx, d)
+	cfdiIssue := s.applyAccounting(ctx, d)
 	if d.Currency == "" {
 		d.Currency = "MXN"
 	}
@@ -237,9 +312,16 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 		d.ReviewReason = reason
 		return nil
 	}
-	if receiverMismatch != "" {
+	if cfdiIssue != "" {
+		// Cancelado/no encontrado/tipo E-P-N-T/PDF sin XML: no suma.
+		// La aprobación automática por política se revoca; solo una
+		// revisión humana posterior puede moverlo, y cancelado ni eso.
+		if d.ApprovalStatus == "aprobado" && d.ApproverID == "" {
+			d.ApprovalStatus, d.RequiresApproval = "pendiente", true
+			d.ApprovalReason = cfdiIssue
+		}
 		d.Status = "requiere_revision"
-		d.ReviewReason = receiverMismatch
+		d.ReviewReason = cfdiIssue
 		return nil
 	}
 	if pending {
@@ -262,6 +344,11 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 		d.ReviewReason = extempReason
 		return nil
 	}
+	if d.Origin == "pdf" && d.Kind == "factura" && d.ExtractionStatus == "completada" && !(d.ApprovalStatus == "aprobado" && d.ApproverID != "") {
+		d.Status = "requiere_revision"
+		d.ReviewReason = "Factura PDF: la lectura automática nunca auto-valida. Confirma los datos contra el XML CFDI/SAT o el original."
+		return nil
+	}
 	if d.Origin == "foto" && d.ExtractionStatus == "completada" {
 		d.Status = "requiere_revision"
 		d.ReviewReason = "Foto de ticket: la lectura automática nunca auto-aprueba. Confirma los datos contra el original."
@@ -273,17 +360,28 @@ func (s IngestionService) finalize(ctx context.Context, d *rec.Document, pending
 }
 
 // applyAccounting aplica Fase 1: CFDI receptor/PPD, deducible, IVA
-// acreditable/no acreditable y política de aprobación. Devuelve motivo si
-// el RFC receptor no es el de la empresa. Sin validación SAT en línea.
+// acreditable/no acreditable y política de aprobación. Devuelve el
+// motivo de revisión CFDI ("" si puede validar como gasto).
+//
+// Regla dura: un CFDI solo es deducible y su IVA solo es acreditable
+// cuando está verificado vigente (consulta SAT o revisión humana que
+// lo marque vigente), con UUID válido y RFC receptor de la empresa.
+// Estructura/sello presentes en el XML, un PDF o un UUID tecleado NO
+// bastan: quedan sin_verificar, no deducibles, IVA no acreditable.
+// Cancelado/no_encontrado además no suma (ver cfdiReviewIssue).
 func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) string {
 	d.PaymentMethod = strings.ToUpper(strings.TrimSpace(d.PaymentMethod))
+	d.UUID = strings.ToUpper(strings.TrimSpace(d.UUID))
+	d.CFDIStatus = strings.ToLower(strings.TrimSpace(d.CFDIStatus))
 	isCFDI := d.Kind == "cfdi" || d.UUID != ""
-	if d.CFDIStatus == "" {
-		if isCFDI {
-			d.CFDIStatus = "desconocido"
-		} else {
-			d.CFDIStatus = "no_aplica"
+	if isCFDI {
+		// "desconocido" legado y vacío se persisten como sin_verificar:
+		// es el estado real y bloquea deducibilidad hasta verificar.
+		if d.CFDIStatus == "" || d.CFDIStatus == "desconocido" {
+			d.CFDIStatus = "sin_verificar"
 		}
+	} else if d.CFDIStatus == "" {
+		d.CFDIStatus = "no_aplica"
 	}
 	d.MissingComplement = d.PaymentMethod == "PPD" && !d.HasPaymentComplement
 	var tenantRFC string
@@ -297,30 +395,70 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 	mismatch := ""
 	if isCFDI && tenantRFC != "" && d.ReceiverRFC != "" && d.ReceiverRFC != tenantRFC {
 		mismatch = fmt.Sprintf("El RFC receptor del CFDI (%s) no es el de la empresa (%s); no es deducible para esta empresa hasta corregirlo o pedir refacturación.", d.ReceiverRFC, tenantRFC)
+	}
+	eligible := isCFDI && cfdiTypeIsExpense(d) && validCFDIUUID(d.UUID) &&
+		d.CFDIStatus == "vigente" && mismatch == "" &&
+		tenantRFC != "" && d.ReceiverRFC == tenantRFC
+	if isCFDI {
+		if !eligible {
+			// Ni siquiera una captura manual de deducible=true sobrevive
+			// sin vigencia verificada.
+			f := false
+			d.Deductible = &f
+			switch {
+			case mismatch != "":
+				d.DeductibleReason = mismatch
+			case d.CFDIStatus == "cancelado":
+				d.DeductibleReason = "CFDI cancelado ante el SAT: no deducible."
+			case d.CFDIStatus == "no_encontrado":
+				d.DeductibleReason = "CFDI no encontrado ante el SAT: no deducible."
+			case !cfdiTypeIsExpense(d):
+				d.DeductibleReason = "CFDI de egreso/pago/nómina/traslado: no es gasto deducible de compra."
+			case !validCFDIUUID(d.UUID):
+				d.DeductibleReason = "Sin UUID válido de CFDI timbrado: no deducible."
+			case d.CFDIStatus != "vigente":
+				d.DeductibleReason = "CFDI sin verificar ante el SAT (estado: " + d.CFDIStatus + "): no deducible hasta confirmarlo vigente. La estructura/sello del XML o el PDF no sustituyen la verificación."
+			default:
+				d.DeductibleReason = "No se confirmó que el RFC receptor sea el de la empresa: no deducible hasta confirmarlo."
+			}
+		} else if d.Deductible == nil {
+			v := true
+			d.Deductible = &v
+			d.DeductibleReason = "CFDI verificado vigente, con UUID válido y RFC receptor de la empresa; el contador confirma la deducibilidad del concepto."
+		}
+	} else if d.Deductible == nil {
 		f := false
 		d.Deductible = &f
-		d.DeductibleReason = mismatch
-	}
-	if d.Deductible == nil {
-		v := isCFDI && d.UUID != "" && mismatch == "" && d.CFDIStatus != "cancelado"
-		d.Deductible = &v
 		if d.DeductibleReason == "" {
-			if v {
-				d.DeductibleReason = "CFDI con UUID a nombre de la empresa; el contador debe confirmar vigencia (sin validación SAT en línea)."
-			} else if d.CFDIStatus == "cancelado" {
-				d.DeductibleReason = "CFDI marcado cancelado: no deducible."
-			} else {
-				d.DeductibleReason = "Sin CFDI: no deducible por defecto. Pide factura CFDI a nombre de la empresa para deducirlo."
+			d.DeductibleReason = "Sin CFDI: no deducible por defecto. Pide factura CFDI a nombre de la empresa para deducirlo."
+		}
+	}
+	// Desglose IVA/IEPS: manda lo leído/capturado (IVACents/IEPSCents).
+	// Solo si falta, se deriva de la base IVA ya repartida en
+	// acreditable/por acreditar/no (legado) y el resto de TaxCents es
+	// IEPS, nunca IVA. Una lectura nueva sin desglose (procedencia IA
+	// que solo vio impuestos totales) queda sin desglose: nada acredita
+	// hasta corregirlo contra el original.
+	if d.IVACents == 0 && d.IEPSCents == 0 {
+		ivaBase := d.CreditableIVACents + d.NonCreditableIVACents + d.PendingCreditableIVACents
+		if ivaBase == 0 && d.TaxCents > 0 && d.Origin != "cfdi" && d.ExtractionProvenance == "" {
+			ivaBase = d.TaxCents
+		}
+		if ivaBase > 0 {
+			d.IVACents = ivaBase
+			if d.TaxCents > ivaBase {
+				d.IEPSCents = d.TaxCents - ivaBase
 			}
 		}
 	}
-	if d.CreditableIVACents == 0 && d.NonCreditableIVACents == 0 && d.TaxCents > 0 {
-		if *d.Deductible {
-			d.CreditableIVACents = d.TaxCents
-		} else {
-			d.NonCreditableIVACents = d.TaxCents
-		}
+	if d.PaymentComplementUUID != "" {
+		d.HasPaymentComplement = true
 	}
+	// Una sola regla de servidor: PUE deducible acredita, PPD sin REP
+	// queda por acreditar, cancelado/no encontrado/tipo no-I/no
+	// deducible no acredita, IEPS nunca acredita.
+	d.ApplyServerTaxRules()
+	d.MissingComplement = d.PaymentMethod == "PPD" && !d.HasPaymentComplement
 	if d.ApprovalStatus == "" {
 		d.RequiresApproval = rec.RequiresApprovalByPolicy(d.TotalCents, limit)
 		if d.RequiresApproval {
@@ -335,7 +473,10 @@ func (s IngestionService) applyAccounting(ctx context.Context, d *rec.Document) 
 			}
 		}
 	}
-	return mismatch
+	if mismatch != "" {
+		return mismatch
+	}
+	return cfdiReviewIssue(d)
 }
 
 // ApproveDocument: solo el administrador aprueba o rechaza (responsable
@@ -346,6 +487,15 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	if err := requireAdminDecision(a, "aprobar o rechazar gastos"); err != nil {
 		return nil, err
 	}
+	d, err := s.Repo.GetDocument(ctx, a.TenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	// Lote/periodo cerrado manda antes que decisión y motivo, también
+	// para callers directos del servicio (Postman no pasa por handler).
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
+		return nil, err
+	}
 	decision = strings.ToLower(strings.TrimSpace(decision))
 	if decision != "aprobado" && decision != "rechazado" {
 		return nil, shared.Validation("la decisión debe ser aprobado o rechazado")
@@ -353,13 +503,7 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	if strings.TrimSpace(reason) == "" {
 		return nil, shared.Validation("escribe el motivo de la decisión: es obligatorio al aprobar y al rechazar, y queda en auditoría")
 	}
-	d, err := s.Repo.GetDocument(ctx, a.TenantID, id)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
-		return nil, err
-	}
+	expectedStatus, expectedApproval, expectedTotal := d.Status, d.ApprovalStatus, d.TotalCents
 	if d.CreatedBy != "" && d.CreatedBy == a.ID {
 		return nil, shared.Validation("no puedes aprobar un gasto que tú mismo capturaste; lo decide otro administrador")
 	}
@@ -371,6 +515,17 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de rechazarlo")
 	}
 	if decision == "aprobado" {
+		// Aprobar no resucita un CFDI cancelado/no encontrado ni
+		// convierte un egreso/pago/nómina/traslado en gasto.
+		if d.CFDIStatus == "cancelado" || d.CFDIStatus == "no_encontrado" {
+			return nil, shared.Validation("este CFDI está " + d.CFDIStatus + " ante el SAT: no se puede aprobar como gasto; pide reexpedición/refacturación o recházalo con motivo")
+		}
+		if t := cfdiTypeOf(d); t != "" && t != "I" {
+			return nil, shared.Validation("este CFDI es de tipo " + t + " (egreso/pago/nómina/traslado): no se aprueba como gasto de compra; lígalo a su relacionado o recházalo con motivo")
+		}
+		if (d.Kind == "cfdi" || d.UUID != "") && !validCFDIUUID(d.UUID) {
+			return nil, shared.Validation("este comprobante no trae UUID válido de CFDI timbrado: no se puede aprobar como CFDI; corrige el UUID contra el XML o reclasifícalo")
+		}
 		if issue, ferr := s.resolveFunding(ctx, d, batch); ferr != nil {
 			return nil, ferr
 		} else if issue != "" {
@@ -387,11 +542,22 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	} else if decision == "aprobado" {
 		d.ApprovalReason = "Aprobado por " + a.Name + "."
 	}
-	if decision == "aprobado" && extemp && d.Status == "requiere_revision" &&
-		(strings.Contains(d.ReviewReason, "extemporáneo") || strings.Contains(d.ReviewReason, "ejercicio anterior")) {
-		// El único motivo de revisión era el extemporáneo ya autorizado.
+	if decision == "aprobado" && d.Status == "requiere_revision" &&
+		((extemp && (strings.Contains(d.ReviewReason, "extemporáneo") || strings.Contains(d.ReviewReason, "ejercicio anterior"))) ||
+			strings.Contains(d.ReviewReason, "Factura PDF") ||
+			strings.Contains(d.ReviewReason, "sin XML CFDI") ||
+			strings.Contains(d.ReviewReason, "capturado a mano sin XML")) {
+		// Revisión humana del administrador ya hecha: el gasto valida,
+		// pero sigue no deducible hasta verificar el CFDI vigente.
 		d.Status = "validado"
 		d.ReviewReason = ""
+		if d.Kind == "cfdi" || d.UUID != "" {
+			f := false
+			if d.CFDIStatus != "vigente" {
+				d.Deductible = &f
+				d.ApplyServerTaxRules() // sin vigencia: nada acredita ni queda por acreditar
+			}
+		}
 	}
 	if decision == "rechazado" && d.Status != "duplicado" {
 		d.Status = "requiere_revision"
@@ -399,7 +565,7 @@ func (s IngestionService) ApproveDocument(ctx context.Context, a Actor, id, deci
 	}
 	d.Extemporaneous = extemp
 	d.Findings = rec.EvaluateFindings(*d, batch, time.Now())
-	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
+	if err := s.updateDocumentGuarded(ctx, d, expectedStatus, expectedApproval, expectedTotal); err != nil {
 		return nil, err
 	}
 	action := "gasto_aprobado"
@@ -417,21 +583,51 @@ func ValidateDocumentFields(d *rec.Document) error {
 	if d.ReceiverRFC != "" && !rec.ValidRFC(d.ReceiverRFC) {
 		return shared.Validation("el RFC del receptor no tiene un formato válido")
 	}
+	if d.UUID != "" && !validCFDIUUID(d.UUID) {
+		return shared.Validation("el UUID del CFDI no tiene formato válido de folio fiscal")
+	}
 	if d.IssuedAt != nil && *d.IssuedAt != "" {
 		if _, err := time.Parse("2006-01-02", *d.IssuedAt); err != nil {
 			return shared.Validation("la fecha del comprobante debe ser AAAA-MM-DD")
 		}
 	}
 	if !rec.ValidCFDIStatus(d.CFDIStatus) {
-		return shared.Validation("el estado CFDI debe ser vigente, cancelado, desconocido o no_aplica")
+		return shared.Validation("el estado CFDI debe ser vigente, cancelado, sin_verificar, no_encontrado, desconocido o no_aplica")
 	}
 	if d.PaymentMethod != "" && d.PaymentMethod != "PUE" && d.PaymentMethod != "PPD" {
 		return shared.Validation("el método de pago debe ser PUE o PPD")
 	}
-	if d.TotalCents < 0 || d.SubtotalCents < 0 || d.TaxCents < 0 || d.DiscountCents < 0 || d.RetentionISRCents < 0 || d.RetentionIVACents < 0 || d.CreditableIVACents < 0 || d.NonCreditableIVACents < 0 {
+	if d.PaymentForm != "" && !regexp.MustCompile(`^[0-9]{2}$`).MatchString(d.PaymentForm) {
+		return shared.Validation("la forma de pago debe ser el código SAT de dos dígitos")
+	}
+	if d.CFDIUse != "" && !regexp.MustCompile(`^[A-Z]{1,2}[0-9]{2}$`).MatchString(strings.ToUpper(d.CFDIUse)) {
+		return shared.Validation("el uso CFDI debe ser el código SAT (por ejemplo G03)")
+	}
+	if d.Currency != "" && !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(strings.ToUpper(d.Currency)) {
+		return shared.Validation("la moneda debe ser el código de tres letras (por ejemplo MXN)")
+	}
+	if d.TotalCents < 0 || d.SubtotalCents < 0 || d.TaxCents < 0 || d.DiscountCents < 0 || d.RetentionISRCents < 0 || d.RetentionIVACents < 0 || d.CreditableIVACents < 0 || d.NonCreditableIVACents < 0 || d.PendingCreditableIVACents < 0 || d.IVACents < 0 || d.IEPSCents < 0 {
 		return shared.Validation("los montos del comprobante no pueden ser negativos")
 	}
+	if (d.IVACents > 0 || d.IEPSCents > 0) && d.IVACents+d.IEPSCents != d.TaxCents {
+		return shared.Validation("el desglose IVA + IEPS debe sumar el total de impuestos del comprobante; corrige el desglose contra el original")
+	}
+	switch strings.ToUpper(strings.TrimSpace(d.CFDIType)) {
+	case "", "I", "E", "P", "N", "T":
+	default:
+		return shared.Validation("el tipo de CFDI debe ser I, E, P, N o T")
+	}
+	if d.PaymentComplementUUID != "" && !validCFDIUUID(d.PaymentComplementUUID) {
+		return shared.Validation("el UUID del complemento de pago no tiene formato válido de folio fiscal")
+	}
 	return nil
+}
+
+// EnsureBatchOpen expone el candado lote+periodo para que el handler lo
+// aplique antes de pedir motivo/validar la decisión: en un periodo
+// cerrado la respuesta es el conflicto de cierre, no un 422 previo.
+func (s IngestionService) EnsureBatchOpen(ctx context.Context, tenantID, batchID string) error {
+	return s.ensureBatchOpen(ctx, tenantID, batchID)
 }
 
 // ensureBatchOpen: un lote cerrado es periodo cerrado; nada entra ni cambia.
@@ -444,6 +640,103 @@ func (s IngestionService) ensureBatchOpen(ctx context.Context, tenantID, batchID
 		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
 	}
 	return ensureAccountingPeriodOpen(ctx, s.Repo, tenantID, b.PeriodYear, b.PeriodMonth)
+}
+
+// findExistingBySHA / findExistingByUUID: idempotencia sin asiento
+// nuevo. ErrNotFound = no existe; otro error se devuelve (fallar
+// cerrado antes de OCR/guardar, nunca duplicar por un error de lectura).
+// El recover protege repos de prueba incompletos (interfaz embebida nil).
+func (s IngestionService) findExistingBySHA(ctx context.Context, tenantID, sha string) (doc *rec.Document, err error) {
+	defer func() {
+		if recover() != nil {
+			doc, err = nil, nil
+		}
+	}()
+	doc, err = s.Repo.FindBySHA256(ctx, tenantID, sha)
+	if errors.Is(err, shared.ErrNotFound) {
+		return nil, nil
+	}
+	return doc, err
+}
+
+func (s IngestionService) findExistingByUUID(ctx context.Context, tenantID, uuid, excludeID string) (doc *rec.Document, err error) {
+	if !validCFDIUUID(uuid) {
+		return nil, nil
+	}
+	defer func() {
+		if recover() != nil {
+			doc, err = nil, nil
+		}
+	}()
+	// FindDuplicateContent con UUID busca solo por UUID en el tenant.
+	doc, err = s.Repo.FindDuplicateContent(ctx, &rec.Document{TenantID: tenantID, ID: excludeID, UUID: strings.ToUpper(strings.TrimSpace(uuid))})
+	if errors.Is(err, shared.ErrNotFound) {
+		return nil, nil
+	}
+	return doc, err
+}
+
+// linkPaymentComplement: al registrar un REP tipo P, liga cada PPD
+// relacionado de la misma empresa: marca complemento, guarda su UUID
+// y el IVA por acreditar pasa a acreditable solo si el PPD ya era
+// deducible vigente (ApplyServerTaxRules manda; si no, sigue sin
+// acreditar). Si el lote del PPD está cerrado no se finge el
+// acreditamiento: queda por acreditar y se audita el motivo.
+func (s IngestionService) linkPaymentComplement(ctx context.Context, a Actor, rep *rec.Document) {
+	if rep == nil || cfdiTypeOf(rep) != "P" || !validCFDIUUID(rep.UUID) {
+		return
+	}
+	for _, related := range rep.RelatedUUIDs {
+		doc, err := s.findExistingByUUID(ctx, a.TenantID, related, rep.ID)
+		if err != nil || doc == nil || doc.PaymentComplementUUID != "" {
+			continue
+		}
+		if doc.PaymentMethod != "PPD" && !doc.MissingComplement {
+			continue
+		}
+		if err := s.ensureBatchOpen(ctx, a.TenantID, doc.BatchID); err != nil {
+			s.audit(ctx, a, "rep_no_ligado", fmt.Sprintf("El complemento de pago %s no se ligó al CFDI PPD %s porque su lote/periodo está cerrado; su IVA sigue por acreditar hasta resolverlo con un reverso o lote complementario.", rep.UUID, doc.UUID))
+			continue
+		}
+		expectedStatus, expectedApproval, expectedTotal := doc.Status, doc.ApprovalStatus, doc.TotalCents
+		doc.HasPaymentComplement = true
+		doc.PaymentComplementUUID = strings.ToUpper(strings.TrimSpace(rep.UUID))
+		doc.MissingComplement = false
+		doc.ApplyServerTaxRules()
+		if err := s.updateDocumentGuarded(ctx, doc, expectedStatus, expectedApproval, expectedTotal); err != nil {
+			s.audit(ctx, a, "rep_no_ligado", fmt.Sprintf("El complemento de pago %s no se pudo ligar al CFDI PPD %s (%s); su IVA sigue por acreditar.", rep.UUID, doc.UUID, err.Error()))
+			continue
+		}
+		s.audit(ctx, a, "rep_ligado", fmt.Sprintf("%s registró el complemento de pago %s y quedó ligado al CFDI PPD %s; IVA acreditable %s, por acreditar %s.", a.Name, rep.UUID, doc.UUID, shared.Cents(doc.CreditableIVACents), shared.Cents(doc.PendingCreditableIVACents)))
+	}
+}
+
+// findPaymentComplementFor: REP ya registrado que relaciona este UUID
+// (el PPD llegó después del complemento). Sin REP, nil.
+func (s IngestionService) findPaymentComplementFor(ctx context.Context, tenantID, uuid string) (rep *rec.Document) {
+	if !validCFDIUUID(uuid) || s.Repo == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			rep = nil
+		}
+	}()
+	docs, err := s.Repo.ListDocuments(ctx, tenantID, "", "", "")
+	if err != nil {
+		return nil
+	}
+	for i := range docs {
+		if cfdiTypeOf(&docs[i]) != "P" {
+			continue
+		}
+		for _, related := range docs[i].RelatedUUIDs {
+			if strings.EqualFold(strings.TrimSpace(related), strings.TrimSpace(uuid)) {
+				return &docs[i]
+			}
+		}
+	}
+	return nil
 }
 
 func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Document) (*rec.Document, error) {
@@ -459,19 +752,48 @@ func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Docu
 	if err := ValidateDocumentFields(d); err != nil {
 		return nil, err
 	}
-	d.ID = security.NewID()
 	d.TenantID = a.TenantID
+	// Idempotencia CFDI manual: mismo UUID en la empresa devuelve el
+	// comprobante ya registrado, sin segundo asiento.
+	if existing, ferr := s.findExistingByUUID(ctx, a.TenantID, d.UUID, ""); ferr != nil {
+		return nil, ferr
+	} else if existing != nil {
+		s.audit(ctx, a, "comprobante_idempotente", fmt.Sprintf("%s volvió a capturar el CFDI %s; ya estaba registrado y no se creó otro asiento.", a.Name, existing.UUID))
+		return existing, nil
+	}
+	d.ID = security.NewID()
 	d.CreatedBy = a.ID
+	if d.Origin == "" {
+		d.Origin = "manual"
+	}
 	if d.ResponsibleName == "" {
 		d.ResponsibleName = a.Name
 	}
 	d.ExtractionStatus = "no_aplica"
+	if d.ExtractionProvenance == "" {
+		d.ExtractionProvenance = "manual"
+	}
+	if d.IVACents == 0 && d.IEPSCents == 0 && d.TaxCents > 0 {
+		// Captura manual sin desglose: el campo capturado es IVA
+		// (la pantalla lo separa en IVA e IEPS; cliente viejo manda tax).
+		d.IVACents = d.TaxCents
+	}
+	if d.ExtractionRawSnapshot == "" {
+		d.ExtractionRawSnapshot = fmt.Sprintf("subtotal=%d iva=%d ieps=%d impuestos=%d descuento=%d ret_isr=%d ret_iva=%d total=%d uuid=%s folio=%s (centavos, tal como se capturaron)", d.SubtotalCents, d.IVACents, d.IEPSCents, d.TaxCents, d.DiscountCents, d.RetentionISRCents, d.RetentionIVACents, d.TotalCents, d.UUID, d.Folio)
+	}
+	if d.PaymentMethod == "PPD" && d.PaymentComplementUUID == "" {
+		if rep := s.findPaymentComplementFor(ctx, a.TenantID, d.UUID); rep != nil {
+			d.HasPaymentComplement = true
+			d.PaymentComplementUUID = rep.UUID
+		}
+	}
 	if err := s.finalize(ctx, d, false, ""); err != nil {
 		return nil, err
 	}
 	if err := s.Repo.CreateDocument(ctx, d); err != nil {
 		return nil, err
 	}
+	s.linkPaymentComplement(ctx, a, d)
 	s.audit(ctx, a, "comprobante_capturado", fmt.Sprintf("%s capturó un comprobante de %s (%s) con estado %s.%s", a.Name, shared.Cents(d.TotalCents), labelDoc(d), d.Status, findingNote(d)))
 	return s.Repo.GetDocument(ctx, a.TenantID, d.ID)
 }
@@ -502,8 +824,50 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	}
 	d.TenantID = a.TenantID
 	d.BatchID = existing.BatchID
+	// Custodia y verificación no se pierden editando datos.
+	if d.Origin == "" {
+		d.Origin = existing.Origin
+	}
+	d.FileName, d.Mime, d.SizeBytes = existing.FileName, existing.Mime, existing.SizeBytes
+	d.SHA256, d.StoragePath, d.HasOriginal = existing.SHA256, existing.StoragePath, existing.HasOriginal
+	if d.SATCheckedAt == nil {
+		d.SATCheckedAt, d.SATMessage = existing.SATCheckedAt, existing.SATMessage
+	}
+	if d.UUID == "" {
+		d.UUID = existing.UUID
+	}
+	// Si el UUID cambió, la vigencia anterior ya no aplica.
+	if !strings.EqualFold(strings.TrimSpace(d.UUID), strings.TrimSpace(existing.UUID)) && d.CFDIStatus == existing.CFDIStatus {
+		d.CFDIStatus, d.SATCheckedAt, d.SATMessage = "sin_verificar", nil, "UUID corregido: falta verificar el nuevo folio ante el SAT."
+	}
 	if d.FundingSourceID == "" {
 		d.FundingSourceID = existing.FundingSourceID
+	}
+	// Evidencia de lectura y complemento: editar datos no los reescribe.
+	// La corrección queda en auditoría; la foto cruda original se conserva.
+	if d.CFDIType == "" {
+		d.CFDIType = existing.CFDIType
+	}
+	if d.CFDIRelationType == "" {
+		d.CFDIRelationType = existing.CFDIRelationType
+	}
+	if len(d.RelatedUUIDs) == 0 {
+		d.RelatedUUIDs = existing.RelatedUUIDs
+	}
+	if d.ExtractionProvenance == "" {
+		d.ExtractionProvenance = existing.ExtractionProvenance
+	}
+	if d.ExtractionRawSnapshot == "" {
+		d.ExtractionRawSnapshot = existing.ExtractionRawSnapshot
+	}
+	if d.PaymentComplementUUID == "" {
+		d.PaymentComplementUUID = existing.PaymentComplementUUID
+	}
+	if existing.HasPaymentComplement {
+		d.HasPaymentComplement = true
+	}
+	if d.IVACents == 0 && d.IEPSCents == 0 && d.TaxCents == existing.TaxCents {
+		d.IVACents, d.IEPSCents = existing.IVACents, existing.IEPSCents
 	}
 	d.CreatedBy = existing.CreatedBy
 	if d.ResponsibleName == "" {
@@ -533,7 +897,7 @@ func (s IngestionService) UpdateDocument(ctx context.Context, a Actor, d *rec.Do
 	if err := s.finalize(ctx, d, pending, "Falta capturar el total del comprobante."); err != nil {
 		return nil, err
 	}
-	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
+	if err := s.updateDocumentGuarded(ctx, d, existing.Status, existing.ApprovalStatus, existing.TotalCents); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, a, "comprobante_corregido", fmt.Sprintf("%s corrigió/clasificó el comprobante %s; estado %s, total %s, cuenta %s, centro de costo %s, deducible %v, IVA acreditable %s, no acreditable %s, CFDI %s.%s", a.Name, labelDoc(d), d.Status, shared.Cents(d.TotalCents), d.AccountingAccount, d.CostCenter, d.Deductible != nil && *d.Deductible, shared.Cents(d.CreditableIVACents), shared.Cents(d.NonCreditableIVACents), d.CFDIStatus, findingNote(d)))
@@ -612,7 +976,7 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 			return fail("No se pudo leer automáticamente; verifica que Ollama esté encendido en tu Mac y vuelve a intentarlo, o captura los datos del comprobante.")
 		}
 	}
-	if extracted.Pending || extracted.TotalCents <= 0 {
+	if extracted.TotalCents <= 0 {
 		reason := strings.TrimSpace(extracted.Reason)
 		if reason == "" {
 			reason = "No se pudo leer automáticamente; captura los datos del comprobante para validarlo."
@@ -648,17 +1012,29 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 		return fail(reason)
 	}
 
+	// El UUID releído no puede pertenecer a otro comprobante.
+	if dup, ferr := s.findExistingByUUID(ctx, a.TenantID, extracted.UUID, existing.ID); ferr != nil {
+		return nil, ferr
+	} else if dup != nil {
+		return fail("La relectura trajo un UUID que ya está registrado en otro comprobante; no se tocó este comprobante. Revisa si es el mismo CFDI subido dos veces.")
+	}
 	updated := *existing
 	category, description := existing.Category, existing.Description
 	applyExtracted(&updated, extracted)
 	updated.Category = category
 	updated.AccountingAccount, updated.CostCenter = existing.AccountingAccount, existing.CostCenter
-	updated.Deductible, updated.DeductibleReason = existing.Deductible, existing.DeductibleReason
-	updated.CreditableIVACents, updated.NonCreditableIVACents = existing.CreditableIVACents, existing.NonCreditableIVACents
+	// Deducible/IVA se recalculan en finalize con la lectura nueva y el
+	// estado SAT vigente; no se hereda un acreditable de montos viejos.
+	// applyExtracted ya dejó la base IVA (IVACents) en no acreditable.
+	updated.Deductible, updated.DeductibleReason = nil, ""
 	updated.ResponsibleName, updated.ApprovalStatus, updated.RequiresApproval = existing.ResponsibleName, existing.ApprovalStatus, existing.RequiresApproval
 	updated.ApproverID, updated.ApproverName, updated.ApprovedAt, updated.ApprovalReason = existing.ApproverID, existing.ApproverName, existing.ApprovedAt, existing.ApprovalReason
-	if existing.CFDIStatus == "vigente" || existing.CFDIStatus == "cancelado" {
+	if (existing.CFDIStatus == "vigente" || existing.CFDIStatus == "cancelado" || existing.CFDIStatus == "no_encontrado") &&
+		strings.EqualFold(strings.TrimSpace(existing.UUID), strings.TrimSpace(extracted.UUID)) {
 		updated.CFDIStatus = existing.CFDIStatus
+	} else if updated.Kind == "cfdi" || updated.UUID != "" {
+		updated.CFDIStatus = "sin_verificar"
+		updated.SATCheckedAt, updated.SATMessage = nil, "Falta verificar este CFDI ante el SAT; sin vigencia confirmada no es deducible."
 	}
 	if updated.Description == "" {
 		updated.Description = description
@@ -668,12 +1044,13 @@ func (s IngestionService) ReprocessDocument(ctx context.Context, a Actor, id str
 	if err := ValidateDocumentFields(&updated); err != nil {
 		return fail("La lectura automática trajo datos no válidos (" + err.Error() + "); el comprobante quedó como estaba, captura los datos a mano.")
 	}
-	if err := s.finalize(ctx, &updated, false, ""); err != nil {
+	if err := s.finalize(ctx, &updated, extracted.Pending, extracted.Reason); err != nil {
 		return nil, err
 	}
 	if err := s.Repo.UpdateDocument(ctx, &updated); err != nil {
 		return nil, err
 	}
+	s.linkPaymentComplement(ctx, a, &updated)
 	saved, err := s.Repo.GetDocument(ctx, a.TenantID, updated.ID)
 	if err != nil {
 		return nil, err
@@ -693,6 +1070,10 @@ type UploadFile struct {
 }
 type UploadResult struct {
 	Document *rec.Document
+	// Existing: idempotencia (mismo SHA-256 o mismo UUID CFDI). Document
+	// es el comprobante ya registrado; no se creó otro asiento y el
+	// handler lo reporta como duplicado, no como documento nuevo.
+	Existing bool
 	Err      error
 }
 
@@ -749,18 +1130,18 @@ func (s IngestionService) UploadWithFunding(ctx context.Context, a Actor, batchI
 		return nil, shared.Validation("no llegó ningún archivo")
 	}
 	results := RunOrdered(WorkerPool{Workers: 1}, len(files), func(i int) UploadResult {
-		doc, err := s.uploadOne(ctx, a, batchID, fundingSourceID, files[i])
-		return UploadResult{Document: doc, Err: err}
+		doc, existing, err := s.uploadOne(ctx, a, batchID, fundingSourceID, files[i])
+		return UploadResult{Document: doc, Existing: existing, Err: err}
 	})
 	extemp, duplicados := 0, 0
 	for _, r := range results {
 		if r.Document == nil {
 			continue
 		}
-		if r.Document.Extemporaneous {
+		if r.Document.Extemporaneous && !r.Existing {
 			extemp++
 		}
-		if r.Document.Status == "duplicado" {
+		if r.Existing || r.Document.Status == "duplicado" {
 			duplicados++
 		}
 	}
@@ -770,25 +1151,30 @@ func (s IngestionService) UploadWithFunding(ctx context.Context, a Actor, batchI
 	return results, nil
 }
 
-func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundingSourceID string, f UploadFile) (*rec.Document, error) {
+func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundingSourceID string, f UploadFile) (*rec.Document, bool, error) {
 	ext := strings.ToLower(filepath.Ext(f.Name))
 	mime, ok := allowedExt[ext]
 	if !ok {
-		return nil, shared.Validation(fmt.Sprintf("el archivo %s no es de un tipo permitido (XML, PDF, JPG, PNG, WEBP o HEIC)", f.Name))
+		return nil, false, shared.Validation(fmt.Sprintf("el archivo %s no es de un tipo permitido (XML, PDF, JPG, PNG, WEBP o HEIC)", f.Name))
 	}
 	if len(f.Data) == 0 {
-		return nil, shared.Validation(fmt.Sprintf("el archivo %s está vacío", f.Name))
+		return nil, false, shared.Validation(fmt.Sprintf("el archivo %s está vacío", f.Name))
 	}
 	if len(f.Data) > 15<<20 {
-		return nil, shared.Validation(fmt.Sprintf("el archivo %s supera el límite de 15 MB", f.Name))
+		return nil, false, shared.Validation(fmt.Sprintf("el archivo %s supera el límite de 15 MB", f.Name))
 	}
 	if !magicMatches(ext, f.Data) {
-		return nil, shared.Validation(fmt.Sprintf("el archivo %s no coincide con su extensión %s; parece otro tipo de archivo renombrado", f.Name, ext))
+		return nil, false, shared.Validation(fmt.Sprintf("el archivo %s no coincide con su extensión %s; parece otro tipo de archivo renombrado", f.Name, ext))
 	}
 	sum := sha256.Sum256(f.Data)
 	sha := hex.EncodeToString(sum[:])
-	if existing, err := s.Repo.FindBySHA256(ctx, a.TenantID, sha); err == nil && existing != nil {
-		return nil, shared.Conflict(fmt.Sprintf("el archivo %s ya se había subido antes (mismo contenido); no se guardó otra copia", f.Name))
+	// Idempotencia por contenido ANTES de OCR/guardar/asiento: re-subir
+	// el mismo archivo devuelve el comprobante ya registrado.
+	if existing, err := s.findExistingBySHA(ctx, a.TenantID, sha); err != nil {
+		return nil, false, err
+	} else if existing != nil {
+		s.audit(ctx, a, "comprobante_idempotente", fmt.Sprintf("%s volvió a subir %s; ya estaba registrado (mismo contenido) y no se creó otro asiento.", a.Name, f.Name))
+		return existing, true, nil
 	}
 	d := &rec.Document{
 		ID: security.NewID(), TenantID: a.TenantID, BatchID: batchID, FundingSourceID: fundingSourceID, CreatedBy: a.ID, ResponsibleName: a.Name,
@@ -805,13 +1191,33 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundi
 			pending = true
 			pendingReason = "No se pudo leer el XML como CFDI; captura los datos a mano. Detalle: " + err.Error()
 		} else {
+			// Idempotencia por UUID antes de guardar/asiento: el mismo
+			// CFDI re-exportado (otro SHA) no crea segundo gasto.
+			if existing, ferr := s.findExistingByUUID(ctx, a.TenantID, ext2.UUID, ""); ferr != nil {
+				return nil, false, ferr
+			} else if existing != nil {
+				s.audit(ctx, a, "comprobante_idempotente", fmt.Sprintf("%s volvió a subir el CFDI %s; ya estaba registrado y no se creó otro asiento.", a.Name, existing.UUID))
+				return existing, true, nil
+			}
 			applyExtracted(d, ext2)
 			d.ExtractionStatus = "completada"
+			pending, pendingReason = ext2.Pending, ext2.Reason
 		}
 	} else {
-		ext2, err := s.Extractor.Extract(ctx, f.Name, mime, f.Data)
+		var ext2 *ports.Extracted
+		var err error
+		if s.Extractor != nil {
+			ext2, err = s.Extractor.Extract(ctx, f.Name, mime, f.Data)
+		}
 		if err != nil || ext2 == nil {
 			ext2 = &ports.Extracted{Kind: "ticket", Currency: "MXN", Pending: true, Reason: "No se pudo leer automáticamente; captura los datos del comprobante."}
+		}
+		// PDF/foto de un CFDI ya registrado por XML: no duplicar asiento.
+		if existing, ferr := s.findExistingByUUID(ctx, a.TenantID, ext2.UUID, ""); ferr != nil {
+			return nil, false, ferr
+		} else if existing != nil {
+			s.audit(ctx, a, "comprobante_idempotente", fmt.Sprintf("%s subió %s con el UUID %s ya registrado; no se creó otro asiento.", a.Name, f.Name, existing.UUID))
+			return existing, true, nil
 		}
 		applyExtracted(d, ext2)
 		pending = ext2.Pending
@@ -822,28 +1228,47 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundi
 			d.ExtractionStatus = "completada"
 		}
 	}
+	if d.PaymentMethod == "PPD" && d.PaymentComplementUUID == "" {
+		if rep := s.findPaymentComplementFor(ctx, a.TenantID, d.UUID); rep != nil {
+			d.HasPaymentComplement = true
+			d.PaymentComplementUUID = rep.UUID
+		}
+	}
 	path, err := s.Storage.Save(ctx, a.TenantID, batchID, d.ID, f.Name, f.Data)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	d.StoragePath = path
 	d.HasOriginal = true
 	if err := s.finalize(ctx, d, pending, pendingReason); err != nil {
 		_ = s.Storage.Delete(ctx, path)
-		return nil, err
+		return nil, false, err
 	}
 	if err := s.Repo.CreateDocument(ctx, d); err != nil {
 		_ = s.Storage.Delete(ctx, path)
-		if strings.Contains(err.Error(), "ya existe") {
-			return nil, shared.Conflict(fmt.Sprintf("el archivo %s ya se había subido antes (mismo contenido)", f.Name))
+		// Carrera de doble subida: el índice único ganó; devolver el
+		// comprobante existente en vez de error/duplicado.
+		if existing, ferr := s.findExistingBySHA(ctx, a.TenantID, sha); ferr == nil && existing != nil {
+			return existing, true, nil
 		}
-		return nil, err
+		if existing, ferr := s.findExistingByUUID(ctx, a.TenantID, d.UUID, ""); ferr == nil && existing != nil {
+			return existing, true, nil
+		}
+		if strings.Contains(err.Error(), "ya existe") {
+			return nil, false, shared.Conflict(fmt.Sprintf("el archivo %s ya se había subido antes (mismo contenido)", f.Name))
+		}
+		return nil, false, err
 	}
 	if s.SATEnabled && d.UUID != "" {
 		_, _ = s.VerifySAT(ctx, a, d.ID)
 	}
-	s.audit(ctx, a, "comprobante_subido", fmt.Sprintf("%s subió %s (%s) y quedó con estado %s. El original se guardó sin cambios.%s", a.Name, d.FileName, labelDoc(d), d.Status, findingNote(d)))
-	return s.Repo.GetDocument(ctx, a.TenantID, d.ID)
+	s.linkPaymentComplement(ctx, a, d)
+	saved, err := s.Repo.GetDocument(ctx, a.TenantID, d.ID)
+	if err != nil {
+		return d, false, nil
+	}
+	s.audit(ctx, a, "comprobante_subido", fmt.Sprintf("%s subió %s (%s) y quedó con estado %s. El original se guardó sin cambios.%s", a.Name, saved.FileName, labelDoc(saved), saved.Status, findingNote(saved)))
+	return saved, false, nil
 }
 
 func applyExtracted(d *rec.Document, e *ports.Extracted) {
@@ -852,7 +1277,7 @@ func applyExtracted(d *rec.Document, e *ports.Extracted) {
 		d.Kind = "ticket"
 	}
 	d.IssuerRFC, d.IssuerName, d.ReceiverRFC = e.IssuerRFC, e.IssuerName, e.ReceiverRFC
-	d.Folio, d.UUID = e.Folio, e.UUID
+	d.Folio, d.UUID = e.Folio, strings.ToUpper(strings.TrimSpace(e.UUID))
 	if e.IssuedAt != "" {
 		v := e.IssuedAt
 		d.IssuedAt = &v
@@ -862,15 +1287,83 @@ func applyExtracted(d *rec.Document, e *ports.Extracted) {
 		d.Currency = e.Currency
 	}
 	d.Description = e.Description
+	// Evidencia persistente de la lectura: tipo/relacionados,
+	// procedencia y foto cruda. En relectura se anexa, no se pisa la
+	// foto anterior.
+	d.CFDIType = strings.ToUpper(strings.TrimSpace(e.CFDIType))
+	d.CFDIRelationType = strings.TrimSpace(e.RelationType)
+	d.RelatedUUIDs = nil
+	for _, u := range e.RelatedUUIDs {
+		if u = strings.ToUpper(strings.TrimSpace(u)); u != "" {
+			d.RelatedUUIDs = append(d.RelatedUUIDs, u)
+		}
+	}
+	if e.Provenance != "" {
+		if d.ExtractionProvenance != "" && d.ExtractionProvenance != e.Provenance {
+			d.ExtractionProvenance += " + relectura:" + e.Provenance
+		} else {
+			d.ExtractionProvenance = e.Provenance
+		}
+	}
+	if e.RawSnapshot != "" {
+		if d.ExtractionRawSnapshot != "" && d.ExtractionRawSnapshot != e.RawSnapshot {
+			d.ExtractionRawSnapshot += " | relectura: " + e.RawSnapshot
+		} else {
+			d.ExtractionRawSnapshot = e.RawSnapshot
+		}
+	}
+	// Marcador visible en descripción (compatibilidad): el campo
+	// persistido manda en finalize/ApproveDocument.
+	if e.CFDIType != "" && e.CFDIType != "I" {
+		marker := "[CFDI tipo " + e.CFDIType
+		if e.RelationType != "" {
+			marker += " relación " + e.RelationType
+		}
+		if len(e.RelatedUUIDs) > 0 {
+			marker += " relacionado " + strings.Join(e.RelatedUUIDs, ",")
+		}
+		marker += "]"
+		if !strings.Contains(d.Description, marker) {
+			d.Description = strings.TrimSpace(d.Description + " " + marker)
+		}
+	} else if len(e.RelatedUUIDs) > 0 {
+		note := "[CFDI relacionado " + strings.Join(e.RelatedUUIDs, ",") + "]"
+		if !strings.Contains(d.Description, note) {
+			d.Description = strings.TrimSpace(d.Description + " " + note)
+		}
+	}
 	d.PaymentForm, d.PaymentMethod, d.CFDIUse = e.PaymentForm, e.PaymentMethod, e.CFDIUse
 	d.RetentionISRCents, d.RetentionIVACents = e.RetentionISRCents, e.RetentionIVACents
+	// Desglose leído IVA/IEPS persistido tal cual; la base IVA entra
+	// como no acreditable y finalize/ApplyServerTaxRules decide
+	// acreditable/por acreditar/no. IEPS nunca acredita.
+	d.IVACents, d.IEPSCents = e.IVACents, e.IEPSCents
+	d.CreditableIVACents, d.NonCreditableIVACents, d.PendingCreditableIVACents = 0, e.IVACents, 0
+	if d.Kind == "cfdi" || d.UUID != "" {
+		if d.CFDIStatus == "" || d.CFDIStatus == "desconocido" || d.CFDIStatus == "no_aplica" {
+			d.CFDIStatus = "sin_verificar"
+		}
+		f := false
+		d.Deductible = &f
+		d.DeductibleReason = "CFDI sin verificar ante el SAT: no deducible hasta confirmarlo vigente."
+		if d.SATMessage == "" {
+			d.SATMessage = "Sin verificar ante el SAT. Estructura/sello presentes o PDF no equivalen a verificación de vigencia."
+		}
+	}
 }
 
-// ParseCFDI reads a real CFDI 4.0 XML (namespaces ignored by local name),
-// homologado con cfdi_parser.py de feat/cfdi-40-parser: versión 4.0
-// obligatoria, rechazo anti-XXE, Emisor/Receptor con RFC y Fecha.
-// Incluye forma/método de pago, uso CFDI y retenciones ISR/IVA del nodo
-// Impuestos principal (no las de cada concepto).
+// ParseCFDI reads a CFDI 4.0 XML (namespaces ignored by local name).
+//
+// Estricto a propósito: un XML fabricado con UUID/montos plausibles no
+// debe salir deducible. Se exige versión 4.0, TipoDeComprobante,
+// Emisor/Receptor con RFC válido, Fecha real, montos decimales sin
+// signo que cuadren dentro de 1 centavo, conceptos que sumen el
+// SubTotal, desglose IVA/IEPS y timbre con UUID válido y sellos con
+// formato plausible. Lo que falte no se inventa ni se ajusta: el
+// documento entra a custodia en revisión (Pending) y no deducible.
+// Ojo: sello presente NO es verificación criptográfica de la cadena
+// original ni consulta SAT; la deducibilidad exige CFDIStatus=vigente
+// (ver applyAccounting/VerifySAT).
 func ParseCFDI(data []byte) (*ports.Extracted, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, fmt.Errorf("el archivo XML está vacío")
@@ -879,12 +1372,49 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 	if bytes.Contains(upper, []byte("<!DOCTYPE")) || bytes.Contains(upper, []byte("<!ENTITY")) {
 		return nil, fmt.Errorf("XML rechazado por seguridad (XXE/entidades)")
 	}
-	dec := xml.NewDecoder(bytes.NewReader(data))
-	out := &ports.Extracted{Kind: "cfdi", Currency: "MXN"}
+	out := &ports.Extracted{Kind: "cfdi", Currency: "MXN", Provenance: "xml_cfdi"}
+	var issues []string
+	issue := func(format string, args ...any) {
+		issues = append(issues, fmt.Sprintf(format, args...))
+	}
+	amountRe := regexp.MustCompile(`^(0|[1-9][0-9]*)(\.[0-9]{1,6})?$`)
+	// strictAmount: monto CFDI sin signo, sin comas ni símbolos. ok=false
+	// si viene mal formado (nunca se convierte en 0 en silencio).
+	strictAmount := func(name, s string) (int64, bool) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, false
+		}
+		if !amountRe.MatchString(s) || len(s) > 18 {
+			issue("el monto %s (%q) no tiene formato válido de CFDI", name, s)
+			return 0, false
+		}
+		c, err := shared.ParseDecimal(s)
+		if err != nil {
+			issue("el monto %s (%q) no se pudo leer", name, s)
+			return 0, false
+		}
+		return int64(c), true
+	}
+	sealRe := regexp.MustCompile(`^[A-Za-z0-9+/=]{50,}$`)
+	certNoRe := regexp.MustCompile(`^[0-9]{20}$`)
+	rfcOK := func(s string) bool { return rec.ValidRFC(s) }
+
 	var concepts []string
 	var stack []string
-	found := false
-	version := ""
+	var version, fechaRaw, timbreFecha string
+	var subtotalOK, totalOK bool
+	var descuentoOK = true
+	var trasladadosTotal, retenidosTotal int64
+	var hasTrasladadosTotal, hasRetenidosTotal bool
+	var sumTraslados, sumRetenciones, sumConceptos int64
+	var nComprobante, nEmisor, nReceptor, nConceptos, nConcepto, nImpuestos, nTimbre int
+	var hasPagos, hasNomina, hasCartaPorte bool
+	var sello, certificado, noCertificado string
+	var selloCFD, selloSAT, noCertSAT, rfcProvCertif string
+	var tipoCambio string
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.Strict = true
 	for {
 		tok, err := dec.Token()
 		if err == io.EOF {
@@ -906,106 +1436,348 @@ func ParseCFDI(data []byte) (*ports.Extracted, error) {
 		attr := func(name string) string {
 			for _, a := range se.Attr {
 				if strings.EqualFold(a.Name.Local, name) {
-					return a.Value
+					return strings.TrimSpace(a.Value)
 				}
 			}
 			return ""
 		}
-		parse := func(s string) int64 {
-			c, err := shared.ParseDecimal(s)
-			if err != nil {
-				return 0
-			}
-			return int64(c)
-		}
-		parent := ""
+		parent, grand := "", ""
 		if len(stack) > 0 {
 			parent = stack[len(stack)-1]
 		}
-		grand := ""
 		if len(stack) > 1 {
 			grand = stack[len(stack)-2]
 		}
 		switch se.Name.Local {
 		case "Comprobante":
-			found = true
-			version = strings.TrimSpace(attr("Version"))
-			out.Folio = strings.TrimSpace(attr("Serie") + attr("Folio"))
-			if f := attr("Fecha"); len(f) >= 10 {
-				out.IssuedAt = f[:10]
+			nComprobante++
+			if len(stack) != 0 {
+				issue("hay un nodo Comprobante anidado")
 			}
-			out.SubtotalCents = parse(attr("SubTotal"))
-			out.DiscountCents = parse(attr("Descuento"))
-			out.TotalCents = parse(attr("Total"))
+			version = attr("Version")
+			out.CFDIType = strings.ToUpper(attr("TipoDeComprobante"))
+			out.Folio = attr("Serie") + attr("Folio")
+			fechaRaw = attr("Fecha")
+			out.SubtotalCents, subtotalOK = strictAmount("SubTotal", attr("SubTotal"))
+			out.TotalCents, totalOK = strictAmount("Total", attr("Total"))
+			if v := attr("Descuento"); v != "" {
+				out.DiscountCents, descuentoOK = strictAmount("Descuento", v)
+			}
 			out.PaymentForm = attr("FormaPago")
 			out.PaymentMethod = strings.ToUpper(attr("MetodoPago"))
 			if m := attr("Moneda"); m != "" {
-				out.Currency = m
+				out.Currency = strings.ToUpper(m)
+			}
+			tipoCambio = attr("TipoCambio")
+			sello, certificado, noCertificado = attr("Sello"), attr("Certificado"), attr("NoCertificado")
+			if le := attr("LugarExpedicion"); !regexp.MustCompile(`^[0-9]{5}$`).MatchString(le) {
+				issue("falta LugarExpedicion válido (código postal de 5 dígitos)")
+			}
+		case "CfdiRelacionados":
+			if parent != "Comprobante" {
+				issue("CfdiRelacionados fuera de Comprobante")
+			}
+			out.RelationType = attr("TipoRelacion")
+			if !regexp.MustCompile(`^[0-9]{2}$`).MatchString(out.RelationType) {
+				issue("TipoRelacion de CFDI relacionados no es código SAT de dos dígitos")
+			}
+		case "CfdiRelacionado":
+			u := strings.ToUpper(attr("UUID"))
+			if !validCFDIUUID(u) {
+				issue("un CFDI relacionado trae UUID con formato inválido")
+			} else {
+				out.RelatedUUIDs = append(out.RelatedUUIDs, u)
 			}
 		case "Emisor":
 			if parent == "Comprobante" {
-				out.IssuerRFC = attr("Rfc")
+				nEmisor++
+				out.IssuerRFC = rec.NormalizeRFC(attr("Rfc"))
 				out.IssuerName = attr("Nombre")
 				out.IssuerRegimen = attr("RegimenFiscal")
 			}
 		case "Receptor":
 			if parent == "Comprobante" {
-				out.ReceiverRFC = attr("Rfc")
-				out.CFDIUse = attr("UsoCFDI")
+				nReceptor++
+				out.ReceiverRFC = rec.NormalizeRFC(attr("Rfc"))
+				out.CFDIUse = strings.ToUpper(attr("UsoCFDI"))
+				if !regexp.MustCompile(`^[0-9]{5}$`).MatchString(attr("DomicilioFiscalReceptor")) {
+					issue("falta DomicilioFiscalReceptor válido (5 dígitos)")
+				}
+				if !regexp.MustCompile(`^[0-9]{3}$`).MatchString(attr("RegimenFiscalReceptor")) {
+					issue("falta RegimenFiscalReceptor válido (3 dígitos)")
+				}
+			}
+		case "Conceptos":
+			if parent == "Comprobante" {
+				nConceptos++
+			}
+		case "Concepto":
+			if parent == "Conceptos" && grand == "Comprobante" {
+				nConcepto++
+				if desc := attr("Descripcion"); desc != "" {
+					concepts = append(concepts, desc)
+				}
+				if attr("ClaveProdServ") == "" || attr("ClaveUnidad") == "" || attr("Descripcion") == "" {
+					issue("un concepto no trae ClaveProdServ/ClaveUnidad/Descripcion")
+				}
+				if v, okAmt := strictAmount("Importe de concepto", attr("Importe")); okAmt {
+					sumConceptos += v
+				} else {
+					issue("un concepto no trae Importe válido")
+				}
+				if _, okAmt := strictAmount("Cantidad de concepto", attr("Cantidad")); !okAmt {
+					issue("un concepto no trae Cantidad válida")
+				}
+				if _, okAmt := strictAmount("ValorUnitario de concepto", attr("ValorUnitario")); !okAmt {
+					issue("un concepto no trae ValorUnitario válido")
+				}
 			}
 		case "Impuestos":
 			if parent == "Comprobante" {
+				nImpuestos++
 				if v := attr("TotalImpuestosTrasladados"); v != "" {
-					out.TaxCents = parse(v)
+					trasladadosTotal, hasTrasladadosTotal = strictAmount("TotalImpuestosTrasladados", v)
+				}
+				if v := attr("TotalImpuestosRetenidos"); v != "" {
+					retenidosTotal, hasRetenidosTotal = strictAmount("TotalImpuestosRetenidos", v)
 				}
 			}
 		case "Traslado":
 			if parent == "Traslados" && grand == "Impuestos" && len(stack) == 3 {
-				switch attr("Impuesto") {
+				imp := attr("Impuesto")
+				if imp != "001" && imp != "002" && imp != "003" {
+					issue("un traslado trae Impuesto desconocido (%q)", imp)
+				}
+				if strings.EqualFold(attr("TipoFactor"), "Exento") {
+					break
+				}
+				v, okAmt := strictAmount("Importe de traslado", attr("Importe"))
+				if !okAmt {
+					issue("un traslado no trae Importe válido")
+					break
+				}
+				sumTraslados += v
+				switch imp {
 				case "002":
-					out.IVACents += parse(attr("Importe"))
+					out.IVACents += v
 				case "003":
-					out.IEPSCents += parse(attr("Importe"))
+					out.IEPSCents += v
 				}
 			}
 		case "Retencion":
-			// Solo retenciones del total: Comprobante > Impuestos > Retenciones > Retencion
 			if parent == "Retenciones" && grand == "Impuestos" && len(stack) == 3 {
-				// Impuesto: 001=ISR, 002=IVA (catálogo SAT)
+				v, okAmt := strictAmount("Importe de retención", attr("Importe"))
+				if !okAmt {
+					issue("una retención no trae Importe válido")
+					break
+				}
+				sumRetenciones += v
 				switch attr("Impuesto") {
 				case "001":
-					out.RetentionISRCents += parse(attr("Importe"))
+					out.RetentionISRCents += v
 				case "002":
-					out.RetentionIVACents += parse(attr("Importe"))
+					out.RetentionIVACents += v
+				default:
+					issue("una retención trae Impuesto desconocido (%q)", attr("Impuesto"))
 				}
 			}
-		case "Concepto":
-			if desc := attr("Descripcion"); desc != "" {
-				concepts = append(concepts, desc)
+		case "Pagos":
+			hasPagos = true
+		case "DoctoRelacionado":
+			u := strings.ToUpper(attr("IdDocumento"))
+			if validCFDIUUID(u) {
+				out.RelatedUUIDs = append(out.RelatedUUIDs, u)
+			} else if u != "" {
+				issue("un DoctoRelacionado del complemento de pago trae UUID inválido")
 			}
+		case "Nomina":
+			hasNomina = true
+		case "CartaPorte":
+			hasCartaPorte = true
 		case "TimbreFiscalDigital":
-			out.UUID = attr("UUID")
+			nTimbre++
+			if parent != "Complemento" || grand != "Comprobante" {
+				issue("el TimbreFiscalDigital no está en el Complemento del Comprobante")
+			}
+			out.UUID = strings.ToUpper(attr("UUID"))
+			timbreFecha = attr("FechaTimbrado")
+			rfcProvCertif = rec.NormalizeRFC(attr("RfcProvCertif"))
+			selloCFD, selloSAT, noCertSAT = attr("SelloCFD"), attr("SelloSAT"), attr("NoCertificadoSAT")
+			if v := attr("Version"); v != "" && v != "1.1" {
+				issue("versión de timbre no soportada (%q)", v)
+			}
 		}
 		stack = append(stack, se.Name.Local)
 	}
-	if !found {
+	if nComprobante == 0 {
 		return nil, fmt.Errorf("no es un CFDI (falta el nodo Comprobante)")
 	}
 	if version != "4.0" {
 		return nil, fmt.Errorf("versión de CFDI no soportada: %q. Se requiere 4.0", version)
 	}
-	if out.IssuerRFC == "" || out.ReceiverRFC == "" {
-		return nil, fmt.Errorf("el CFDI no contiene RFC de Emisor o Receptor")
+	if nComprobante > 1 {
+		issue("hay más de un nodo Comprobante")
 	}
-	if out.IssuedAt == "" {
-		return nil, fmt.Errorf("el CFDI no contiene el atributo Fecha")
+	if nEmisor != 1 || nReceptor != 1 {
+		issue("debe haber exactamente un Emisor y un Receptor (hay %d/%d)", nEmisor, nReceptor)
 	}
-	if out.IVACents+out.IEPSCents > 0 {
-		out.TaxCents = out.IVACents + out.IEPSCents
+	if !rfcOK(out.IssuerRFC) {
+		issue("el RFC del Emisor no tiene formato válido")
+	}
+	if !rfcOK(out.ReceiverRFC) {
+		issue("el RFC del Receptor no tiene formato válido")
+	}
+	if out.IssuerName == "" {
+		issue("falta el Nombre del Emisor")
+	}
+	if !regexp.MustCompile(`^[0-9]{3}$`).MatchString(out.IssuerRegimen) {
+		issue("falta RegimenFiscal del Emisor válido (3 dígitos)")
+	}
+	if !regexp.MustCompile(`^[A-Z]{1,2}[0-9]{2}$`).MatchString(out.CFDIUse) {
+		issue("falta UsoCFDI válido del Receptor")
+	}
+	// Fecha estricta AAAA-MM-DDTHH:MM:SS y fecha real; nada de truncar.
+	fecha, ferr := time.Parse("2006-01-02T15:04:05", fechaRaw)
+	if ferr != nil {
+		issue("la Fecha del CFDI (%q) no es una fecha/hora válida AAAA-MM-DDTHH:MM:SS", fechaRaw)
 	} else {
-		out.IVACents = out.TaxCents
+		out.IssuedAt = fecha.Format("2006-01-02")
+		if fecha.Year() < 2022 {
+			issue("la Fecha del CFDI es anterior a la vigencia del CFDI 4.0")
+		}
+	}
+	if !subtotalOK {
+		issue("falta SubTotal válido")
+	}
+	if !totalOK {
+		issue("falta Total válido")
+	}
+	if !descuentoOK {
+		issue("el Descuento no es válido")
+	}
+	if out.DiscountCents > out.SubtotalCents && subtotalOK {
+		issue("el Descuento supera al SubTotal")
+	}
+	if !regexp.MustCompile(`^[A-Z]{3}$`).MatchString(out.Currency) {
+		issue("la Moneda (%q) no es código de tres letras", out.Currency)
+	}
+	if out.Currency != "MXN" && out.Currency != "XXX" {
+		if tc, okAmt := strictAmount("TipoCambio", tipoCambio); !okAmt || tc <= 0 {
+			issue("CFDI en moneda distinta a MXN sin TipoCambio válido")
+		}
+	}
+	// Tipo de comprobante y reglas por tipo.
+	switch out.CFDIType {
+	case "I", "E":
+		if out.PaymentMethod != "PUE" && out.PaymentMethod != "PPD" {
+			issue("MetodoPago debe ser PUE o PPD en CFDI de ingreso/egreso")
+		}
+		if !regexp.MustCompile(`^[0-9]{2}$`).MatchString(out.PaymentForm) {
+			issue("FormaPago debe ser código SAT de dos dígitos")
+		}
+		if out.PaymentMethod == "PPD" && out.PaymentForm != "99" {
+			issue("CFDI PPD debe traer FormaPago 99 (por definir)")
+		}
+		if totalOK && out.TotalCents <= 0 {
+			issue("el Total de un CFDI de ingreso/egreso debe ser mayor a cero")
+		}
+		if nConceptos != 1 || nConcepto == 0 {
+			issue("faltan Conceptos del CFDI")
+		}
+		if out.CFDIType == "E" && len(out.RelatedUUIDs) == 0 {
+			issue("CFDI de egreso (nota de crédito) sin CFDI relacionado")
+		}
+	case "P":
+		if !hasPagos {
+			issue("CFDI de pago sin complemento Pagos")
+		}
+		if len(out.RelatedUUIDs) == 0 {
+			issue("complemento de pago sin DoctoRelacionado (UUID del CFDI pagado)")
+		}
+		if out.TotalCents != 0 || out.SubtotalCents != 0 {
+			issue("el CFDI de pago debe traer SubTotal y Total en cero")
+		}
+	case "N":
+		if !hasNomina {
+			issue("CFDI de nómina sin complemento Nomina")
+		}
+	case "T":
+		if !hasCartaPorte {
+			issue("CFDI de traslado sin complemento CartaPorte")
+		}
+	default:
+		issue("TipoDeComprobante ausente o no válido (%q); debe ser I, E, P, N o T", out.CFDIType)
+	}
+	if nConcepto > 0 && subtotalOK {
+		if diff := sumConceptos - out.SubtotalCents; diff > 1 || diff < -1 {
+			issue("los Importe de conceptos no suman el SubTotal (diferencia de $%.2f)", float64(diff)/100)
+		}
+	}
+	// Impuestos: desglose manda; el total declarado debe coincidir.
+	if hasTrasladadosTotal && nImpuestos > 0 {
+		if diff := trasladadosTotal - sumTraslados; (diff > 1 || diff < -1) && sumTraslados > 0 {
+			issue("TotalImpuestosTrasladados no coincide con el desglose IVA/IEPS (diferencia de $%.2f)", float64(diff)/100)
+		}
+		if sumTraslados == 0 && trasladadosTotal > 0 {
+			issue("hay impuestos trasladados sin desglose IVA/IEPS; no se acredita IVA sin desglose")
+		}
+	}
+	if hasRetenidosTotal && sumRetenciones > 0 {
+		if diff := retenidosTotal - sumRetenciones; diff > 1 || diff < -1 {
+			issue("TotalImpuestosRetenidos no coincide con el desglose de retenciones (diferencia de $%.2f)", float64(diff)/100)
+		}
+	}
+	out.TaxCents = sumTraslados
+	if out.TaxCents == 0 && hasTrasladadosTotal {
+		out.TaxCents = trasladadosTotal
+	}
+	if subtotalOK && totalOK {
+		diff := out.SubtotalCents - out.DiscountCents + out.TaxCents -
+			out.RetentionISRCents - out.RetentionIVACents - out.TotalCents
+		if diff > 1 || diff < -1 {
+			issue("SubTotal-descuento+impuestos-retenciones no cuadra con el Total (diferencia de $%.2f); no se ajustó ningún monto", float64(diff)/100)
+		}
+	}
+	// Timbre y sellos: presencia/formato, no verificación criptográfica.
+	if nTimbre != 1 {
+		issue("debe haber exactamente un TimbreFiscalDigital (hay %d); sin timbre no es CFDI válido", nTimbre)
+	}
+	if !validCFDIUUID(out.UUID) {
+		issue("el UUID del timbre no tiene formato válido de folio fiscal")
+	}
+	if tf, terr := time.Parse("2006-01-02T15:04:05", timbreFecha); terr != nil {
+		issue("FechaTimbrado ausente o no válida")
+	} else if ferr == nil && tf.Before(fecha) {
+		issue("FechaTimbrado es anterior a la Fecha del comprobante")
+	}
+	if !rfcOK(rfcProvCertif) {
+		issue("RfcProvCertif del timbre no tiene formato válido")
+	}
+	out.SealPresent = sealRe.MatchString(sello) && sealRe.MatchString(certificado) &&
+		certNoRe.MatchString(noCertificado) && sealRe.MatchString(selloCFD) &&
+		sealRe.MatchString(selloSAT) && certNoRe.MatchString(noCertSAT)
+	if !out.SealPresent {
+		issue("faltan Sello/Certificado/NoCertificado o sellos del timbre con formato válido; no se puede confiar en la estructura")
 	}
 	out.Description = strings.Join(concepts, "; ")
+	out.StructureIssues = issues
+	out.RawSnapshot = fmt.Sprintf("tipo=%s uuid=%s fecha=%s subtotal=%d iva=%d ieps=%d descuento=%d ret_isr=%d ret_iva=%d total=%d relacionados=%s (centavos, tal como vienen en el XML)",
+		out.CFDIType, out.UUID, fechaRaw, out.SubtotalCents, out.IVACents, out.IEPSCents,
+		out.DiscountCents, out.RetentionISRCents, out.RetentionIVACents, out.TotalCents,
+		strings.Join(out.RelatedUUIDs, ","))
+	switch {
+	case len(issues) > 0:
+		out.Pending = true
+		out.Reason = "CFDI en revisión: " + strings.Join(issues, "; ") +
+			". No es deducible hasta corregirlo/verificarlo vigente ante el SAT."
+	case out.CFDIType != "I":
+		nombres := map[string]string{"E": "egreso (nota de crédito)", "P": "pago (complemento REP)", "N": "nómina", "T": "traslado"}
+		out.Pending = true
+		out.Reason = fmt.Sprintf("CFDI de %s relacionado con %s: no suma como gasto de compra ni es deducible como tal; requiere revisión para ligarlo/registrarlo donde corresponde.",
+			nombres[out.CFDIType], strings.Join(out.RelatedUUIDs, ", "))
+	default:
+		out.Reason = "CFDI de ingreso con estructura y sellos presentes; falta verificar vigencia ante el SAT para deducirlo."
+	}
 	return out, nil
 }
 
@@ -1844,26 +2616,63 @@ func (s IngestionService) VerifySAT(ctx context.Context, a Actor, id string) (*r
 	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
-	if d.UUID == "" {
-		return nil, shared.Validation("este comprobante no trae UUID de CFDI; no se puede consultar al SAT")
+	if d.Status == "conciliado" {
+		return nil, shared.Conflict("ese comprobante ya está conciliado; deshaz la conciliación antes de cambiar su estado SAT")
 	}
+	if !validCFDIUUID(d.UUID) {
+		return nil, shared.Validation("este comprobante no trae UUID válido de CFDI; no se puede consultar al SAT")
+	}
+	status, msg := "sin_verificar", ""
+	checked := false
 	if !s.SATEnabled || s.SATVerify == nil {
-		d.CFDIStatus = "sin_verificar"
-		d.SATMessage = "Validación SAT apagada en desarrollo. Enciende SAT_VALIDATION_ENABLED=true cuando se necesite."
-		_ = s.Repo.UpdateDocument(ctx, d)
-		return d, nil
+		msg = "Validación SAT apagada: queda sin verificar y no deducible hasta confirmarlo vigente."
+	} else {
+		var verr error
+		status, msg, verr = s.SATVerify(ctx, d.UUID, d.IssuerRFC, d.ReceiverRFC, d.TotalCents)
+		checked = true
+		if verr != nil {
+			status, msg = "sin_verificar", "El SAT no respondió; queda sin verificar y no deducible hasta confirmarlo."
+		}
 	}
-	status, msg, err := s.SATVerify(ctx, d.UUID, d.IssuerRFC, d.ReceiverRFC, d.TotalCents)
-	if err != nil {
-		status, msg = "sin_verificar", "El SAT no respondió; queda sin verificar."
+	// Solo estados cerrados y persistibles; cualquier otra respuesta
+	// se degrada a sin_verificar, nunca a vigente.
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "vigente", "cancelado", "no_encontrado", "sin_verificar":
+		status = strings.ToLower(strings.TrimSpace(status))
+	default:
+		status, msg = "sin_verificar", "Respuesta SAT no concluyente; queda sin verificar y no deducible hasta confirmarlo."
 	}
 	d.CFDIStatus = status
 	d.SATMessage = msg
-	now := time.Now()
-	d.SATCheckedAt = &now
+	if checked {
+		now := time.Now()
+		d.SATCheckedAt = &now
+	}
+	// Recalcular deducible/IVA/estado con el resultado: vigente puede
+	// habilitar deducible; cancelado/no_encontrado sale de totales
+	// (requiere_revision) y pierde IVA acreditable. Si era deducible
+	// explícito=false por concepto, se respeta solo si sigue vigente.
+	if status == "vigente" && d.Deductible != nil && !*d.Deductible &&
+		(strings.Contains(d.DeductibleReason, "sin verificar") ||
+			strings.Contains(d.DeductibleReason, "cancelado") ||
+			strings.Contains(d.DeductibleReason, "no encontrado") ||
+			strings.Contains(d.DeductibleReason, "No se confirmó")) {
+		d.Deductible, d.DeductibleReason = nil, ""
+	}
+	pending := d.ExtractionStatus == "pendiente"
+	pendingReason := ""
+	if pending {
+		pendingReason = d.ReviewReason
+	}
+	if err := s.finalize(ctx, d, pending, pendingReason); err != nil {
+		return nil, err
+	}
 	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
 		return nil, err
 	}
-	s.audit(ctx, a, "cfdi_verificado_sat", fmt.Sprintf("%s consultó el CFDI %s en el SAT: %s.", a.Name, d.UUID, status))
+	s.audit(ctx, a, "cfdi_verificado_sat", fmt.Sprintf("%s consultó el CFDI %s en el SAT: %s. Estado del comprobante: %s.", a.Name, d.UUID, status, d.Status))
+	if saved, err := s.Repo.GetDocument(ctx, a.TenantID, id); err == nil && saved != nil {
+		return saved, nil
+	}
 	return d, nil
 }

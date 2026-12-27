@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
 )
 
@@ -58,6 +59,8 @@ func WriteError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	msg := "ocurrió un error inesperado, intenta de nuevo"
 	switch {
+	case errors.Is(err, rec.ErrDuplicateCFDIUUID):
+		status, msg = http.StatusConflict, "ese comprobante tiene el mismo UUID de CFDI que el original ya registrado; dos comprobantes con el mismo UUID no pueden contar a la vez. Déjalo como duplicado o corrige el UUID contra el XML si fue captura errónea"
 	case errors.Is(err, shared.ErrNotFound):
 		// 404 genérico: no se distingue "no existe" de "es de otra empresa".
 		status, msg = http.StatusNotFound, "no se encontró lo que buscabas"

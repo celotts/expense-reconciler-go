@@ -74,11 +74,19 @@ func (c client) upload(path, token, batchID, field, fileName string, data []byte
 func (c client) doCookies(method, path, token string, cookies []*http.Cookie, csrf string) (int, map[string]any, []*http.Cookie) {
 	c.t.Helper()
 	req, _ := http.NewRequest(method, c.base+path, nil)
-	if token != "" { req.Header.Set("Authorization", "Bearer "+token) }
-	for _, cookie := range cookies { req.AddCookie(cookie) }
-	if csrf != "" { req.Header.Set("X-CSRF-Token", csrf) }
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	for _, cookie := range cookies {
+		req.AddCookie(cookie)
+	}
+	if csrf != "" {
+		req.Header.Set("X-CSRF-Token", csrf)
+	}
 	resp, err := http.DefaultClient.Do(req)
-	if err != nil { c.t.Fatal(err) }
+	if err != nil {
+		c.t.Fatal(err)
+	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	var m map[string]any
@@ -86,7 +94,11 @@ func (c client) doCookies(method, path, token string, cookies []*http.Cookie, cs
 	return resp.StatusCode, m, resp.Cookies()
 }
 func cookieValue(cookies []*http.Cookie, name string) string {
-	for _, c := range cookies { if c.Name == name { return c.Value } }
+	for _, c := range cookies {
+		if c.Name == name {
+			return c.Value
+		}
+	}
 	return ""
 }
 func str(m map[string]any, k string) string  { s, _ := m[k].(string); return s }
@@ -260,6 +272,7 @@ func TestIntegration(t *testing.T) {
 	code, fixed, _ := c.do("PUT", "/api/documents/"+str(gateDoc, "id"), operador, map[string]any{
 		"kind": "ticket", "issuer_rfc": "XYZ020202BB2", "issuer_name": "Tienda", "folio": "G1",
 		"issued_at": "2026-01-10", "subtotal_cents": 10000, "tax_cents": 1600, "total_cents": 11600,
+		"reason": "El total impreso es 116.00; la aritmética no cuadraba",
 	})
 	if code != 200 || str(fixed, "status") != "validado" {
 		t.Fatalf("corregir %d %v", code, fixed)
@@ -507,16 +520,24 @@ func TestIntegration(t *testing.T) {
 	loginReq, _ := http.NewRequest("POST", c.base+"/api/auth/login", bytes.NewReader(loginBody))
 	loginReq.Header.Set("Content-Type", "application/json")
 	loginResp, err := http.DefaultClient.Do(loginReq)
-	if err != nil { t.Fatal(err) }
-	loginRaw, _ := io.ReadAll(loginResp.Body); loginResp.Body.Close()
-	var login map[string]any; _ = json.Unmarshal(loginRaw, &login)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginRaw, _ := io.ReadAll(loginResp.Body)
+	loginResp.Body.Close()
+	var login map[string]any
+	_ = json.Unmarshal(loginRaw, &login)
 	code = loginResp.StatusCode
 	if code != 200 || str(login, "refresh_token") != "" {
 		t.Fatalf("login refresh %d %v", code, login)
 	}
 	loginCookies := loginResp.Cookies()
 	var refreshCookie *http.Cookie
-	for _, cookie := range loginCookies { if cookie.Name == "gr_refresh" { refreshCookie = cookie } }
+	for _, cookie := range loginCookies {
+		if cookie.Name == "gr_refresh" {
+			refreshCookie = cookie
+		}
+	}
 	if refreshCookie == nil || !refreshCookie.HttpOnly || !refreshCookie.Secure || refreshCookie.SameSite != http.SameSiteStrictMode {
 		t.Fatalf("cookie refresh insegura: %+v", refreshCookie)
 	}

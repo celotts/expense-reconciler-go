@@ -17,7 +17,7 @@ func (MockExtractor) Extract(_ context.Context, fileName, mime string, _ []byte)
 		kind = "factura"
 	}
 	return &ports.Extracted{
-		Kind: kind, Currency: "MXN", Pending: true,
+		Kind: kind, Currency: "MXN", Pending: true, Provenance: "sin_lectura_automatica",
 		Reason: "No se pudo leer automáticamente; captura los datos del comprobante para validarlo.",
 	}, nil
 }

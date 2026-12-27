@@ -33,6 +33,9 @@ type JWTManager struct {
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func (m JWTManager) Issue(c Claims) (string, error) {
+	if len(m.Secret) == 0 || m.TTL <= 0 || m.TTL > 2*time.Hour {
+		return "", shared.ErrUnauthorized
+	}
 	now := time.Now()
 	c.Iat = now.Unix()
 	c.Exp = now.Add(m.TTL).Unix()
@@ -61,7 +64,10 @@ func (m JWTManager) Parse(token string) (*Claims, error) {
 		Alg string `json:"alg"`
 		Typ string `json:"typ"`
 	}
-	if err := json.Unmarshal(headerRaw, &header); err != nil || header.Alg != "HS256" {
+	if len(m.Secret) == 0 {
+		return nil, shared.ErrUnauthorized
+	}
+	if err := json.Unmarshal(headerRaw, &header); err != nil || header.Alg != "HS256" || (header.Typ != "" && header.Typ != "JWT") {
 		return nil, shared.ErrUnauthorized
 	}
 	mac := hmac.New(sha256.New, m.Secret)
@@ -82,22 +88,32 @@ func (m JWTManager) Parse(token string) (*Claims, error) {
 	if c.Exp == 0 || now >= c.Exp {
 		return nil, fmt.Errorf("%w: sesión expirada", shared.ErrUnauthorized)
 	}
-	if c.Iat > now+60 || c.Subject == "" || c.TenantID == "" || c.JTI == "" || c.Role == "" {
+	// iat obligatorio y vida máxima 2h: un token firmado con exp lejano
+	// (error de emisión o secreto filtrado) no vale como acceso eterno.
+	if c.Iat <= 0 || c.Iat > now+60 || c.Exp-c.Iat > 2*60*60 || c.Subject == "" || c.TenantID == "" || c.JTI == "" || c.Role == "" {
 		return nil, shared.ErrUnauthorized
 	}
 	return &c, nil
 }
 
+// mustRand: si el generador del sistema falla, mejor caer que emitir
+// ids/tokens predecibles en ceros.
+func mustRand(b []byte) {
+	if _, err := rand.Read(b); err != nil {
+		panic("sin aleatoriedad segura del sistema")
+	}
+}
+
 func NewID() string {
 	b := make([]byte, 16)
-	_, _ = rand.Read(b)
+	mustRand(b)
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 func RandomToken() string {
 	b := make([]byte, 32)
-	_, _ = rand.Read(b)
+	mustRand(b)
 	return hex.EncodeToString(b)
 }
 func HashToken(t string) string {

@@ -9,7 +9,6 @@ import (
 	"time"
 
 	rec "expense-reconciler-go/internal/domain/reconciliation"
-	"expense-reconciler-go/internal/domain/shared"
 )
 
 // enrichDocuments calcula los hallazgos en el backend para cada documento
@@ -152,6 +151,16 @@ func duplicateHashFinding(ctx context.Context, repo rec.Repository, tenantID, ba
 	if err != nil || original == nil {
 		return nil
 	}
+	return duplicateExistingFinding(ctx, repo, tenantID, batchID, original)
+}
+
+// duplicateExistingFinding arma el hallazgo DUPLICADO con referencia al
+// comprobante ya registrado (idempotencia por SHA-256 o por UUID CFDI):
+// duplicate_of, lote y periodo del original, periodo del lote destino.
+func duplicateExistingFinding(ctx context.Context, repo rec.Repository, tenantID, batchID string, original *rec.Document) *rec.Finding {
+	if repo == nil || original == nil {
+		return nil
+	}
 	// Documento sintético: la copia rechazada, marcada duplicada del
 	// original y apuntando al lote destino, para que EvaluateFindings
 	// produzca el hallazgo con los periodos correctos.
@@ -195,25 +204,4 @@ func duplicateHashFinding(ctx context.Context, repo rec.Repository, tenantID, ba
 		finding.ProcessingPeriod = periodString(targetBatch.PeriodYear, targetBatch.PeriodMonth)
 	}
 	return finding
-}
-
-// ensureBatchOpenForDocument: un lote cerrado es periodo cerrado; la
-// aprobación tampoco cambia nada dentro de él. La subida y la edición ya
-// lo rechazan en el servicio; esto cubre la aprobación en el handler.
-func ensureBatchOpenForDocument(ctx context.Context, repo rec.Repository, tenantID, documentID string) error {
-	if repo == nil {
-		return nil
-	}
-	d, err := repo.GetDocument(ctx, tenantID, documentID)
-	if err != nil {
-		return err
-	}
-	b, err := repo.GetBatch(ctx, tenantID, d.BatchID)
-	if err != nil {
-		return err
-	}
-	if b != nil && b.Status == "cerrado" {
-		return shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
-	}
-	return nil
 }

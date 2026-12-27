@@ -48,7 +48,7 @@ Objetivo: encontrar dónde rompe antes que un cliente o atacante. No certifica c
 |---|---|---|---|
 | S01 | Sin token, token vencido, firma alterada, alg none, payload tenant/rol cambiado | 401/403, auditoría, sin datos | Crítica |
 | S02 | IDOR leer/editar/aprobar/descargar original de otra empresa | 404 genérico, no confirma existencia | Crítica |
-| S03 | Roles: lectura escribe, digitalizador aprueba, contador autoaprueba | 403, segregación | Alta |
+| S03 | Roles: lectura escribe, digitalizador aprueba, contador intenta aprobar/decidir | 403, segregación | Alta |
 | S04 | Brute force login usuario demo falso, 10 intentos máximo sonda | rate limit/bloqueo temporal, sin enumerar usuario | Alta |
 | S05 | SQLi búsqueda/orden/folio/RFC; NoSQL/operadores JSON | parametrizado, 200 vacío o 400, sin SQL | Crítica |
 | S06 | XSS proveedor/descripción/motivo/archivo; HTML/SVG disfrazado | escapado, CSP, no ejecuta | Alta |
