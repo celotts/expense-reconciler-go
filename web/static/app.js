@@ -1558,7 +1558,7 @@ async function viewDocuments() {
         <p class="muted">Puedes subir varios a la vez: CFDI en XML, PDF o foto del ticket. El original se guarda intacto; si algo ya existe, se marcará como duplicado: no saldrá en la tabla principal, quedará en “Ver duplicados” y su original llevará una marca.</p>
         <form id="form-upload"><div class="toolbar">
           <div class="field"><label for="upload-files">Archivos (XML, PDF, JPG, PNG, HEIC, HEIF, AVIF, WEBP, TIFF, BMP, GIF)</label>
-            <input id="upload-files" type="file" multiple required></div>
+            <input id="upload-files" type="file" multiple required accept=".xml,.pdf,.jpg,.jpeg,.png,.webp,.heic,.heif,.avif,.tif,.tiff,.bmp,.gif,application/xml,text/xml,application/pdf,image/*"></div>
           ${fundingSelectorHtml("upload-fuente", loteActual.funding_source_id, "Origen del dinero para los archivos que subas")}
           <button class="btn btn--primary" type="submit" id="upload-btn">Subir al lote</button>
         </div><div id="upload-progress" hidden></div><p class="form-error" id="upload-error" role="alert" hidden></p>
@@ -1686,13 +1686,15 @@ async function viewDocuments() {
         }
         const missing = (d) => [!d.issuer_name && "emisor", !d.issued_at && "fecha", !(Number(d.total_cents) > 0) && "total", !d.issuer_rfc && "RFC", !d.folio && !d.uuid && "folio"].filter(Boolean);
         const esRfcDistinto = (d) => d.deductible === false && /RFC receptor del CFDI/.test(d.review_reason || d.deductible_reason || "");
+        const noEsComprobante = (d) => /no parece una factura ni un ticket/i.test(d.review_reason || "");
         const classify = (d) => d.status === "duplicado" ? ["Duplicado", "badge--bad"]
           : d.extraction_status === "error" ? ["Error de lectura", "badge--bad"]
+          : noEsComprobante(d) ? ["No es factura/ticket", "badge--bad"]
           : esRfcDistinto(d) && !missing(d).length ? ["Completo · No deducible", "badge--warn"]
           : d.status === "requiere_revision" || missing(d).length ? ["Incompleto / revisar", "badge--warn"]
           : ["Leído sin error", "badge--ok"];
-        const counts = { ok: 0, review: 0, dup: 0 };
-        docs.forEach((d) => { const c = classify(d)[0]; if (c.startsWith("Leído")) counts.ok++; else if (c === "Duplicado") counts.dup++; else counts.review++; });
+        const counts = { ok: 0, review: 0, dup: 0, noFactura: 0 };
+        docs.forEach((d) => { const c = classify(d)[0]; if (c.startsWith("Leído")) counts.ok++; else if (c === "Duplicado") counts.dup++; else if (c === "No es factura/ticket") counts.noFactura++; else counts.review++; });
         const byId = new Map(docs.map((d) => [String(d.id), d]));
         const ordered = [];
         docs.filter((d) => d.status !== "duplicado").forEach((d) => {
@@ -1705,7 +1707,7 @@ async function viewDocuments() {
         const realErrors = errors.filter((e) => !/ya se había subido|mismo contenido/i.test(e));
         const totalLeido = totalLeidoBackend;
         const conteoExtSubida = docs.filter((d) => esExtemporaneo(d)).length;
-        okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${conteoExtSubida} extemporáneo(s) · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
+        okEl.textContent = `Resumen de lectura en ${elapsed()} min: ${files.length} archivo(s) · ${counts.ok} leído(s) sin error · ${counts.review} incompleto(s) o por revisar · ${counts.noFactura} no son factura/ticket · ${conteoExtSubida} extemporáneo(s) · ${counts.dup + dupErrors.length} duplicado(s) · ${realErrors.length} con error y no guardado(s) · Monto total leído (sin duplicados): ${money(totalLeido)}.`;
         okEl.hidden = false;
         $("#upload-summary").innerHTML = `<div class="table-wrap" style="margin-top:1rem"><table class="summary-table">
           <thead><tr><th scope="col">Archivo / emisor</th><th scope="col">Resultado</th><th scope="col">Qué falta o motivo</th><th scope="col" class="num">Total</th><th scope="col">Acción</th></tr></thead>

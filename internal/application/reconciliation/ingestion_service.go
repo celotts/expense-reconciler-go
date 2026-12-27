@@ -1367,6 +1367,14 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundi
 		} else {
 			d.ExtractionStatus = "completada"
 		}
+		// Archivo legible pero sin señales de comprobante (ej. carta PDF):
+		// no se inventan datos; queda en revisión con motivo claro.
+		if d.TotalCents <= 0 && d.IssuerName == "" && d.IssuerRFC == "" && d.UUID == "" && d.Folio == "" && d.IssuedAt == nil {
+			pending = true
+			pendingReason = "El archivo no parece una factura ni un ticket (no se detectaron total, fecha, emisor, RFC, folio ni UUID). Confirma si corresponde o captura los datos a mano."
+			d.ExtractionStatus = "pendiente"
+			d.Kind = "ticket"
+		}
 	}
 	if d.PaymentMethod == "PPD" && d.PaymentComplementUUID == "" {
 		if rep := s.findPaymentComplementFor(ctx, a.TenantID, d.UUID); rep != nil {
