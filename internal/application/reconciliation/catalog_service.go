@@ -355,8 +355,10 @@ func ParseEFOSCSV(data []byte) (map[string]string, []string) {
 		}
 		situacion := normalizeHeader(row[sitIdx])
 		switch situacion {
-		case "presunto", "definitivo", "desvirtuado", "sentencia favorable":
-			situacion = strings.ReplaceAll(situacion, " ", "_")
+		case "presunto", "definitivo", "desvirtuado":
+			// se conserva
+		case "sentenciafavorable":
+			situacion = "sentencia_favorable"
 		default:
 			errs = append(errs, fmt.Sprintf("línea %d: situación 69-B no reconocida (%q)", line, strings.TrimSpace(row[sitIdx])))
 			if len(errs) >= 20 {
