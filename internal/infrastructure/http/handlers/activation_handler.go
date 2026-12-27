@@ -39,6 +39,13 @@ func (h ActivationHandler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, err)
 		return
 	}
+	// Enrolar también exige contraseña, incluso la primera vez: una sesión
+	// robada no debe poder crear su propio MFA y dejar fuera al dueño
+	// cuando la sesión se cierre (persistencia + bloqueo de la cuenta).
+	if !h.Auth.Service.Hasher.Compare(u.PasswordHash, req.Password) {
+		WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "Para activar o cambiar tu MFA escribe tu contraseña."})
+		return
+	}
 	// Re-enrolar con MFA activo lo desactivaba en silencio: una sesión
 	// robada no debe poder quitar el segundo factor. Exige contraseña+código.
 	if u.MFAEnabled {

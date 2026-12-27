@@ -40,6 +40,10 @@ type transactionExportLister interface {
 // La completitud se juzga sobre lo recibido sin filtrar: el tope de la
 // lista normal pudo truncar aunque luego se descarten ajenos.
 func (s ExportService) documentsForExport(ctx context.Context, tenantID, batchID string) ([]rec.Document, bool, error) {
+	if tenantID == "" {
+		// Sin empresa del token no se exporta nada: cerrado, nunca "todas".
+		return nil, false, shared.ErrUnauthorized
+	}
 	var docs []rec.Document
 	var complete bool
 	var err error
@@ -69,6 +73,9 @@ func (s ExportService) documentsForExport(ctx context.Context, tenantID, batchID
 }
 
 func (s ExportService) matchesForExport(ctx context.Context, tenantID, batchID string) ([]rec.Match, bool, error) {
+	if tenantID == "" {
+		return nil, false, shared.ErrUnauthorized
+	}
 	var matches []rec.Match
 	var complete bool
 	var err error
@@ -96,6 +103,9 @@ func (s ExportService) matchesForExport(ctx context.Context, tenantID, batchID s
 }
 
 func (s ExportService) transactionsForExport(ctx context.Context, tenantID, batchID, status string) ([]rec.BankTransaction, bool, error) {
+	if tenantID == "" {
+		return nil, false, shared.ErrUnauthorized
+	}
 	var txns []rec.BankTransaction
 	var complete bool
 	var err error
@@ -434,7 +444,7 @@ func RenderCSV(rows [][]string) []byte {
 // deben pasar como texto inocente que la hoja luego interprete.
 func csvSafeCell(cell string) string {
 	trimmed := strings.TrimLeftFunc(cell, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '\ufeff'
+		return unicode.IsSpace(r) || r == '\ufeff' || r == '\u200b' || r == '\u200c' || r == '\u200d'
 	})
 	if trimmed == "" {
 		return cell

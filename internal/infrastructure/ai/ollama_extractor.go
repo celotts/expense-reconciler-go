@@ -16,6 +16,7 @@ import (
 
 	"expense-reconciler-go/internal/application/ports"
 	"expense-reconciler-go/internal/domain/shared"
+	"expense-reconciler-go/internal/infrastructure/outbound"
 )
 
 // OllamaExtractor optionally asks a local Ollama vision model. Any failure
@@ -113,8 +114,8 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 	subtotal, tax, discount, total := parse(string(f.Subtotal)), parse(string(f.Tax)), parse(string(f.Discount)), parse(string(f.Total))
 	iva, ieps := parse(string(f.IVA)), parse(string(f.IEPS))
 	// Foto cruda de lo que devolvió el modelo, antes de tocar nada.
-	raw := fmt.Sprintf("subtotal=%s tax=%s iva=%s ieps=%s discount=%s total=%s folio=%s fecha=%s rfc=%s",
-		string(f.Subtotal), string(f.Tax), string(f.IVA), string(f.IEPS), string(f.Discount), string(f.Total), string(f.Folio), string(f.IssuedAt), string(f.IssuerRFC))
+	raw := shared.CleanText(fmt.Sprintf("subtotal=%s tax=%s iva=%s ieps=%s discount=%s total=%s folio=%s fecha=%s rfc=%s",
+		string(f.Subtotal), string(f.Tax), string(f.IVA), string(f.IEPS), string(f.Discount), string(f.Total), string(f.Folio), string(f.IssuedAt), string(f.IssuerRFC)), 500)
 	var issues []string
 	adjusted := int64(0)
 	if subtotal < 0 || tax < 0 || discount < 0 || total < 0 || iva < 0 || ieps < 0 {
@@ -192,19 +193,37 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 			issues = append(issues, fmt.Sprintf("subtotal+impuestos-descuento no cuadra con el TOTAL impreso (diferencia de $%.2f); no se ajustó ningún monto", float64(diff)/100))
 		}
 	}
+	// La respuesta del modelo es dato no confiable (un ticket puede traer
+	// prompt impreso): ningún campo entra crudo ni sin tope a la base, la
+	// pantalla, el CSV o la auditoría. Formato inválido = revisión, no se
+	// inventa ni se guarda el payload (p. ej. moneda "<script>…" o un
+	// folio de 100 KB de segundo orden).
+	issuerRFC := strings.ToUpper(shared.CleanText(string(f.IssuerRFC), 13))
+	if issuerRFC != "" && !validIssuerRFC(issuerRFC) {
+		issues = append(issues, "la IA devolvió un RFC emisor con formato inválido; se descartó y debe confirmarse contra el original")
+		issuerRFC = ""
+	}
+	issuedAt := shared.CleanText(string(f.IssuedAt), 10)
+	if issuedAt != "" && !validISODate(issuedAt) {
+		issues = append(issues, "la IA devolvió una fecha con formato inválido; debe confirmarse contra el original")
+		issuedAt = ""
+	}
 	kind := "ticket"
 	if pdf {
 		kind = "factura"
 	}
-	cur := strings.ToUpper(strings.TrimSpace(string(f.Currency)))
+	cur := strings.ToUpper(shared.CleanText(string(f.Currency), 3))
 	if cur == "" {
+		cur = "MXN"
+	} else if len(cur) != 3 || !isASCIILetters(cur) {
+		issues = append(issues, "la IA devolvió una moneda con formato inválido; se dejó MXN y debe confirmarse contra el original")
 		cur = "MXN"
 	}
 	out := &ports.Extracted{
-		Kind: kind, IssuerRFC: strings.ToUpper(strings.TrimSpace(string(f.IssuerRFC))), IssuerName: string(f.IssuerName),
-		Folio: string(f.Folio), IssuedAt: string(f.IssuedAt), SubtotalCents: subtotal,
+		Kind: kind, IssuerRFC: issuerRFC, IssuerName: shared.CleanText(string(f.IssuerName), 200),
+		Folio: shared.CleanText(string(f.Folio), 64), IssuedAt: issuedAt, SubtotalCents: subtotal,
 		TaxCents: tax, IVACents: iva, IEPSCents: ieps, DiscountCents: discount, TotalCents: total,
-		Currency: cur, Description: f.Description,
+		Currency: cur, Description: shared.CleanText(f.Description, 1000),
 		Provenance: "ollama:" + o.Model, RawSnapshot: raw, AdjustedCents: adjusted,
 		Reason: fmt.Sprintf("Datos leídos con el modelo local %s; verifica antes de conciliar.", o.Model),
 	}
@@ -224,8 +243,29 @@ func (o OllamaExtractor) Extract(ctx context.Context, fileName, mime string, dat
 	return out, nil
 }
 
+func validIssuerRFC(s string) bool {
+	return len(s) >= 12 && len(s) <= 13 && rfcRe.MatchString(s) && rfcRe.FindString(s) == s
+}
+
+func validISODate(s string) bool {
+	_, err := time.Parse("2006-01-02", s)
+	return err == nil
+}
+
+func isASCIILetters(s string) bool {
+	for _, r := range s {
+		if r < 'A' || r > 'Z' {
+			return false
+		}
+	}
+	return s != ""
+}
+
 // flexString acepta texto o número: el modelo a veces devuelve los montos
 // como número JSON pese al prompt, y eso no debe tumbar toda la lectura.
+// Un objeto/arreglo/booleano ({"$gt":…}, ["…"]) no es un dato del
+// comprobante: se rechaza la lectura entera en vez de guardar su JSON
+// como folio/descripción de segundo orden.
 type flexString string
 
 func (s *flexString) UnmarshalJSON(b []byte) error {
@@ -242,7 +282,13 @@ func (s *flexString) UnmarshalJSON(b []byte) error {
 		*s = flexString(v)
 		return nil
 	}
-	*s = flexString(string(b))
+	var n json.Number
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err != nil {
+		return fmt.Errorf("campo de la IA con tipo no permitido")
+	}
+	*s = flexString(n.String())
 	return nil
 }
 
@@ -275,7 +321,19 @@ const ollamaPrompt = `Lee este comprobante mexicano y responde SOLO JSON con cla
 func (o OllamaExtractor) askOllama(ctx context.Context, images [][]byte, pdf bool) (*ollamaFields, string) {
 	client := o.Client
 	if client == nil {
-		client = &http.Client{Timeout: 300 * time.Second}
+		// Ollama local/LAN/Docker es el destino legítimo (IP privada);
+		// un Ollama público https se fija a IP pública para que un DNS
+		// rebinding no mande las imágenes a metadata/LAN. Sin
+		// redirecciones en ningún caso: un 307 reenviaría el cuerpo
+		// (imágenes del comprobante) a otro host.
+		if _, err := outbound.ValidatePublicURL(o.URL, false); err == nil {
+			client = outbound.PublicHTTPClient(300 * time.Second)
+			client = outbound.NoRedirect(client)
+		} else {
+			client = outbound.LocalHTTPClient(300 * time.Second)
+		}
+	} else {
+		client = outbound.NoRedirect(client)
 	}
 	encoded := make([]string, len(images))
 	for i, img := range images {
@@ -308,7 +366,7 @@ func (o OllamaExtractor) askOllama(ctx context.Context, images [][]byte, pdf boo
 		if resp.StatusCode != http.StatusOK {
 			detail, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
 			resp.Body.Close()
-			return nil, fmt.Sprintf("Ollama respondió con error %d usando el modelo %s. Revisa que el modelo exista (ollama list) y sea de visión. Detalle: %s", resp.StatusCode, o.Model, strings.TrimSpace(string(detail)))
+			return nil, fmt.Sprintf("Ollama respondió con error %d usando el modelo %s. Revisa que el modelo exista (ollama list) y sea de visión. Detalle: %s", resp.StatusCode, shared.CleanText(o.Model, 80), shared.CleanText(string(detail), 300))
 		}
 		var out struct {
 			Message struct {

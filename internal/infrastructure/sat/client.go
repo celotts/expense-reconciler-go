@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
+
+	"expense-reconciler-go/internal/infrastructure/outbound"
 )
 
 // Estados persistibles de CFDIStatus. "sin_verificar" y "no_encontrado"
@@ -55,9 +56,12 @@ func (c Client) Verify(ctx context.Context, uuid, issuerRFC, receiverRFC string,
 	if endpoint == "" {
 		endpoint = "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"
 	}
-	u, err := url.Parse(endpoint)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
-		return sinVerificar("La dirección del servicio SAT no es segura (debe ser https); queda sin verificar."), nil
+	// https público sin usuario/fragmento; http solo loopback de prueba.
+	// Una IP privada/metadata literal o un hostname que resuelva a ella
+	// (rebinding) no se consulta: la respuesta decide deducibilidad.
+	u, err := outbound.ValidatePublicURL(endpoint, true)
+	if err != nil {
+		return sinVerificar("La dirección del servicio SAT no es segura (debe ser https público); queda sin verificar."), nil
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
@@ -67,7 +71,13 @@ func (c Client) Verify(ctx context.Context, uuid, issuerRFC, receiverRFC string,
 	req.Header.Set("SOAPAction", "http://tempuri.org/IConsultaCFDIService/Consulta")
 	hc := c.HTTP
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		if u.Scheme == "https" {
+			// Marcado fijado a IP pública: un hostname SAT que resuelva a
+			// LAN/metadata (rebinding) se bloquea al conectar.
+			hc = outbound.PublicHTTPClient(10 * time.Second)
+		} else {
+			hc = &http.Client{Timeout: 10 * time.Second}
+		}
 	}
 	// Sin redirecciones que bajen de https ni a otro host: la respuesta
 	// decide deducibilidad, no se acepta de un destino distinto.

@@ -91,7 +91,7 @@ func WriteError(w http.ResponseWriter, err error) {
 			msg = m
 		}
 	default:
-		log.Printf("error interno: %v", err)
+		log.Printf("error interno: %s", shared.SanitizeForLog(err.Error()))
 	}
 	WriteJSON(w, status, map[string]string{"error": msg})
 }

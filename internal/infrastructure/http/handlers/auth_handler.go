@@ -84,12 +84,16 @@ func validCSRF(r *http.Request) bool {
 	if header == "" || subtle.ConstantTimeCompare([]byte(header), []byte(cookie.Value)) != 1 {
 		return false
 	}
+	// Se revisan TODOS los que vengan: un Origin bueno no debe tapar un
+	// Referer de otro host (ni al revés).
 	for _, raw := range []string{r.Header.Get("Origin"), r.Header.Get("Referer")} {
 		if raw == "" {
 			continue
 		}
 		u, err := url.Parse(raw)
-		return err == nil && strings.EqualFold(u.Host, r.Host)
+		if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
 	}
 	return true
 }

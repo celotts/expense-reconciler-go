@@ -13,6 +13,7 @@ import (
 
 	rec "expense-reconciler-go/internal/domain/reconciliation"
 	"expense-reconciler-go/internal/domain/shared"
+	"expense-reconciler-go/internal/infrastructure/outbound"
 	"expense-reconciler-go/internal/infrastructure/security"
 )
 
@@ -454,17 +455,27 @@ func (s CatalogService) RefreshEFOSFromURL(ctx context.Context, a Actor, sourceU
 	if strings.TrimSpace(sourceURL) == "" {
 		return nil, shared.Validation("no hay fuente 69-B configurada; importa el archivo oficial que descargaste")
 	}
-	client := &http.Client{
-		Timeout: 60 * time.Second,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return fmt.Errorf("demasiadas redirecciones")
-			}
-			if req.URL.Scheme != "https" {
-				return fmt.Errorf("la fuente 69-B redirigió a una dirección no https")
-			}
-			return nil
-		},
+	// Defensa en profundidad: aunque la configuración ya valida la URL,
+	// aquí se revalida y el marcado se fija a IP pública. Una redirección
+	// a https://169.254.169.254 o a LAN, o un hostname que resuelva a
+	// IP privada (rebinding), no se sigue: se conserva la lista anterior.
+	src, err := outbound.ValidatePublicURL(sourceURL, true)
+	if err != nil {
+		return nil, shared.Validation("la fuente 69-B configurada no es una URL https pública válida; se conserva la lista anterior")
+	}
+	client := outbound.PublicHTTPClient(60 * time.Second)
+	if src.Scheme == "http" {
+		// Solo loopback de prueba local (ValidatePublicURL ya lo acotó).
+		client = &http.Client{Timeout: 60 * time.Second}
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 3 {
+			return fmt.Errorf("demasiadas redirecciones")
+		}
+		if _, err := outbound.ValidatePublicURL(req.URL.String(), false); err != nil {
+			return fmt.Errorf("la fuente 69-B redirigió a una dirección no pública")
+		}
+		return nil
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, nil)
 	if err != nil {

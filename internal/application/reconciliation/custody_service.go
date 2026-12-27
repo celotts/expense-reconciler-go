@@ -78,13 +78,16 @@ func (s IngestionService) SpotCheck(ctx context.Context, a Actor, id, verdict st
 	if d.SpotCheckVerdict != "" {
 		return nil, shared.Validation("la revisión de muestra ya fue firmada y no se sobrescribe")
 	}
+	expectedStatus, expectedApproval, expectedTotal := d.Status, d.ApprovalStatus, d.TotalCents
 	now := time.Now()
 	d.SpotCheckedBy, d.SpotCheckedByName, d.SpotCheckedAt, d.SpotCheckVerdict = a.ID, a.Name, &now, verdict
 	if verdict == "incorrecto" {
 		d.Status = "requiere_revision"
 		d.ReviewReason = "La revisión de muestra encontró la lectura incorrecta; corrígela contra el original."
 	}
-	if err := s.Repo.UpdateDocument(ctx, d); err != nil {
+	// Condicional: firmar la muestra no pisa una aprobación/edición que
+	// confirmó en medio (carrera fondos/cierre).
+	if err := s.updateDocumentGuarded(ctx, d, expectedStatus, expectedApproval, expectedTotal); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, a, "muestra_revisada", fmt.Sprintf("%s revisó la muestra del comprobante %s (%s) y firmó veredicto: %s.", a.Name, labelDoc(d), shared.Cents(d.TotalCents), verdict))

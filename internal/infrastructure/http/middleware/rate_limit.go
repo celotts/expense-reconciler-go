@@ -13,6 +13,9 @@ import (
 	"time"
 )
 
+// maxRateKeys acota la memoria de los limitadores en memoria.
+const maxRateKeys = 20000
+
 type RateLimiter struct {
 	mu        sync.Mutex
 	hits      map[string][]time.Time
@@ -24,13 +27,24 @@ type RateLimiter struct {
 	KeyFunc func(r *http.Request) string
 }
 
+// coleccionesConID: el segmento siguiente es un id de recurso aunque sea
+// corto ("abc123"): rotarlo no debe abrir un cubo nuevo por enumeración.
+var coleccionesConID = map[string]bool{
+	"documents": true, "batches": true, "transactions": true,
+	"matches": true, "funding-sources": true, "accounting-periods": true,
+	"period-adjustments": true, "bank-statements": true, "catalogs": true,
+	"users": true, "sessions": true,
+}
+
 // NormalizeRatePath colapsa ids variables (UUID, números, segmentos
-// largos) para que rotar el id en la ruta no abra un cubo nuevo de
-// rate-limit por cada recurso enumerado.
+// largos, id tras colección conocida y segmentos tipo id con dígitos)
+// para que rotar el id en la ruta no abra un cubo nuevo de rate-limit
+// por cada recurso enumerado. Las palabras de ruta legítimas (sin
+// dígitos: "bank-reconciliation", "approval") quedan intactas.
 func NormalizeRatePath(path string) string {
 	parts := strings.Split(path, "/")
 	for i, p := range parts {
-		if len(p) > 24 || isAllDigits(p) {
+		if len(p) > 24 || isAllDigits(p) || (i > 0 && coleccionesConID[parts[i-1]] && p != "") || pareceID(p) {
 			parts[i] = "{id}"
 		}
 	}
@@ -39,6 +53,26 @@ func NormalizeRatePath(path string) string {
 		out = out[:200]
 	}
 	return out
+}
+
+// pareceID: segmento de 8+ caracteres con al menos un dígito y solo
+// letras/dígitos/guiones (id corto inventado para enumerar). Una palabra
+// de ruta con dígito y esa forma no existe en esta API.
+func pareceID(s string) bool {
+	if len(s) < 8 {
+		return false
+	}
+	hasDigit := false
+	for _, c := range s {
+		switch {
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_':
+		default:
+			return false
+		}
+	}
+	return hasDigit
 }
 
 func isAllDigits(s string) bool {
@@ -101,6 +135,32 @@ func (rl *RateLimiter) Handler(next http.Handler) http.Handler {
 				} else {
 					rl.hits[k] = alive
 				}
+			}
+		}
+		// Tope duro de claves: variando IP/ruta/cuenta el mapa no crece sin
+		// límite (DoS de memoria). Al llegar, se podan vencidas y si aun así
+		// está lleno, una clave nueva recibe 429 (cerrado) en vez de memoria.
+		if _, exists := rl.hits[key]; !exists && len(rl.hits) >= maxRateKeys {
+			for k, ts := range rl.hits {
+				alive := ts[:0]
+				for _, t := range ts {
+					if now.Sub(t) < rl.Window {
+						alive = append(alive, t)
+					}
+				}
+				if len(alive) == 0 {
+					delete(rl.hits, k)
+				} else {
+					rl.hits[k] = alive
+				}
+			}
+			if len(rl.hits) >= maxRateKeys {
+				rl.mu.Unlock()
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Retry-After", "60")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "demasiadas peticiones, espera un momento e intenta de nuevo"})
+				return
 			}
 		}
 		var kept []time.Time
@@ -173,6 +233,18 @@ func (rl *FailedLoginLimiter) Handler(next http.Handler) http.Handler {
 
 		rl.mu.Lock()
 		rl.pruneLocked(now)
+		// Tope duro de claves igual que RateLimiter: rotar correos/IPs no
+		// debe llenar la memoria; lleno de claves vivas = 429 cerrado.
+		if _, exists := rl.failures[ipKey]; !exists && len(rl.failures) >= maxRateKeys {
+			for key := range rl.failures {
+				rl.keptLocked(key, now)
+			}
+			if len(rl.failures) >= maxRateKeys {
+				rl.mu.Unlock()
+				writeTooManyLogins(w, time.Minute)
+				return
+			}
+		}
 		if retry, blocked := rl.blockedLocked(accountKey, rl.AccountLimit, now); blocked {
 			rl.mu.Unlock()
 			writeTooManyLogins(w, retry)

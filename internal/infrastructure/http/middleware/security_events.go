@@ -194,17 +194,9 @@ func statusSpec(r *http.Request, status int) *eventSpec {
 }
 
 func normalizePath(path string) string {
-	parts := strings.Split(path, "/")
-	for i, p := range parts {
-		if len(p) > 32 {
-			parts[i] = "{id}"
-		}
-	}
-	out := strings.Join(parts, "/")
-	if len(out) > 200 {
-		out = out[:200]
-	}
-	return out
+	// Misma normalización que el rate-limit: un id corto rotado no debe
+	// crear un evento (ni una fila de auditoría) nuevo por cada intento.
+	return NormalizeRatePath(path)
 }
 
 func (d *SecurityDetector) observe(r *http.Request, status int, holder *securityHolder) {

@@ -64,7 +64,55 @@ func (r ReconciliationRepo) ListFunding(ctx context.Context, tenantID string) ([
 func (r ReconciliationRepo) GetFunding(ctx context.Context, tenantID, id string) (*rec.FundingSource, error) {
 	return scanFunding(r.Pool.QueryRow(ctx, `SELECT `+fundingCols+` FROM funding_sources WHERE tenant_id=$1 AND id=$2`, tenantID, id))
 }
+// LockFundingSources serializa por fuente todo camino que consume
+// fondos (aprobar, capturar, subir, editar, releer, verificar SAT,
+// restaurar no-duplicado): candado advisory de transacción por
+// tenant+fuente, en orden por id si son varias (cambio de fuente), con
+// lock_timeout. Quien espera, al despertar re-lee los agregados ya con
+// el consumo anterior confirmado; si el candado no se obtiene, error y
+// no se aprueba ni valida nada (fail-closed). El release hace rollback
+// de la tx del candado: la escritura del comprobante ya confirmó por
+// su propia conexión antes de soltarlo.
+func (r ReconciliationRepo) LockFundingSources(ctx context.Context, tenantID string, sourceIDs []string) (func(), error) {
+	seen := map[string]bool{}
+	ids := []string{}
+	for _, id := range sourceIDs {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return func() {}, nil
+	}
+	sort.Strings(ids)
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='10s'`); err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, mapErr(err)
+	}
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, tenantID+":"+id); err != nil {
+			_ = tx.Rollback(ctx)
+			return nil, mapErr(err)
+		}
+	}
+	return func() { _ = tx.Rollback(context.Background()) }, nil
+}
+
+// UpdateFunding toma el mismo candado de la fuente: bajar el límite o
+// el saldo inicial no puede cruzarse con una aprobación en curso que
+// ya leyó el disponible anterior.
 func (r ReconciliationRepo) UpdateFunding(ctx context.Context, f *rec.FundingSource) error {
+	release, err := r.LockFundingSources(ctx, f.TenantID, []string{f.ID})
+	if err != nil {
+		return err
+	}
+	defer release()
 	ct, err := r.Pool.Exec(ctx, `UPDATE funding_sources SET name=$3,type=$4,bank=$5,last4=$6,currency=$7,opening_balance_cents=$8,fixed_fund_cents=$9,credit_limit_cents=$10,responsible_name=$11,active=$12 WHERE tenant_id=$1 AND id=$2`,
 		f.TenantID, f.ID, f.Name, f.Type, f.Bank, f.Last4, f.Currency, f.OpeningBalanceCents, f.FixedFundCents, f.CreditLimitCents, f.ResponsibleName, f.Active)
 	if err == nil && ct.RowsAffected() == 0 {
@@ -117,12 +165,103 @@ func (r ReconciliationRepo) ListBatches(ctx context.Context, tenantID string) ([
 func (r ReconciliationRepo) GetBatch(ctx context.Context, tenantID, id string) (*rec.Batch, error) {
 	return scanBatch(r.Pool.QueryRow(ctx, batchSelect+` WHERE b.tenant_id=$1 AND b.id=$2`, tenantID, id))
 }
+// UpdateBatchStatus es condicional sobre el estado anterior: cerrar
+// exige no-cerrado y reabrir exige cerrado, en el propio UPDATE. Doble
+// cierre o cierre-vs-reapertura simultáneos: gana uno y el otro recibe
+// conflicto en español, sin doble auditoría ni close_reason pisado.
 func (r ReconciliationRepo) UpdateBatchStatus(ctx context.Context, tenantID, id, status, closeReason string) error {
-	ct, err := r.Pool.Exec(ctx, `UPDATE batches SET status=$3, close_reason=$4 WHERE tenant_id=$1 AND id=$2`, tenantID, id, status, closeReason)
-	if err == nil && ct.RowsAffected() == 0 {
+	var q string
+	switch status {
+	case "cerrado":
+		q = `UPDATE batches SET status='cerrado', close_reason=$4 WHERE tenant_id=$1 AND id=$2 AND status<>'cerrado'`
+	case "abierto":
+		q = `UPDATE batches SET status='abierto', close_reason=$4 WHERE tenant_id=$1 AND id=$2 AND status='cerrado'`
+	default:
+		return shared.Validation("estado de lote no válido")
+	}
+	ct, err := r.Pool.Exec(ctx, q, tenantID, id, status, closeReason)
+	if err != nil {
+		return mapErr(err)
+	}
+	if ct.RowsAffected() == 0 {
+		if _, gerr := r.GetBatch(ctx, tenantID, id); gerr == nil {
+			if status == "cerrado" {
+				return shared.Conflict("ese lote ya está cerrado")
+			}
+			return shared.Conflict("ese lote no está cerrado")
+		}
 		return shared.ErrNotFound
 	}
-	return err
+	return nil
+}
+
+// CloseBatchTx cierra el lote fail-closed: periodo FOR SHARE y lote
+// FOR UPDATE (orden periodo -> lote, igual que los guards 000020),
+// recuento de pendientes y aprobaciones DENTRO de la tx, re-evaluación
+// del servicio con esa foto (recount) y update condicional. Una subida
+// en curso espera en el guard de lote o ya confirmó y entra en el
+// recuento; nunca queda dentro de un lote cerrado sin contar.
+func (r ReconciliationRepo) CloseBatchTx(ctx context.Context, tenantID, id, reason string, recount rec.BatchCloseRecount) (*rec.Batch, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SET LOCAL lock_timeout='15s'`); err != nil {
+		return nil, mapErr(err)
+	}
+	var year, month int
+	err = tx.QueryRow(ctx, `SELECT period_year,period_month FROM batches WHERE tenant_id=$1 AND id=$2`, tenantID, id).Scan(&year, &month)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, shared.ErrNotFound
+	}
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	var periodStatus string
+	err = tx.QueryRow(ctx, `SELECT status FROM accounting_periods WHERE tenant_id=$1 AND period_year=$2 AND period_month=$3 FOR SHARE`, tenantID, year, month).Scan(&periodStatus)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, mapErr(err)
+	}
+	if periodStatus == rec.PeriodClosed {
+		return nil, shared.Conflict("ese periodo de conciliación está cerrado; registra el ajuste extemporáneo en el periodo abierto o reabre el periodo con motivo y autorización del contador")
+	}
+	b, err := scanBatch(tx.QueryRow(ctx, batchSelect+` WHERE b.tenant_id=$1 AND b.id=$2 FOR UPDATE OF b`, tenantID, id))
+	if err != nil {
+		return nil, err
+	}
+	if b.Status == "cerrado" {
+		return nil, shared.Conflict("ese lote ya está cerrado")
+	}
+	pd, pt, rd, err := batchPendingCounts(ctx, tx, tenantID, id)
+	if err != nil {
+		return nil, err
+	}
+	var approvalPending, extempPending int
+	err = tx.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE status<>'duplicado' AND approval_status='pendiente'),
+		count(*) FILTER (WHERE status<>'duplicado' AND approval_status='pendiente'
+			AND (extemporaneous OR (issued_at IS NOT NULL
+				AND (extract(year FROM issued_at)::int<>$3 OR extract(month FROM issued_at)::int<>$4))))
+		FROM documents WHERE tenant_id=$1 AND batch_id=$2`, tenantID, id, year, month).Scan(&approvalPending, &extempPending)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if err := recount(b, pd, pt, rd, approvalPending, extempPending); err != nil {
+		return nil, err
+	}
+	ct, err := tx.Exec(ctx, `UPDATE batches SET status='cerrado', close_reason=$3
+		WHERE tenant_id=$1 AND id=$2 AND status<>'cerrado'`, tenantID, id, reason)
+	if err != nil {
+		return nil, mapErr(err)
+	}
+	if ct.RowsAffected() == 0 {
+		return nil, shared.Conflict("ese lote ya está cerrado")
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, mapErr(err)
+	}
+	return r.GetBatch(ctx, tenantID, id)
 }
 func (r ReconciliationRepo) NextFolioSeq(ctx context.Context, tenantID string, year, month int) (int, error) {
 	var n int
@@ -130,8 +269,12 @@ func (r ReconciliationRepo) NextFolioSeq(ctx context.Context, tenantID string, y
 	return n + 1, err
 }
 func (r ReconciliationRepo) BatchPendingCounts(ctx context.Context, tenantID, batchID string) (int, int, int, error) {
+	return batchPendingCounts(ctx, r.Pool, tenantID, batchID)
+}
+
+func batchPendingCounts(ctx context.Context, q querier, tenantID, batchID string) (int, int, int, error) {
 	var pd, pt, rd int
-	err := r.Pool.QueryRow(ctx, `SELECT
+	err := q.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM documents d WHERE d.tenant_id=$1 AND d.batch_id=$2 AND d.status='validado' AND d.cfdi_status<>'cancelado' AND d.approval_status<>'rechazado' AND NOT (d.extemporaneous AND d.approval_status='pendiente')),
 		(SELECT count(*) FROM bank_transactions WHERE tenant_id=$1 AND batch_id=$2 AND status='sin_conciliar'),
 		(SELECT count(*) FROM documents WHERE tenant_id=$1 AND batch_id=$2 AND status='requiere_revision')`,

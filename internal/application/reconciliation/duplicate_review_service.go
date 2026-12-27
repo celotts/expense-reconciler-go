@@ -163,6 +163,25 @@ func (s IngestionService) DecideNotDuplicate(ctx context.Context, a Actor, docum
 			return nil, nil, err
 		}
 	}
+	// Restaurar un no-duplicado lo regresa a totales y puede validar:
+	// consume fondos, así que finalize y la decisión van dentro del
+	// candado de su fuente.
+	release, err := s.lockFunding(ctx, a.TenantID, d.FundingSourceID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
+		return nil, nil, err
+	}
+	fresh, err := s.Repo.GetDocument(ctx, a.TenantID, documentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fresh.Status != d.Status || fresh.TotalCents != d.TotalCents || fresh.FundingSourceID != d.FundingSourceID {
+		return nil, nil, shared.Conflict("el comprobante cambió mientras lo decidías; recarga la pantalla y revisa el dato actual")
+	}
+	d = fresh
 	var restored *rec.Document
 	if decision == rec.DuplicateReviewApproved {
 		if d.Status != "duplicado" && d.DuplicateOf == nil {

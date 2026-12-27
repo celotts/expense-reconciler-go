@@ -135,7 +135,34 @@ func (s BatchService) Close(ctx context.Context, a Actor, id, reason string, ove
 	if override && strings.TrimSpace(reason) == "" {
 		return nil, shared.Validation("para cerrar con diferencia necesitas escribir el motivo")
 	}
-	if err := s.Repo.UpdateBatchStatus(ctx, a.TenantID, id, "cerrado", strings.TrimSpace(reason)); err != nil {
+	// Cierre fail-closed con el repo real: recuento dentro de la tx con
+	// periodo/lote bloqueados. La foto de arriba solo da el error
+	// temprano; la que manda es la del recuento. Los fakes sin el
+	// método caen al update condicional de siempre.
+	type batchCloserTx interface {
+		CloseBatchTx(ctx context.Context, tenantID, id, reason string, recount rec.BatchCloseRecount) (*rec.Batch, error)
+	}
+	if repo, ok := s.Repo.(batchCloserTx); ok {
+		var recountBlockers []string
+		closed, err := repo.CloseBatchTx(ctx, a.TenantID, id, strings.TrimSpace(reason),
+			func(fresh *rec.Batch, pd, pt, rd, approvalPending, extempPending int) error {
+				if approvalPending > 0 {
+					return shared.Validation(fmt.Sprintf("El lote no se puede cerrar todavía: hay %d comprobante(s) con aprobación pendiente (%d extemporáneo(s)); la aprobación pendiente no se salta con el cierre con autorización, primero aprueba o rechaza cada comprobante.", approvalPending, extempPending))
+				}
+				recountBlockers = rec.CloseBlockers(*fresh, pd, pt, rd)
+				if len(recountBlockers) > 0 && !override {
+					return shared.Validation("El lote no se puede cerrar todavía: " + strings.Join(recountBlockers, "; ") + ".")
+				}
+				if override && strings.TrimSpace(reason) == "" {
+					return shared.Validation("para cerrar con diferencia necesitas escribir el motivo")
+				}
+				return nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		b, blockers = closed, recountBlockers
+	} else if err := s.Repo.UpdateBatchStatus(ctx, a.TenantID, id, "cerrado", strings.TrimSpace(reason)); err != nil {
 		return nil, err
 	}
 	summary := fmt.Sprintf("%s cerró el lote %s. Comprobantes %s, banco %s, diferencia %s.", a.Name, b.Folio,

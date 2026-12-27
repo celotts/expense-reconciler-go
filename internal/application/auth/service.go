@@ -124,10 +124,19 @@ func (s Service) Register(ctx context.Context, companyName, rfc, name, email, pa
 	if !ValidPassword(password) {
 		return nil, nil, nil, shared.Validation(passwordMsg)
 	}
+	// Pre-chequeo antes de crear la empresa: si el correo ya existe no se
+	// deja una empresa huérfana ocupando el RFC, y el conflicto es genérico
+	// (no se confirma por separado si existe el RFC o el correo).
+	if existing, err := s.Users.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(email))); err == nil && existing != nil {
+		return nil, nil, nil, shared.Conflict("ya existe una empresa o una cuenta con esos datos; inicia sesión o pide acceso al administrador")
+	}
+	if existing, err := s.Tenants.GetByRFC(ctx, rfc); err == nil && existing != nil {
+		return nil, nil, nil, shared.Conflict("ya existe una empresa o una cuenta con esos datos; inicia sesión o pide acceso al administrador")
+	}
 	t := &tenant.Tenant{ID: security.NewID(), Name: strings.TrimSpace(companyName), RFC: rfc}
 	if err := s.Tenants.Create(ctx, t); err != nil {
 		if err == shared.ErrConflict || strings.Contains(err.Error(), "ya existe") {
-			return nil, nil, nil, shared.Conflict("ya existe una empresa registrada con ese RFC")
+			return nil, nil, nil, shared.Conflict("ya existe una empresa o una cuenta con esos datos; inicia sesión o pide acceso al administrador")
 		}
 		return nil, nil, nil, err
 	}
@@ -141,7 +150,7 @@ func (s Service) Register(ctx context.Context, companyName, rfc, name, email, pa
 		Role: domauth.RoleAdmin, Active: true,
 	}
 	if err := s.Users.CreateUser(ctx, u); err != nil {
-		return nil, nil, nil, shared.Conflict("ya existe una cuenta con ese correo")
+		return nil, nil, nil, shared.Conflict("ya existe una empresa o una cuenta con esos datos; inicia sesión o pide acceso al administrador")
 	}
 	tokens, err := s.startSession(ctx, u, "web")
 	if err != nil {
@@ -158,17 +167,30 @@ func (s Service) LoginMFA(ctx context.Context, email, password, device, mfaCode 
 	if len(device) > 200 {
 		device = device[:200]
 	}
-	u, err := s.Users.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
-	if err == nil && u.LockedUntil != nil && time.Now().Before(*u.LockedUntil) {
-		return nil, nil, nil, fmt.Errorf("%w: cuenta bloqueada temporalmente por intentos fallidos; espera unos minutos o pide al administrador que la desbloquee", shared.ErrUnauthorized)
+	// Forma acotada antes de tocar la base: un correo/clave enormes no
+	// deben convertirse en consulta cara ni en atajo de tiempo. Se quema
+	// el mismo bcrypt contra el hash señuelo y la respuesta es genérica.
+	if len(strings.TrimSpace(email)) > 254 || len(password) > 72 {
+		_ = s.Hasher.Compare(dummyHash, "clave-invalida")
+		return nil, nil, nil, fmt.Errorf("%w: correo o contraseña incorrectos", shared.ErrUnauthorized)
 	}
+	u, err := s.Users.GetUserByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
+	locked := err == nil && u != nil && u.LockedUntil != nil && time.Now().Before(*u.LockedUntil)
 	hash := dummyHash
 	if err == nil && u != nil {
 		hash = u.PasswordHash
 	}
+	// La contraseña se comprueba SIEMPRE antes de hablar del bloqueo:
+	// si no, cualquiera que conozca un correo aprende que la cuenta
+	// existe y está bloqueada sin saber la clave (enumeración).
 	passwordOK := s.Hasher.Compare(hash, password)
+	if locked && passwordOK && u.Active {
+		return nil, nil, nil, fmt.Errorf("%w: cuenta bloqueada temporalmente por intentos fallidos; espera unos minutos o pide al administrador que la desbloquee", shared.ErrUnauthorized)
+	}
 	if err != nil || !u.Active || !passwordOK {
-		if err == nil && u.Active {
+		// Con la cuenta ya bloqueada no se registran más fallos: eso
+		// extendería el bloqueo y permitiría dejar fuera a la víctima.
+		if err == nil && u.Active && !locked {
 			maxF := s.MaxFailedLogin
 			if maxF <= 0 {
 				maxF = 5
@@ -212,7 +234,10 @@ func (s Service) LoginMFA(ctx context.Context, email, password, device, mfaCode 
 		}
 	} else if s.MFARequiredRoles != "" {
 		for _, role := range strings.Split(s.MFARequiredRoles, ",") {
-			if strings.TrimSpace(role) == u.Role {
+			// Sin importar mayúsculas: Validate acepta "Admin" y aquí debe
+			// exigirse igual; comparar exacto dejaba el MFA apagado en
+			// silencio por un error de tecleo en la configuración.
+			if strings.EqualFold(strings.TrimSpace(role), u.Role) {
 				return nil, nil, nil, fmt.Errorf("%w: tu rol exige MFA; pide al administrador que lo active contigo antes de encender MFA_REQUIRED_ROLES", shared.ErrUnauthorized)
 			}
 		}

@@ -18,6 +18,7 @@ import (
 	"expense-reconciler-go/internal/domain/audit"
 	domauth "expense-reconciler-go/internal/domain/auth"
 	rec "expense-reconciler-go/internal/domain/reconciliation"
+	"expense-reconciler-go/internal/domain/shared"
 	"expense-reconciler-go/internal/domain/tenant"
 	"expense-reconciler-go/internal/infrastructure/ai"
 	"expense-reconciler-go/internal/infrastructure/http/handlers"
@@ -90,12 +91,15 @@ type combinedUserRepo struct {
 }
 
 func (a *App) auditLog(ctx context.Context, tenantID, actorID, actorName, action, summary string) {
+	// Frontera central de auditoría: ningún resumen con CRLF/controles
+	// ni sin tope (nombre de archivo, motivo o emisor importado) forja
+	// líneas ni infla la cadena de auditoría.
 	err := a.audit.Create(ctx, &audit.Log{
 		ID: security.NewID(), TenantID: tenantID, ActorID: actorID,
-		ActorName: actorName, Action: action, Summary: summary, IPAddress: middleware.IPFrom(ctx),
+		ActorName: shared.CleanText(actorName, 120), Action: shared.CleanText(action, 80), Summary: shared.CleanText(summary, 2000), IPAddress: middleware.IPFrom(ctx),
 	})
 	if err != nil {
-		log.Printf("auditoría: %v", err)
+		log.Printf("auditoría: %s", shared.SanitizeForLog(err.Error()))
 	}
 }
 
@@ -336,13 +340,15 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	mux.Handle("GET /api/batches/{id}/custody-report", protect(all, docH.CustodyReport))
 	mux.Handle("GET /api/audit", protect(contador, matchH.AuditList))
 	mux.Handle("GET /api/security-events", protect(contador, secH.List))
-	mux.Handle("GET /api/export", protectExpensive(contador, 30, 0, matchH.ExportFile))
+	mux.Handle("GET /api/export", protectExpensive(contador, 30, 1, matchH.ExportFile))
 	// Piloto real: salida completa ZIP + diagnóstico sin secretos +
 	// checklist. Solo admin/contador (contador exporta); demás roles 403
 	// auditado. Paquete caro: límite bajo y una descarga a la vez.
 	mux.Handle("GET /api/pilot/package", protectExpensive(contador, 6, 1, pilotH.Package))
-	mux.Handle("GET /api/pilot/diagnostics", protect(contador, pilotH.Diagnostics))
-	mux.Handle("GET /api/pilot/checklist", protect(contador, pilotH.Checklist))
+	// Diagnóstico y checklist cargan la empresa completa (load): mismo
+	// trato de ruta cara que el paquete, no el límite general de lectura.
+	mux.Handle("GET /api/pilot/diagnostics", protectExpensive(contador, 10, 1, pilotH.Diagnostics))
+	mux.Handle("GET /api/pilot/checklist", protectExpensive(contador, 10, 1, pilotH.Checklist))
 
 	mux.Handle("GET /api/accounting-periods", protect(all, periodH.List))
 	mux.Handle("POST /api/accounting-periods", protect(contador, periodH.Open))

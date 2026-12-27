@@ -28,7 +28,16 @@ func mapErr(err error) error {
 		if strings.Contains(pgErr.Message, "PERIODO_CERRADO") {
 			return shared.Conflict("ese periodo de conciliación está cerrado; registra el ajuste extemporáneo en el periodo abierto o reabre el periodo con motivo y autorización del contador")
 		}
+		if strings.Contains(pgErr.Message, "LOTE_CERRADO") {
+			return shared.Conflict("ese lote está cerrado; reábrelo con un motivo o usa un lote complementario")
+		}
 		return shared.Validation("un dato no cumple las reglas del sistema; revisa la captura")
+	}
+	// Candados de carrera (fondos/cierre/lote): timeout, deadlock o
+	// serialización abortan sin guardar nada; se reintenta, nunca se
+	// aprueba ni cierra a la mitad. Sin filtrar SQL al usuario.
+	if errors.As(err, &pgErr) && (pgErr.Code == "55P03" || pgErr.Code == "40P01" || pgErr.Code == "40001") {
+		return shared.Conflict("hay otra operación en curso sobre esos fondos, lote o periodo; espera un momento e intenta de nuevo, no se guardó ningún cambio a la mitad")
 	}
 	return err
 }

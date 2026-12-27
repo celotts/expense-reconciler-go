@@ -120,6 +120,9 @@ func TestIntegration(t *testing.T) {
 	cfg := configs.Config{
 		Port: "0", DatabaseURL: dbURL, JWTSecret: "test-secret-0123456789",
 		FileStorageDir: t.TempDir(), AccessTTL: time.Hour, RefreshTTL: 24 * time.Hour,
+		// La integración registra empresas A/B por la ruta pública: en
+		// producción va cerrada, aquí se abre explícito solo para la prueba.
+		AppEnv: "test", AllowPublicRegister: true,
 	}
 	app := httpx.NewApp(cfg, pool)
 	if err := app.Migrate(ctx); err != nil {
@@ -285,15 +288,19 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("upload cfdi %d %v", code, up)
 	}
 	cfdiDoc := docs[0].(map[string]any)
-	if str(cfdiDoc, "status") != "validado" || num(cfdiDoc, "total_cents") != 116000 || str(cfdiDoc, "uuid") == "" {
-		t.Fatalf("cfdi parse %v", cfdiDoc)
+	// El fixture NO trae Sello/Certificado/NoCertificado ni sellos del
+	// timbre: debe quedar en revisión, nunca validado (no se debilita la
+	// verificación del sello para que pase el fixture).
+	if str(cfdiDoc, "status") != "requiere_revision" || num(cfdiDoc, "total_cents") != 116000 || str(cfdiDoc, "uuid") == "" {
+		t.Fatalf("cfdi sin sello debe requerir revisión: %v", cfdiDoc)
 	}
 	// Duplicado por hash: 207 con resumen por archivo (duplicado, no error genérico)
 	if code, dupUp, _ := c.upload("/api/documents/upload", operador, batchID, "files", "factura.xml", []byte(cfdiXML)); code != 207 || len(dupUp["errors"].([]any)) != 1 {
 		t.Fatalf("duplicado hash debe ser 207 con 1 error en resumen, fue %d %v", code, dupUp)
 	}
-	// Fase 1: CFDI deducible, IVA acreditable, estado desconocido sin SAT
-	if cfdiDoc["deductible"] != true || num(cfdiDoc, "creditable_iva_cents") != 16000 || str(cfdiDoc, "cfdi_status") != "desconocido" {
+	// Fase 1: CFDI sin sello y sin verificar ante el SAT: no deducible,
+	// IVA no acreditable, estado sin_verificar.
+	if cfdiDoc["deductible"] != false || num(cfdiDoc, "creditable_iva_cents") != 0 || str(cfdiDoc, "cfdi_status") != "sin_verificar" {
 		t.Fatalf("fase1 cfdi %v", cfdiDoc)
 	}
 	// Fase 1: gasto arriba del límite queda pendiente; solo el administrador lo aprueba
@@ -385,7 +392,9 @@ func TestIntegration(t *testing.T) {
 		t.Fatalf("sugerencias %d %s", code, raw)
 	}
 	code, auto, _ := c.do("POST", "/api/matches/auto", contador, map[string]any{"batch_id": batchID, "tolerance_cents": 0, "tolerance_days": 7})
-	if code != 200 || num(auto, "matched") != 2 {
+	// Solo concilia el ticket corregido ($116): el CFDI sin sello sigue en
+	// revisión y no se concilia hasta corregirlo/verificarlo.
+	if code != 200 || num(auto, "matched") != 1 {
 		t.Fatalf("auto %d %v", code, auto)
 	}
 	// operador no concilia

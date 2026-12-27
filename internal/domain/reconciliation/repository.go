@@ -35,6 +35,18 @@ type FundingBalance struct {
 	PorReembolsarCents  int64  `json:"por_reembolsar_cents"`
 }
 
+// PeriodCloseRecount se ejecuta DENTRO de la transacción de cierre, con la
+// fila del periodo bloqueada: recibe stats/fuentes/saldos previos
+// recalculados en esa misma tx y devuelve los saldos a guardar. Si
+// devuelve error (bloqueos nuevos, advertencias sin motivo), el cierre se
+// aborta y no se guarda nada: nunca cierra con la foto vieja de pantalla.
+type PeriodCloseRecount func(stats *PeriodStats, sources []PeriodBalance, prevBalances []PeriodBalance) ([]PeriodBalance, error)
+
+// BatchCloseRecount se ejecuta DENTRO de la transacción de cierre del
+// lote, con periodo (FOR SHARE) y lote (FOR UPDATE) bloqueados: recibe el
+// lote y los conteos recalculados en esa tx. Error = no cierra.
+type BatchCloseRecount func(batch *Batch, pendingDocs, pendingTxns, reviewDocs, approvalPending, extempPending int) error
+
 type Repository interface {
 	CreateFunding(ctx context.Context, f *FundingSource) error
 	ListFunding(ctx context.Context, tenantID string) ([]FundingSource, error)

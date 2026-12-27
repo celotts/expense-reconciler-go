@@ -309,7 +309,7 @@ func (h DocumentHandler) Update(w http.ResponseWriter, r *http.Request) {
 	d := docFrom(req)
 	d.ID = id
 	diff := materialDiff(existing, d)
-	reason := strings.TrimSpace(req.Reason)
+	reason := shared.CleanText(req.Reason, 500)
 	if len(diff) > 0 && reason == "" {
 		WriteError(w, shared.Validation("escribe el motivo de la corrección: cambiaste datos del comprobante ("+strings.Join(diffLabels(diff), ", ")+") y la aprobación se reabrirá para que el administrador la revise de nuevo"))
 		return
@@ -333,10 +333,22 @@ func (h DocumentHandler) Update(w http.ResponseWriter, r *http.Request) {
 		updated.ApprovalReason = fmt.Sprintf("Edición material de %s: la aprobación se reabrió y espera decisión del administrador. Motivo: %s", actorName(actor), reason)
 		needsSave = true
 	}
+	fotoConfirmed := false
 	if reason != "" && updated.Status == "requiere_revision" && isFotoReviewReason(updated.ReviewReason) {
-		updated.Status = "validado"
-		updated.ReviewReason = ""
-		needsSave = true
+		// Confirmar la foto contra el original es la decisión humana que
+		// la lectura automática (incluso con prompt impreso en el ticket)
+		// no puede darse a sí misma: quien subió/capturó no se confirma.
+		// Sin autor conocido tampoco se confirma (fail-closed); queda en
+		// revisión para el administrador por la bandeja de aprobaciones.
+		if actor.ID != "" && existing.CreatedBy != "" && actor.ID != existing.CreatedBy {
+			updated.Status = "validado"
+			updated.ReviewReason = ""
+			needsSave = true
+			fotoConfirmed = true
+		}
+		// Si es quien capturó (o no se conoce el autor), la corrección se
+		// guarda pero la foto NO se confirma: sigue en requiere_revision
+		// hasta que otra persona la confirme o el administrador apruebe.
 	}
 	if needsSave {
 		var err error
@@ -357,6 +369,16 @@ func (h DocumentHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(diff) > 0 {
 		h.auditEdit(r, actor, existing, diff, reason)
+	}
+	if fotoConfirmed {
+		audit := h.Audit
+		if audit == nil {
+			audit = h.Service.Audit
+		}
+		if audit != nil {
+			audit(r.Context(), middleware.TenantID(r.Context()), actor.ID, actor.Name, "foto_confirmada",
+				fmt.Sprintf("%s confirmó contra el original la foto del comprobante %s (%s), capturada por otra persona. Motivo: %s", actorName(actor), existing.ID, labelForAudit(existing), shared.CleanText(reason, 500)))
+		}
 	}
 	WriteJSON(w, http.StatusOK, enrichDocument(r.Context(), h.Service.Repo, middleware.TenantID(r.Context()), updated))
 }

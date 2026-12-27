@@ -126,13 +126,22 @@ func (s PeriodService) balancesFor(ctx context.Context, a Actor, p *rec.Accounti
 		return nil, err
 	}
 	py, pm := rec.PrevPeriod(p.PeriodYear, p.PeriodMonth)
-	var prevOpening map[string]rec.PeriodBalance
+	var prevBalances []rec.PeriodBalance
 	if prev, err := s.Repo.GetAccountingPeriodByYearMonth(ctx, a.TenantID, py, pm); err == nil && prev != nil {
-		if prevBalances, err := s.Repo.ListPeriodBalances(ctx, a.TenantID, prev.ID); err == nil {
-			prevOpening = map[string]rec.PeriodBalance{}
-			for _, b := range rec.OpeningFromPrevious(prevBalances, p.PeriodYear, p.PeriodMonth) {
-				prevOpening[b.AccountKey+"|"+b.FundingSourceID+"|"+b.Currency] = b
-			}
+		prevBalances, _ = s.Repo.ListPeriodBalances(ctx, a.TenantID, prev.ID)
+	}
+	return balancesFrom(sources, prevBalances, stats, p.PeriodYear, p.PeriodMonth), nil
+}
+
+// balancesFrom arma los saldos desde datos ya leídos: la misma función
+// sirve para la pantalla (Report) y para el recuento dentro de la tx de
+// cierre, sin una segunda copia de la regla que se desincronice.
+func balancesFrom(sources, prevBalances []rec.PeriodBalance, stats *rec.PeriodStats, year, month int) []rec.PeriodBalance {
+	var prevOpening map[string]rec.PeriodBalance
+	if len(prevBalances) > 0 {
+		prevOpening = map[string]rec.PeriodBalance{}
+		for _, b := range rec.OpeningFromPrevious(prevBalances, year, month) {
+			prevOpening[b.AccountKey+"|"+b.FundingSourceID+"|"+b.Currency] = b
 		}
 	}
 	out := []rec.PeriodBalance{}
@@ -190,7 +199,7 @@ func (s PeriodService) balancesFor(ctx context.Context, a Actor, p *rec.Accounti
 			out = append(out, prev)
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (s PeriodService) Report(ctx context.Context, a Actor, id string) (*rec.PeriodCloseReport, error) {
@@ -253,7 +262,16 @@ func (s PeriodService) Review(ctx context.Context, a Actor, id string) (*rec.Per
 	if p.Status == rec.PeriodClosed {
 		return nil, shared.Conflict("ese periodo ya está cerrado")
 	}
-	if err := s.Repo.UpdateAccountingPeriodStatus(ctx, a.TenantID, id, rec.PeriodInReview, "", a.ID); err != nil {
+	// Condicional en el repo real: si el cierre confirmó en medio, no
+	// resucita a en_revision; conflicto en español.
+	type periodReviewer interface {
+		ReviewAccountingPeriod(ctx context.Context, tenantID, id, actorID string) error
+	}
+	if repo, ok := s.Repo.(periodReviewer); ok {
+		if err := repo.ReviewAccountingPeriod(ctx, a.TenantID, id, a.ID); err != nil {
+			return nil, err
+		}
+	} else if err := s.Repo.UpdateAccountingPeriodStatus(ctx, a.TenantID, id, rec.PeriodInReview, "", a.ID); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, a, "periodo_en_revision", fmt.Sprintf("%s puso el periodo %s en revisión de cierre.", a.Name, p.Label))
@@ -291,10 +309,42 @@ func (s PeriodService) Close(ctx context.Context, a Actor, id, reason string, ov
 	}
 	ny, nm := rec.NextPeriod(p.PeriodYear, p.PeriodMonth)
 	next := &rec.AccountingPeriod{ID: security.NewID(), TenantID: a.TenantID, PeriodYear: ny, PeriodMonth: nm, Status: rec.PeriodOpen, OpenedBy: a.ID}
-	nextOpening := rec.OpeningFromPrevious(rep.Balances, ny, nm)
-	opened, err := s.Repo.CloseAccountingPeriodTx(ctx, a.TenantID, id, a.ID, strings.TrimSpace(reason), rep.Balances, next, nextOpening)
-	if err != nil {
-		return nil, err
+	// Cierre fail-closed con el repo real: el Report de arriba solo da
+	// el error temprano para pantalla. El que manda es el recuento
+	// dentro de la tx (periodo bloqueado): bloqueos/advertencias se
+	// re-evalúan con la foto de la tx y se guardan esos saldos, no los
+	// precalculados. Los fakes sin el método caen al cierre anterior.
+	type periodCloserTx interface {
+		CloseAccountingPeriodRecountTx(ctx context.Context, tenantID, periodID, actorID, reason string, next *rec.AccountingPeriod, recount rec.PeriodCloseRecount) (*rec.AccountingPeriod, *rec.PeriodStats, []rec.PeriodBalance, error)
+	}
+	var opened *rec.AccountingPeriod
+	if repo, ok := s.Repo.(periodCloserTx); ok {
+		var recountWarnings []string
+		var recountStats *rec.PeriodStats
+		var err error
+		opened, recountStats, _, err = repo.CloseAccountingPeriodRecountTx(ctx, a.TenantID, id, a.ID, strings.TrimSpace(reason), next,
+			func(stats *rec.PeriodStats, sources, prevBalances []rec.PeriodBalance) ([]rec.PeriodBalance, error) {
+				_, blockers, warnings := rec.EvaluatePeriodClose(*stats)
+				if len(blockers) > 0 {
+					return nil, shared.Validation("El periodo no se puede cerrar todavía: " + strings.Join(blockers, " "))
+				}
+				if len(warnings) > 0 && (!override || strings.TrimSpace(reason) == "") {
+					return nil, shared.Validation("El periodo tiene advertencias (" + strings.Join(warnings, " ") + ") Para cerrar así, el contador confirma y escribe el motivo; las partidas en tránsito se arrastran explicadas.")
+				}
+				recountWarnings, recountStats = warnings, stats
+				return balancesFrom(sources, prevBalances, stats, p.PeriodYear, p.PeriodMonth), nil
+			})
+		if err != nil {
+			return nil, err
+		}
+		rep.Stats, rep.Warnings = *recountStats, recountWarnings
+	} else {
+		nextOpening := rec.OpeningFromPrevious(rep.Balances, ny, nm)
+		var err error
+		opened, err = s.Repo.CloseAccountingPeriodTx(ctx, a.TenantID, id, a.ID, strings.TrimSpace(reason), rep.Balances, next, nextOpening)
+		if err != nil {
+			return nil, err
+		}
 	}
 	summary := fmt.Sprintf("%s cerró el periodo %s y abrió %s con saldos arrastrados. Gasto normal %s, ajustes extemporáneos aprobados %s.",
 		a.Name, p.Label, rec.PeriodLabel(ny, nm), shared.Cents(rep.Stats.NormalDocsCents), shared.Cents(rep.Stats.ExtemporaneousCents))
@@ -337,7 +387,17 @@ func (s PeriodService) Reopen(ctx context.Context, a Actor, id, reason string) (
 	if next, err := s.Repo.GetAccountingPeriodByYearMonth(ctx, a.TenantID, ny, nm); err == nil && next != nil && next.Status == rec.PeriodClosed {
 		return nil, shared.Conflict(fmt.Sprintf("no se reabre %s porque %s ya está cerrado; reabre primero el siguiente, en orden inverso, o registra el ajuste en el periodo abierto", p.Label, next.Label))
 	}
-	if err := s.Repo.UpdateAccountingPeriodStatus(ctx, a.TenantID, id, rec.PeriodInReview, strings.TrimSpace(reason), a.ID); err != nil {
+	// Reapertura en tx con el repo real: sigue cerrado + siguiente no
+	// cerrado, revisado con ambas filas bloqueadas. La revisión de
+	// arriba solo da el error temprano.
+	type periodReopenerTx interface {
+		ReopenAccountingPeriodTx(ctx context.Context, tenantID, periodID, actorID, reason string) error
+	}
+	if repo, ok := s.Repo.(periodReopenerTx); ok {
+		if err := repo.ReopenAccountingPeriodTx(ctx, a.TenantID, id, a.ID, strings.TrimSpace(reason)); err != nil {
+			return nil, err
+		}
+	} else if err := s.Repo.UpdateAccountingPeriodStatus(ctx, a.TenantID, id, rec.PeriodInReview, strings.TrimSpace(reason), a.ID); err != nil {
 		return nil, err
 	}
 	s.audit(ctx, a, "periodo_reabierto", fmt.Sprintf("%s reabrió excepcionalmente el periodo %s. Motivo: %s. Al recerrar, los saldos del siguiente se recalculan.", a.Name, p.Label, strings.TrimSpace(reason)))

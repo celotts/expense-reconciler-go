@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"fmt"
 	"encoding/json"
 	"io"
 	"log"
@@ -10,6 +11,8 @@ import (
 	"runtime/debug"
 	"strings"
 	"time"
+
+	"expense-reconciler-go/internal/domain/shared"
 )
 
 const (
@@ -165,6 +168,8 @@ func SameOriginGuard(next http.Handler, trustProxy bool) http.Handler {
 				expected = fh
 			}
 		}
+		// Todos los que vengan deben ser del mismo host: un Origin bueno
+		// no tapa un Referer ajeno.
 		for _, raw := range []string{r.Header.Get("Origin"), r.Header.Get("Referer")} {
 			if raw == "" {
 				continue
@@ -174,7 +179,6 @@ func SameOriginGuard(next http.Handler, trustProxy bool) http.Handler {
 				writeJSONError(w, http.StatusForbidden, "la petición viene de otro sitio y fue rechazada; recarga la página e intenta de nuevo")
 				return
 			}
-			break
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -208,7 +212,7 @@ func Recovery(next http.Handler) http.Handler {
 		tw := &trackingWriter{ResponseWriter: w}
 		defer func() {
 			if rec := recover(); rec != nil {
-				log.Printf("panic recuperado en %s %s: %v\n%s", r.Method, r.URL.Path, rec, debug.Stack())
+				log.Printf("panic recuperado en %s %s: %s\n%s", shared.SanitizeForLog(r.Method), shared.SanitizeForLog(r.URL.Path), shared.SanitizeForLog(fmt.Sprint(rec)), debug.Stack())
 				if !tw.wrote {
 					tw.Header().Set("Content-Type", "application/json; charset=utf-8")
 					tw.ResponseWriter.WriteHeader(http.StatusInternalServerError)
