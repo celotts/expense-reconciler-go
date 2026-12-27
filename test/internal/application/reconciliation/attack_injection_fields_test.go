@@ -41,10 +41,10 @@ func TestAttackInjectionCFDIxxeYAnidamiento(t *testing.T) {
 // acotan al validar; la fórmula CSV tras ancho cero se neutraliza.
 func TestAttackInjectionCamposManualesYFormulaCSV(t *testing.T) {
 	d := &rec.Document{
-		IssuerName: "Café\r\nforjado " + strings.Repeat("e", 5000),
-		Folio:      strings.Repeat("f", 5000),
+		IssuerName:  "Café\r\nforjado " + strings.Repeat("e", 5000),
+		Folio:       strings.Repeat("f", 5000),
 		Description: strings.Repeat("d", 5000),
-		Currency:   "MXN",
+		Currency:    "MXN",
 	}
 	if err := apprec.ValidateDocumentFields(d); err != nil {
 		t.Fatal(err)

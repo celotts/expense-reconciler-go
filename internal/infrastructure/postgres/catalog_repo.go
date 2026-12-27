@@ -15,7 +15,7 @@ import (
 // tenant del JWT; otra empresa se ve como no encontrada.
 
 func (r ReconciliationRepo) ListCatalogItems(ctx context.Context, tenantID, kind string, onlyActive bool) ([]rec.CatalogItem, error) {
-	q := `SELECT id,tenant_id,kind,code,name,rfc,active,created_at,updated_at
+	q := `SELECT id,tenant_id,kind,code,name,rfc,default_account_code,default_category,default_cost_center,active,created_at,updated_at
 		FROM catalog_items WHERE tenant_id=$1`
 	args := []any{tenantID}
 	if kind != "" {
@@ -34,7 +34,7 @@ func (r ReconciliationRepo) ListCatalogItems(ctx context.Context, tenantID, kind
 	out := []rec.CatalogItem{}
 	for rows.Next() {
 		var it rec.CatalogItem
-		if err := rows.Scan(&it.ID, &it.TenantID, &it.Kind, &it.Code, &it.Name, &it.RFC, &it.Active, &it.CreatedAt, &it.UpdatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &it.TenantID, &it.Kind, &it.Code, &it.Name, &it.RFC, &it.DefaultAccountCode, &it.DefaultCategory, &it.DefaultCostCenter, &it.Active, &it.CreatedAt, &it.UpdatedAt); err != nil {
 			return nil, mapErr(err)
 		}
 		out = append(out, it)
@@ -62,11 +62,15 @@ func (r ReconciliationRepo) UpsertCatalogItems(ctx context.Context, tenantID, ac
 			tenantID, it.Kind, it.Code).Scan(&exists); err != nil {
 			return 0, 0, mapErr(err)
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO catalog_items(id,tenant_id,kind,code,name,rfc,active,created_by)
-			VALUES($1,$2,$3,$4,$5,$6,true,$7)
+		if _, err := tx.Exec(ctx, `INSERT INTO catalog_items(id,tenant_id,kind,code,name,rfc,default_account_code,default_category,default_cost_center,active,created_by)
+			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,true,$10)
 			ON CONFLICT (tenant_id, kind, lower(code))
-			DO UPDATE SET name=EXCLUDED.name, rfc=EXCLUDED.rfc, active=true, updated_at=now()`,
-			it.ID, tenantID, it.Kind, it.Code, it.Name, it.RFC, actor); err != nil {
+			DO UPDATE SET name=EXCLUDED.name, rfc=EXCLUDED.rfc,
+				default_account_code=CASE WHEN EXCLUDED.default_account_code<>'' THEN EXCLUDED.default_account_code ELSE catalog_items.default_account_code END,
+				default_category=CASE WHEN EXCLUDED.default_category<>'' THEN EXCLUDED.default_category ELSE catalog_items.default_category END,
+				default_cost_center=CASE WHEN EXCLUDED.default_cost_center<>'' THEN EXCLUDED.default_cost_center ELSE catalog_items.default_cost_center END,
+				active=true, updated_at=now()`,
+			it.ID, tenantID, it.Kind, it.Code, it.Name, it.RFC, it.DefaultAccountCode, it.DefaultCategory, it.DefaultCostCenter, actor); err != nil {
 			return 0, 0, mapErr(err)
 		}
 		if exists {
@@ -83,9 +87,9 @@ func (r ReconciliationRepo) UpsertCatalogItems(ctx context.Context, tenantID, ac
 
 func (r ReconciliationRepo) UpdateCatalogItem(ctx context.Context, tenantID string, item *rec.CatalogItem) error {
 	ct, err := r.Pool.Exec(ctx, `UPDATE catalog_items
-		SET code=$3, name=$4, rfc=$5, active=$6, updated_at=now()
-		WHERE tenant_id=$1 AND id=$2 AND kind=$7`,
-		tenantID, item.ID, item.Code, item.Name, item.RFC, item.Active, item.Kind)
+		SET code=$3, name=$4, rfc=$5, default_account_code=$6, default_category=$7, default_cost_center=$8, active=$9, updated_at=now()
+		WHERE tenant_id=$1 AND id=$2 AND kind=$10`,
+		tenantID, item.ID, item.Code, item.Name, item.RFC, item.DefaultAccountCode, item.DefaultCategory, item.DefaultCostCenter, item.Active, item.Kind)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -93,6 +97,27 @@ func (r ReconciliationRepo) UpdateCatalogItem(ctx context.Context, tenantID stri
 		return shared.ErrNotFound
 	}
 	return nil
+}
+
+// FindProviderDefaults devuelve la cuenta, categoría y centro de costo por
+// defecto configurados para un proveedor activo (por RFC) de la empresa.
+func (r ReconciliationRepo) FindProviderDefaults(ctx context.Context, tenantID, rfc string) (string, string, string, error) {
+	rfc = rec.NormalizeRFC(rfc)
+	if rfc == "" {
+		return "", "", "", nil
+	}
+	var acc, cat, cc string
+	err := r.Pool.QueryRow(ctx, `SELECT default_account_code, default_category, default_cost_center
+		FROM catalog_items
+		WHERE tenant_id=$1 AND kind='proveedor' AND active AND lower(code)=lower($2)
+		LIMIT 1`, tenantID, rfc).Scan(&acc, &cat, &cc)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", "", nil
+	}
+	if err != nil {
+		return "", "", "", mapErr(err)
+	}
+	return acc, cat, cc, nil
 }
 
 // ReplaceEFOSList reemplaza la lista completa en una transacción: nunca

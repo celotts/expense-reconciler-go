@@ -35,7 +35,7 @@ func TestAttackInjectionFotoNoSeConfirmaElCapturista(t *testing.T) {
 		SubtotalCents: 10000, TaxCents: 1600, IVACents: 1600, TotalCents: 11600, Currency: "MXN",
 		CFDIStatus: "no_aplica", ApprovalStatus: "aprobado",
 		ApprovalReason: "Aprobado por política: dentro del límite de la empresa.",
-		Origin: "foto", ExtractionStatus: "completada", CreatedBy: "digi1", ResponsibleName: "Digi",
+		Origin:         "foto", ExtractionStatus: "completada", CreatedBy: "digi1", ResponsibleName: "Digi",
 		ReviewReason: "Foto de ticket: la lectura automática nunca auto-aprueba. Confirma los datos contra el original.",
 	}
 	h := findingsHandler(repo)

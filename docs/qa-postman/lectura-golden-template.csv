@@ -1,0 +1,5 @@
+tipo,archivo,modelo,campo,valor_esperado,valor_extraido,correcto(0/1),requiere_revision(0/1),notas
+ticket_foto,ejemplo-ticket.jpg,qwen3.5:4b,total,116.00,,,"", 
+ticket_foto,ejemplo-ticket.jpg,qwen3.5:4b,issued_at,2026-12-10,,,"", 
+factura_pdf_texto,ejemplo-factura.pdf,off,total,1160.00,,,"", 
+cfdi_xml,ejemplo.xml,n/a,uuid,12345678-1234-1234-1234-1234567890AB,,,"", 

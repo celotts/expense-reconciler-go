@@ -41,15 +41,18 @@ func CatalogKindLabel(kind string) string {
 }
 
 type CatalogItem struct {
-	ID        string    `json:"id"`
-	TenantID  string    `json:"tenant_id"`
-	Kind      string    `json:"kind"`
-	Code      string    `json:"code"`
-	Name      string    `json:"name"`
-	RFC       string    `json:"rfc,omitempty"`
-	Active    bool      `json:"active"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID                 string    `json:"id"`
+	TenantID           string    `json:"tenant_id"`
+	Kind               string    `json:"kind"`
+	Code               string    `json:"code"`
+	Name               string    `json:"name"`
+	RFC                string    `json:"rfc,omitempty"`
+	DefaultAccountCode string    `json:"default_account_code,omitempty"`
+	DefaultCategory    string    `json:"default_category,omitempty"`
+	DefaultCostCenter  string    `json:"default_cost_center,omitempty"`
+	Active             bool      `json:"active"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 var catalogCodeRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._\-]{0,29}$`)
@@ -62,6 +65,9 @@ func ValidateCatalogItem(it *CatalogItem) string {
 	it.Code = strings.TrimSpace(it.Code)
 	it.Name = strings.TrimSpace(it.Name)
 	it.RFC = NormalizeRFC(it.RFC)
+	it.DefaultAccountCode = strings.TrimSpace(it.DefaultAccountCode)
+	it.DefaultCategory = strings.TrimSpace(it.DefaultCategory)
+	it.DefaultCostCenter = strings.TrimSpace(it.DefaultCostCenter)
 	if !ValidCatalogKind(it.Kind) {
 		return "el tipo de catálogo debe ser cuenta_contable, categoria, centro_costo o proveedor"
 	}

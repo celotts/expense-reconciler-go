@@ -162,7 +162,7 @@ func TestExtractPDFTextoSinOllama(t *testing.T) {
 	}
 }
 
-func ollamaStub(t *testing.T, responses []string, calls *atomic.Int32) *httptest.Server {
+func ollamaStubSeq(t *testing.T, responses []string, calls *atomic.Int32) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -202,7 +202,7 @@ func TestExtractPDFEscaneadoVaAOllamaConReintento(t *testing.T) {
 	}
 	var calls atomic.Int32
 	// Primer intento sin total; segundo con montos como número JSON.
-	srv := ollamaStub(t, []string{
+	srv := ollamaStubSeq(t, []string{
 		`{"issuer_rfc":"STI180101AA1","issuer_name":"SERVICIOS TI","folio":"77","issued_at":"2026-12-01","subtotal":"","tax":"","discount":"","total":"","currency":"MXN","description":""}`,
 		`{"issuer_rfc":"STI180101AA1","issuer_name":"SERVICIOS TI","folio":"77","issued_at":"2026-12-01","subtotal":1000.00,"tax":160.00,"discount":0,"total":1160.00,"currency":"MXN","description":"Soporte"}`,
 	}, &calls)
@@ -225,7 +225,7 @@ func TestExtractPDFEscaneadoSinTotalMotivoPreciso(t *testing.T) {
 		t.Skip("sin pdftoppm")
 	}
 	var calls atomic.Int32
-	srv := ollamaStub(t, []string{
+	srv := ollamaStubSeq(t, []string{
 		`{"issuer_rfc":"RLE150620QW3","issuer_name":"RESTAURANTE","folio":"9","issued_at":"2026-12-05","total":""}`,
 	}, &calls)
 	defer srv.Close()
@@ -246,7 +246,7 @@ func TestExtractIAnoAjustaMasDeUnCentavo(t *testing.T) {
 	var calls atomic.Int32
 	// Subtotal+IVA = 1160 pero TOTAL impreso leído 1200: diferencia $40.
 	// No se ajusta el IVA ni el subtotal; queda crudo en revisión.
-	srv := ollamaStub(t, []string{
+	srv := ollamaStubSeq(t, []string{
 		`{"issuer_rfc":"STI180101AA1","issuer_name":"TIENDA","folio":"1","issued_at":"2026-12-01","subtotal":"1000.00","tax":"160.00","discount":"0","total":"1200.00","currency":"MXN","description":""}`,
 	}, &calls)
 	defer srv.Close()

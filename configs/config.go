@@ -31,14 +31,15 @@ type Config struct {
 	// operador configura EFOS_69B_SOURCE_URL con la fuente oficial que
 	// él verificó y el admin la refresca desde pantalla. Sin lista
 	// vigente ningún emisor se marca limpio (fail-closed).
-	EFOSSourceURL     string
-	EFOSRequired      bool
-	EFOSMaxAgeDays    int
-	MFARequiredRoles  string
-	TLSCertFile       string
-	TLSKeyFile        string
-	ForceHTTPS        bool
-	BackupExternalDir string
+	EFOSSourceURL      string
+	EFOSRequired       bool
+	EFOSMaxAgeDays     int
+	InboundEmailSecret string
+	MFARequiredRoles   string
+	TLSCertFile        string
+	TLSKeyFile         string
+	ForceHTTPS         bool
+	BackupExternalDir  string
 	// TrustProxy: solo encender detrás de un proxy inverso propio que
 	// sobrescriba X-Forwarded-Proto y X-Forwarded-For. Si no, cualquiera
 	// puede falsificarlos (HTTPS, IP de rate-limit/auditoría).
@@ -53,26 +54,27 @@ type Config struct {
 
 func Load() Config {
 	c := Config{
-		Port:             env("PORT", "8083"),
-		DatabaseURL:      env("DATABASE_URL", "postgres://expense:expense@localhost:5436/expense?sslmode=disable"),
-		JWTSecret:        env("JWT_SECRET", "dev-secret-cambiar-en-produccion-0123456789"),
-		FileStorageDir:   env("FILE_STORAGE_DIR", "./data/files"),
-		SeedDemo:         strings.EqualFold(env("SEED_DEMO", "false"), "true"),
-		OllamaURL:        strings.TrimRight(env("OLLAMA_URL", "off"), "/"),
-		OllamaModel:      env("OLLAMA_MODEL", "qwen3.5:4b"),
-		AccessTTL:        time.Duration(envInt("ACCESS_TTL_MINUTES", 15, 60)) * time.Minute,
-		RefreshTTL:       time.Duration(envInt("REFRESH_TTL_DAYS", 30, 90)) * 24 * time.Hour,
-		IdleTimeout:      time.Duration(envInt("SESSION_IDLE_MINUTES", 15, 24*60)) * time.Minute,
-		AbsoluteTTL:      time.Duration(envInt("SESSION_ABSOLUTE_HOURS", 12, 7*24)) * time.Hour,
-		MaxFailedLogin:   envInt("LOGIN_MAX_FAILED", 5, 20),
-		Lockout:          time.Duration(envInt("LOGIN_LOCKOUT_MINUTES", 15, 24*60)) * time.Minute,
-		SATEnabled:       strings.EqualFold(env("SAT_VALIDATION_ENABLED", "false"), "true"),
-		SATURL:           env("SAT_VALIDATION_URL", "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"),
-		EFOSSourceURL:    env("EFOS_69B_SOURCE_URL", ""),
-		EFOSRequired:     strings.EqualFold(env("EFOS_69B_REQUIRED", "false"), "true"),
-		EFOSMaxAgeDays:   envInt("EFOS_69B_MAX_AGE_DAYS", 35, 365),
-		MFARequiredRoles: env("MFA_REQUIRED_ROLES", ""),
-		TLSCertFile:      env("TLS_CERT_FILE", ""), TLSKeyFile: env("TLS_KEY_FILE", ""),
+		Port:               env("PORT", "8083"),
+		DatabaseURL:        env("DATABASE_URL", "postgres://expense:expense@localhost:5436/expense?sslmode=disable"),
+		JWTSecret:          env("JWT_SECRET", "dev-secret-cambiar-en-produccion-0123456789"),
+		FileStorageDir:     env("FILE_STORAGE_DIR", "./data/files"),
+		SeedDemo:           strings.EqualFold(env("SEED_DEMO", "false"), "true"),
+		OllamaURL:          strings.TrimRight(env("OLLAMA_URL", "off"), "/"),
+		OllamaModel:        env("OLLAMA_MODEL", "qwen3.5:4b"),
+		AccessTTL:          time.Duration(envInt("ACCESS_TTL_MINUTES", 15, 60)) * time.Minute,
+		RefreshTTL:         time.Duration(envInt("REFRESH_TTL_DAYS", 30, 90)) * 24 * time.Hour,
+		IdleTimeout:        time.Duration(envInt("SESSION_IDLE_MINUTES", 15, 24*60)) * time.Minute,
+		AbsoluteTTL:        time.Duration(envInt("SESSION_ABSOLUTE_HOURS", 12, 7*24)) * time.Hour,
+		MaxFailedLogin:     envInt("LOGIN_MAX_FAILED", 5, 20),
+		Lockout:            time.Duration(envInt("LOGIN_LOCKOUT_MINUTES", 15, 24*60)) * time.Minute,
+		SATEnabled:         strings.EqualFold(env("SAT_VALIDATION_ENABLED", "false"), "true"),
+		SATURL:             env("SAT_VALIDATION_URL", "https://consultaqr.facturaelectronica.sat.gob.mx/ConsultaCFDIService.svc"),
+		EFOSSourceURL:      env("EFOS_69B_SOURCE_URL", ""),
+		EFOSRequired:       strings.EqualFold(env("EFOS_69B_REQUIRED", "false"), "true"),
+		EFOSMaxAgeDays:     envInt("EFOS_69B_MAX_AGE_DAYS", 35, 365),
+		InboundEmailSecret: env("INBOUND_EMAIL_SECRET", ""),
+		MFARequiredRoles:   env("MFA_REQUIRED_ROLES", ""),
+		TLSCertFile:        env("TLS_CERT_FILE", ""), TLSKeyFile: env("TLS_KEY_FILE", ""),
 		ForceHTTPS:          strings.EqualFold(env("FORCE_HTTPS", "false"), "true"),
 		BackupExternalDir:   env("BACKUP_EXTERNAL_DIR", ""),
 		TrustProxy:          strings.EqualFold(env("TRUST_PROXY", "false"), "true"),

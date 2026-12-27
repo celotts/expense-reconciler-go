@@ -91,9 +91,13 @@ func WriteError(w http.ResponseWriter, err error) {
 			msg = m
 		}
 	default:
-		log.Printf("error interno: %s", shared.SanitizeForLog(err.Error()))
+		log.Printf("error interno request_id=%s: %s", shared.SanitizeForLog(w.Header().Get("X-Request-Id")), shared.SanitizeForLog(err.Error()))
 	}
-	WriteJSON(w, status, map[string]string{"error": msg})
+	payload := map[string]string{"error": msg}
+	if rid := w.Header().Get("X-Request-Id"); rid != "" {
+		payload["request_id"] = rid
+	}
+	WriteJSON(w, status, payload)
 }
 
 // Decode lee un solo objeto JSON con límite de 1 MB y campos desconocidos

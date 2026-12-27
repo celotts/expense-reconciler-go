@@ -9,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	apprec "expense-reconciler-go/internal/application/reconciliation"
 	rec "expense-reconciler-go/internal/domain/reconciliation"
@@ -316,4 +318,58 @@ func (h TransactionHandler) UpdateStatus(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	WriteJSON(w, http.StatusOK, updated)
+}
+
+// MissingReceipts devuelve cargos bancarios sin comprobante con más de N días
+// de antigüedad (por defecto 3) para recordatorios en app o webhook.
+func (h TransactionHandler) MissingReceipts(w http.ResponseWriter, r *http.Request) {
+	days := 3
+	if raw := strings.TrimSpace(r.URL.Query().Get("days")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 && n <= 365 {
+			days = n
+		}
+	}
+	batchID := strings.TrimSpace(r.URL.Query().Get("batch_id"))
+	items, err := h.Service.Repo.ListTransactions(r.Context(), middleware.TenantID(r.Context()), batchID, "")
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -days)
+	type reminder struct {
+		ID          string `json:"id"`
+		BatchID     string `json:"batch_id"`
+		Description string `json:"description"`
+		AmountCents int64  `json:"amount_cents"`
+		OccurredAt  string `json:"occurred_at"`
+		DaysPending int    `json:"days_pending"`
+	}
+	out := []reminder{}
+	now := time.Now().UTC()
+	for _, tx := range items {
+		if tx.AmountCents >= 0 {
+			continue // solo cargos/egresos
+		}
+		if tx.Status == "conciliado" || tx.Status == "matched" || tx.Status == "ignorado" {
+			continue
+		}
+		txnTime, err := time.Parse("2006-01-02", tx.TxnDate)
+		if err != nil || txnTime.After(cutoff) {
+			continue
+		}
+		dp := int(now.Sub(txnTime).Hours() / 24)
+		out = append(out, reminder{
+			ID:          tx.ID,
+			BatchID:     tx.BatchID,
+			Description: tx.Description,
+			AmountCents: tx.AmountCents,
+			OccurredAt:  tx.TxnDate,
+			DaysPending: dp,
+		})
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"days_threshold": days,
+		"count":          len(out),
+		"items":          out,
+	})
 }

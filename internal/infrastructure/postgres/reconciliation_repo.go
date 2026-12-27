@@ -64,6 +64,7 @@ func (r ReconciliationRepo) ListFunding(ctx context.Context, tenantID string) ([
 func (r ReconciliationRepo) GetFunding(ctx context.Context, tenantID, id string) (*rec.FundingSource, error) {
 	return scanFunding(r.Pool.QueryRow(ctx, `SELECT `+fundingCols+` FROM funding_sources WHERE tenant_id=$1 AND id=$2`, tenantID, id))
 }
+
 // LockFundingSources serializa por fuente todo camino que consume
 // fondos (aprobar, capturar, subir, editar, releer, verificar SAT,
 // restaurar no-duplicado): candado advisory de transacción por
@@ -165,6 +166,7 @@ func (r ReconciliationRepo) ListBatches(ctx context.Context, tenantID string) ([
 func (r ReconciliationRepo) GetBatch(ctx context.Context, tenantID, id string) (*rec.Batch, error) {
 	return scanBatch(r.Pool.QueryRow(ctx, batchSelect+` WHERE b.tenant_id=$1 AND b.id=$2`, tenantID, id))
 }
+
 // UpdateBatchStatus es condicional sobre el estado anterior: cerrar
 // exige no-cerrado y reabrir exige cerrado, en el propio UPDATE. Doble
 // cierre o cierre-vs-reapertura simultáneos: gana uno y el otro recibe

@@ -43,6 +43,7 @@
    bloqueos: suma por comprobante ≤ total y suma por movimiento ≤ cargo.
    Comprobante/movimiento pasan a conciliado solo al completar; tablero,
    fuentes, lote y saldos suman lo asignado, no el total repetido.
+   **Estado:** soportado en código/migración y pruebas; **pendiente validación en vivo** en piloto (flujo completo).
 
 ## Migración
 

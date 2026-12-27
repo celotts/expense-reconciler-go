@@ -210,6 +210,9 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	loginLimit := middleware.NewRateLimiter(30, time.Minute)
 	failedLoginLimit := middleware.NewFailedLoginLimiter()
 	mux.Handle("GET /health", healthH)
+	inboundH := handlers.InboundHandler{Secret: a.Config.InboundEmailSecret, Service: a.ingest}
+	mux.Handle("POST /api/inbound/email", http.HandlerFunc(inboundH.ReceiveEmail))
+	mux.Handle("GET /api/reminders/missing-receipts", protect(captura, txnH.MissingReceipts))
 	// Config pública mínima para el login: solo dice si la demo está
 	// sembrada (SEED_DEMO=true). Sin esto el front prometía credenciales
 	// demo aunque el seed estuviera apagado y el acceso no existía.
@@ -414,7 +417,7 @@ func (a *App) routes(jwt security.JWTManager, store storage.LocalStorage, auditF
 	// rate-limit y auditoría ven la misma (proxy confiable o socket).
 	withClientIP := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := middleware.ResolveClientIP(r, a.Config.TrustProxy)
-		middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy).
+		middleware.RequestID(middleware.SecurityHeaders(detector.Handler(middleware.Recovery(middleware.MethodNotAllowedJSON(withIP))), a.Config.TrustProxy)).
 			ServeHTTP(w, r.WithContext(middleware.WithIP(r.Context(), ip)))
 	})
 	return withClientIP

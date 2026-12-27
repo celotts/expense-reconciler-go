@@ -11,7 +11,7 @@ import (
 	"expense-reconciler-go/internal/infrastructure/ai"
 )
 
-func ollamaStub(t *testing.T, content string) *httptest.Server {
+func ollamaStubOne(t *testing.T, content string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"message": map[string]string{"content": content}})
@@ -31,7 +31,7 @@ func TestAttackInjectionOllamaCamposMaliciosos(t *testing.T) {
 		"description": "=cmd|' /C calc'!A0 " + strings.Repeat("d", 5000),
 	}
 	raw, _ := json.Marshal(fields)
-	srv := ollamaStub(t, string(raw))
+	srv := ollamaStubOne(t, string(raw))
 	defer srv.Close()
 	ext := ai.OllamaExtractor{URL: srv.URL, Model: "modelo-prueba"}
 	got, err := ext.Extract(context.Background(), "ticket.jpg", "image/jpeg", []byte{0xff, 0xd8, 0xff, 0xd9})
@@ -55,7 +55,7 @@ func TestAttackInjectionOllamaCamposMaliciosos(t *testing.T) {
 // Un objeto en vez de monto ({"$gt":…}) no se guarda como texto: la
 // lectura se rechaza y el comprobante queda pendiente de captura.
 func TestAttackInjectionOllamaObjetoEnMonto(t *testing.T) {
-	srv := ollamaStub(t, `{"issuer_name":"Café","subtotal":{"$gt":""},"total":"116.00","currency":"MXN"}`)
+	srv := ollamaStubOne(t, `{"issuer_name":"Café","subtotal":{"$gt":""},"total":"116.00","currency":"MXN"}`)
 	defer srv.Close()
 	ext := ai.OllamaExtractor{URL: srv.URL, Model: "modelo-prueba"}
 	got, err := ext.Extract(context.Background(), "ticket.jpg", "image/jpeg", []byte{0xff, 0xd8, 0xff, 0xd9})

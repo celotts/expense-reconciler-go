@@ -577,11 +577,13 @@ func originAccount(d rec.Document, bankAccount string) (account, label string) {
 	}
 }
 
-// PolizaRows: type poliza-contpaqi|poliza-aspel. Solo comprobantes que
-// cuentan (nunca cancelado/duplicado/rechazado). Si falta cuenta o la
-// aritmética no cuadra, devuelve reporte de faltantes con los excluidos y
-// su motivo en vez de una póliza descuadrada. El manifiesto completo va
-// aparte (ExportManifest) para no romper el formato de importación.
+// PolizaRows: type poliza-contpaqi|poliza-aspel. Genera un borrador de
+// póliza para entrega a contabilidad (paquete limpio), NO póliza oficial
+// contable/ERP/DIOT ni presentación fiscal. Solo comprobantes que cuentan
+// (nunca cancelado/duplicado/rechazado). Si falta cuenta o la aritmética
+// no cuadra, devuelve reporte de faltantes con los excluidos y su motivo
+// en vez de una póliza descuadrada. El manifiesto completo va aparte
+// (ExportManifest) para no romper el formato de importación.
 func (s ExportService) PolizaRows(ctx context.Context, tenantID, batchID, typ, bankAccount, ivaAccount string) (string, [][]string, error) {
 	docs, complete, err := s.documentsForExport(ctx, tenantID, batchID)
 	if err != nil {

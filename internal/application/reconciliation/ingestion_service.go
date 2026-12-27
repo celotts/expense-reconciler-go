@@ -883,6 +883,7 @@ func (s IngestionService) CreateManual(ctx context.Context, a Actor, d *rec.Docu
 	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
+	s.applyProviderDefaults(ctx, d)
 	if err := s.finalize(ctx, d, false, ""); err != nil {
 		return nil, err
 	}
@@ -1401,6 +1402,7 @@ func (s IngestionService) uploadOne(ctx context.Context, a Actor, batchID, fundi
 		_ = s.Storage.Delete(ctx, path)
 		return nil, false, err
 	}
+	s.applyProviderDefaults(ctx, d)
 	if err := s.finalize(ctx, d, pending, pendingReason); err != nil {
 		release()
 		_ = s.Storage.Delete(ctx, path)
@@ -2903,6 +2905,7 @@ func (s IngestionService) VerifySAT(ctx context.Context, a Actor, id string) (*r
 	if err := s.ensureBatchOpen(ctx, a.TenantID, d.BatchID); err != nil {
 		return nil, err
 	}
+	s.applyProviderDefaults(ctx, d)
 	if err := s.finalize(ctx, d, pending, pendingReason); err != nil {
 		return nil, err
 	}
@@ -2914,4 +2917,36 @@ func (s IngestionService) VerifySAT(ctx context.Context, a Actor, id string) (*r
 		return saved, nil
 	}
 	return d, nil
+}
+
+type providerDefaultsFinder interface {
+	FindProviderDefaults(ctx context.Context, tenantID, rfc string) (accountCode, category, costCenter string, err error)
+}
+
+// applyProviderDefaults prellena cuenta, categoría y centro de costo desde el
+// catálogo de proveedores (por RFC) solo en los campos que vienen vacíos.
+func (s IngestionService) applyProviderDefaults(ctx context.Context, d *rec.Document) {
+	if d == nil || strings.TrimSpace(d.IssuerRFC) == "" {
+		return
+	}
+	if d.AccountingAccount != "" && d.Category != "" && d.CostCenter != "" {
+		return
+	}
+	finder, ok := s.Repo.(providerDefaultsFinder)
+	if !ok {
+		return
+	}
+	acc, cat, cc, err := finder.FindProviderDefaults(ctx, d.TenantID, d.IssuerRFC)
+	if err != nil {
+		return
+	}
+	if d.AccountingAccount == "" && acc != "" {
+		d.AccountingAccount = acc
+	}
+	if d.Category == "" && cat != "" {
+		d.Category = cat
+	}
+	if d.CostCenter == "" && cc != "" {
+		d.CostCenter = cc
+	}
 }
