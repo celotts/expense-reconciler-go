@@ -322,16 +322,18 @@ func ParseEFOSCSV(data []byte) (map[string]string, []string) {
 		if err != nil {
 			return nil, []string{fmt.Sprintf("línea %d: no se pudo leer el CSV", line)}
 		}
-		if rfcIdx < 0 {
+		if rfcIdx < 0 || sitIdx < 0 {
+			foundRFC, foundSit := -1, -1
 			for i, h := range row {
 				switch normalizeHeader(h) {
 				case "rfc":
-					rfcIdx = i
-				case "situacion", "situacion del contribuyente", "estado":
-					sitIdx = i
+					foundRFC = i
+				case "situacion", "situaciondelcontribuyente", "estado":
+					foundSit = i
 				}
 			}
-			if rfcIdx >= 0 && sitIdx >= 0 {
+			if foundRFC >= 0 && foundSit >= 0 {
+				rfcIdx, sitIdx = foundRFC, foundSit
 				continue
 			}
 			if line > 5 {
@@ -339,7 +341,7 @@ func ParseEFOSCSV(data []byte) (map[string]string, []string) {
 			}
 			continue
 		}
-		if len(row) <= rfcIdx || len(row) <= sitIdx {
+		if rfcIdx < 0 || sitIdx < 0 || len(row) <= rfcIdx || len(row) <= sitIdx {
 			continue
 		}
 		rfc := rec.NormalizeRFC(row[rfcIdx])
