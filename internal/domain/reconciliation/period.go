@@ -163,9 +163,10 @@ func PeriodRelation(docYear, docMonth, procYear, procMonth int) string {
 func EvaluatePeriodClose(s PeriodStats) (items []PeriodChecklistItem, blockers, warnings []string) {
 	add := func(code, sev, msg, action string, count int) {
 		items = append(items, PeriodChecklistItem{Code: code, Severity: sev, Message: msg, Action: action, Count: count})
-		if sev == "bloqueo" {
+		switch sev {
+		case "bloqueo":
 			blockers = append(blockers, msg)
-		} else if sev == "advertencia" {
+		case "advertencia":
 			warnings = append(warnings, msg)
 		}
 	}

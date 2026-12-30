@@ -641,7 +641,9 @@ func pilotReadme(s PilotSummary, d *pilotData) string {
 	if s.Incompleto {
 		b.WriteString("\nOJO — paquete con avisos: revisa manifiesto.json (excluidos/avisos) antes de darlo por completo. Nada se truncó en silencio.\n")
 		for _, w := range s.Avisos {
-			b.WriteString("- " + w + "\n")
+			b.WriteString("- ")
+			b.WriteString(w)
+			b.WriteString("\n")
 		}
 	}
 	return b.String()
@@ -727,7 +729,7 @@ func (diag PilotDiagnostics) Text() string {
 	for _, k := range keys {
 		fmt.Fprintf(&b, "%s: %d\n", k, diag.Conteos[k])
 	}
-	b.WriteString(diag.Nota + "\n")
+	fmt.Fprintln(&b, diag.Nota)
 	return b.String()
 }
 

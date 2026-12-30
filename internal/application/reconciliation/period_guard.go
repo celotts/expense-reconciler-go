@@ -40,17 +40,6 @@ func ensureAccountingPeriodOpen(ctx context.Context, repo rec.Repository, tenant
 	return nil
 }
 
-func ensureBatchPeriodOpen(ctx context.Context, repo rec.Repository, tenantID, batchID string) error {
-	if repo == nil || batchID == "" {
-		return nil
-	}
-	b, err := repo.GetBatch(ctx, tenantID, batchID)
-	if err != nil || b == nil {
-		return nil // el error real lo da el flujo que ya valida el lote
-	}
-	return ensureAccountingPeriodOpen(ctx, repo, tenantID, b.PeriodYear, b.PeriodMonth)
-}
-
 // carriedOpeningCents: saldo inicial arrastrado para una fuente en un
 // periodo, desde el cierre del periodo anterior. nil si no hay cierre
 // anterior (entonces manda el saldo de la fuente, como hasta hoy).
